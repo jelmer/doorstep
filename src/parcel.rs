@@ -34,6 +34,10 @@ impl DeliveryStatus {
     /// extractors use. Matching is case- and separator-insensitive so
     /// `OutForDelivery`, `out_for_delivery` and `Out for delivery` all
     /// land in the same bucket.
+    ///
+    /// Both schema.org vocabularies show up in practice: `DeliveryEvent`
+    /// values like `OutForDelivery`, and `OrderStatus` ones like
+    /// `OrderDelivered`, which mailsift's Amazon extractor emits.
     pub fn parse(raw: &str) -> Self {
         let normalised: String = raw
             .chars()
@@ -41,12 +45,18 @@ impl DeliveryStatus {
             .map(|c| c.to_ascii_lowercase())
             .collect();
         match normalised.as_str() {
-            "scheduled" | "preadvice" | "labelcreated" | "infonotice" => Self::Scheduled,
-            "onitsway" | "intransit" | "transit" | "dispatched" | "shipped" => Self::OnItsWay,
+            "scheduled" | "preadvice" | "labelcreated" | "infonotice" | "orderprocessing"
+            | "orderpaymentdue" => Self::Scheduled,
+            "onitsway" | "intransit" | "transit" | "dispatched" | "shipped" | "orderintransit" => {
+                Self::OnItsWay
+            }
             "outfordelivery" | "withcourier" | "outfordeliverytoday" => Self::OutForDelivery,
-            "delivered" | "deliveredtoneighbour" | "collected" => Self::Delivered,
-            "returned" | "returnedtosender" | "returntosender" => Self::Returned,
-            "problem" | "exception" | "failedattempt" | "delayed" | "lost" => Self::Problem,
+            "delivered" | "deliveredtoneighbour" | "collected" | "orderdelivered" => {
+                Self::Delivered
+            }
+            "returned" | "returnedtosender" | "returntosender" | "orderreturned" => Self::Returned,
+            "problem" | "exception" | "failedattempt" | "delayed" | "lost" | "orderproblem"
+            | "ordercancelled" => Self::Problem,
             _ => Self::Unknown,
         }
     }
@@ -376,6 +386,33 @@ mod tests {
 
     fn parcel_from(value: Value) -> Parcel {
         Parcel::from_value(PathBuf::from("/parcels/TQ1.json"), value).unwrap()
+    }
+
+    #[test]
+    fn parses_schema_org_order_status_values() {
+        // mailsift extractors emit schema.org OrderStatus values, not
+        // just DeliveryEvent ones.
+        assert_eq!(
+            DeliveryStatus::parse("OrderDelivered"),
+            DeliveryStatus::Delivered
+        );
+        assert_eq!(
+            DeliveryStatus::parse("OrderInTransit"),
+            DeliveryStatus::OnItsWay
+        );
+        assert_eq!(
+            DeliveryStatus::parse("OrderProcessing"),
+            DeliveryStatus::Scheduled
+        );
+        assert_eq!(
+            DeliveryStatus::parse("OrderProblem"),
+            DeliveryStatus::Problem
+        );
+        assert_eq!(
+            DeliveryStatus::parse("OrderReturned"),
+            DeliveryStatus::Returned
+        );
+        assert_eq!(DeliveryStatus::parse("InTransit"), DeliveryStatus::OnItsWay);
     }
 
     #[test]
