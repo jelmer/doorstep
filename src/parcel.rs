@@ -124,7 +124,12 @@ pub struct Parcel {
 /// was observed in, either from an email or from a carrier poll.
 #[derive(Debug, Clone, Serialize)]
 pub struct TrackingEvent {
+    /// When the entry was recorded.
     pub seen_at: Option<DateTime<Utc>>,
+    /// When the event actually happened, from the source mail's date.
+    /// mailsift processes a mailbox in whatever order it finds it, so
+    /// this -- not `seen_at` -- is what orders a parcel's history.
+    pub received_at: Option<DateTime<Utc>>,
     pub status: Option<String>,
     pub description: Option<String>,
     pub location: Option<String>,
@@ -212,18 +217,78 @@ impl Parcel {
         })
     }
 
+    /// The status to believe, which is not always the stored one.
+    ///
+    /// Older mailsift versions could overwrite `deliveryStatus` with
+    /// an older mail's status, leaving a delivered parcel claiming to
+    /// be in transit. When a history entry says the parcel reached a
+    /// terminal state, that wins: a parcel does not un-deliver. Newly
+    /// filed records no longer have this problem, but the ones already
+    /// on disk do.
+    pub fn effective_status(&self) -> DeliveryStatus {
+        if self.status.is_final() {
+            return self.status;
+        }
+        self.events
+            .iter()
+            .filter_map(|e| e.status.as_deref())
+            .map(DeliveryStatus::parse)
+            .find(|s| s.is_final())
+            .unwrap_or(self.status)
+    }
+
     /// Parcels still worth polling: anything that hasn't reached a
     /// terminal state.
     pub fn is_active(&self) -> bool {
-        !self.status.is_final()
+        !self.effective_status().is_final()
+    }
+
+    /// Whether the parcel has gone quiet for long enough that its
+    /// stored status can no longer be trusted.
+    ///
+    /// Carriers stop emailing once a parcel is done, and not every
+    /// delivery produces a final notification -- so an old record
+    /// stuck at "out for delivery" means the trail went cold, not that
+    /// the parcel is still out. Reporting that indefinitely is worse
+    /// than admitting we don't know.
+    pub fn is_stale(&self, now: DateTime<Utc>, after_days: i64) -> bool {
+        if self.effective_status().is_final() {
+            return false;
+        }
+        match self.last_event_time() {
+            Some(last) => (now - last).num_days() > after_days,
+            // Nothing to age it by; leave it alone rather than guess.
+            None => false,
+        }
+    }
+
+    /// The status to show, accounting for both corrections above.
+    pub fn display_status(&self, now: DateTime<Utc>, stale_after_days: i64) -> DeliveryStatus {
+        if self.is_stale(now, stale_after_days) {
+            return DeliveryStatus::Unknown;
+        }
+        self.effective_status()
+    }
+
+    /// When the parcel last did something in the real world, as
+    /// opposed to when we happened to read the mail about it.
+    fn last_event_time(&self) -> Option<DateTime<Utc>> {
+        self.delivered_at
+            .into_iter()
+            .chain(self.events.iter().filter_map(|e| e.received_at))
+            .chain(self.received_at)
+            .max()
     }
 
     /// The timestamp the UI sorts and groups by: when the parcel last
-    /// did something, falling back to when we first heard about it.
+    /// did something.
+    ///
+    /// Prefers real-world event times over `seen_at`, which only says
+    /// when the mail was read -- an archive reprocessed today would
+    /// otherwise look as though it all happened today.
     pub fn last_activity(&self) -> Option<DateTime<Utc>> {
-        self.delivered_at
+        self.last_event_time()
             .or_else(|| self.events.iter().filter_map(|e| e.seen_at).max())
-            .or(self.received_at)
     }
 
     /// A link to the carrier's public tracking page.
@@ -351,6 +416,7 @@ fn parse_event(value: &Value) -> TrackingEvent {
     let Some(obj) = value.as_object() else {
         return TrackingEvent {
             seen_at: None,
+            received_at: None,
             status: value.as_str().map(str::to_string),
             description: None,
             location: None,
@@ -360,6 +426,10 @@ fn parse_event(value: &Value) -> TrackingEvent {
     TrackingEvent {
         seen_at: obj
             .get("seen_at")
+            .and_then(Value::as_str)
+            .and_then(parse_timestamp),
+        received_at: obj
+            .get("receivedAt")
             .and_then(Value::as_str)
             .and_then(parse_timestamp),
         status: str_field(obj, "deliveryStatus"),
@@ -448,6 +518,121 @@ mod tests {
             DeliveryStatus::OnItsWay
         );
         assert_eq!(DeliveryStatus::parse("wat"), DeliveryStatus::Unknown);
+    }
+
+    fn at(raw: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(raw)
+            .unwrap()
+            .with_timezone(&Utc)
+    }
+
+    #[test]
+    fn a_delivered_history_entry_beats_a_stale_top_level_status() {
+        // The shape older mailsift versions left behind: a delivery
+        // notification processed before the earlier out-for-delivery
+        // mail that overwrote it.
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery",
+            "history": [
+                {"seen_at": "2026-08-27T19:04:13Z", "deliveryStatus": "Delivered"},
+                {"seen_at": "2026-08-27T19:04:18Z", "deliveryStatus": "OutForDelivery"}
+            ]
+        }));
+        assert_eq!(parcel.status, DeliveryStatus::OutForDelivery);
+        assert_eq!(parcel.effective_status(), DeliveryStatus::Delivered);
+        assert!(!parcel.is_active(), "a delivered parcel is not active");
+    }
+
+    #[test]
+    fn history_without_a_terminal_entry_keeps_the_stored_status() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay",
+            "history": [{"seen_at": "2026-08-01T09:00:00Z", "deliveryStatus": "Scheduled"}]
+        }));
+        assert_eq!(parcel.effective_status(), DeliveryStatus::OnItsWay);
+        assert!(parcel.is_active());
+    }
+
+    #[test]
+    fn a_parcel_with_no_news_for_a_year_is_stale() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery",
+            "receivedAt": "2025-05-07T10:00:00Z"
+        }));
+        let now = at("2026-08-29T12:00:00Z");
+        assert!(parcel.is_stale(now, 365));
+        assert_eq!(parcel.display_status(now, 365), DeliveryStatus::Unknown);
+        // The underlying status is still there for the detail page.
+        assert_eq!(parcel.effective_status(), DeliveryStatus::OutForDelivery);
+    }
+
+    #[test]
+    fn a_recent_parcel_is_not_stale() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery",
+            "receivedAt": "2026-08-28T10:00:00Z"
+        }));
+        let now = at("2026-08-29T12:00:00Z");
+        assert!(!parcel.is_stale(now, 365));
+        assert_eq!(
+            parcel.display_status(now, 365),
+            DeliveryStatus::OutForDelivery
+        );
+    }
+
+    #[test]
+    fn staleness_uses_the_newest_event_not_the_first() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay",
+            "receivedAt": "2024-01-01T10:00:00Z",
+            "history": [
+                {"receivedAt": "2024-01-01T10:00:00Z"},
+                {"receivedAt": "2026-08-20T10:00:00Z"}
+            ]
+        }));
+        let now = at("2026-08-29T12:00:00Z");
+        assert!(!parcel.is_stale(now, 365), "a recent event keeps it fresh");
+    }
+
+    #[test]
+    fn a_delivered_parcel_is_never_stale() {
+        // Old deliveries are history, not uncertainty.
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "Delivered",
+            "receivedAt": "2020-09-12T12:03:48Z"
+        }));
+        let now = at("2026-08-29T12:00:00Z");
+        assert!(!parcel.is_stale(now, 365));
+        assert_eq!(parcel.display_status(now, 365), DeliveryStatus::Delivered);
+    }
+
+    #[test]
+    fn a_record_with_no_dates_is_never_stale() {
+        // Nothing to age it by, so don't invent an answer.
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery",
+            "history": [{"seen_at": "2026-08-27T19:04:13Z"}]
+        }));
+        assert!(!parcel.is_stale(at("2026-08-29T12:00:00Z"), 365));
+    }
+
+    #[test]
+    fn staleness_boundary_is_exclusive() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay",
+            "receivedAt": "2025-08-29T12:00:00Z"
+        }));
+        // Exactly 365 days is not yet stale; a day later is.
+        assert!(!parcel.is_stale(at("2026-08-29T12:00:00Z"), 365));
+        assert!(parcel.is_stale(at("2026-08-30T12:00:01Z"), 365));
     }
 
     #[test]
@@ -669,10 +854,28 @@ mod tests {
     }
 
     #[test]
-    fn last_activity_prefers_delivery_then_history() {
+    fn last_activity_uses_real_event_times() {
         let parcel = parcel_from(json!({
             "trackingNumber": "X",
             "receivedAt": "2026-08-01T09:00:00Z",
+            "history": [
+                {"receivedAt": "2026-08-01T09:00:00Z", "seen_at": "2026-08-27T10:00:00Z"},
+                {"receivedAt": "2026-08-03T11:00:00Z", "seen_at": "2026-08-27T10:00:01Z"}
+            ]
+        }));
+        // The August 27 seen_at values are when the mail was read, not
+        // when anything happened; the newest real event wins.
+        assert_eq!(
+            parcel.last_activity().unwrap().to_rfc3339(),
+            "2026-08-03T11:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn last_activity_falls_back_to_seen_at_without_event_times() {
+        // Records with no receivedAt anywhere still need an ordering.
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
             "history": [
                 {"seen_at": "2026-08-01T09:00:00Z"},
                 {"seen_at": "2026-08-03T11:00:00Z"}

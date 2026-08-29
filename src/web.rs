@@ -27,6 +27,8 @@ pub struct AppState {
     pub base_path: String,
     /// How long a delivered parcel stays listed.
     pub retain_days: i64,
+    /// After how long without news a parcel's status stops being shown.
+    pub stale_after_days: i64,
 }
 
 impl AppState {
@@ -85,7 +87,8 @@ async fn index(State(state): State<AppState>) -> Response {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
-    let (current, previous) = partition(parcels, state.retain_days, Utc::now());
+    let now = Utc::now();
+    let (current, previous) = partition(parcels, state.retain_days, now);
 
     let mut body = String::new();
     body.push_str(&format!(
@@ -98,20 +101,20 @@ async fn index(State(state): State<AppState>) -> Response {
     if current.is_empty() {
         body.push_str("<p class=\"empty\">Nothing on its way.</p>\n");
     } else {
-        body.push_str(&parcel_table(&state, &current));
+        body.push_str(&parcel_table(&state, &current, now));
     }
 
     body.push_str("<h2>Previously delivered</h2>\n");
     if previous.is_empty() {
         body.push_str("<p class=\"empty\">No recent deliveries.</p>\n");
     } else {
-        body.push_str(&parcel_table(&state, &previous));
+        body.push_str(&parcel_table(&state, &previous, now));
     }
 
     Html(page("Parcels", &body)).into_response()
 }
 
-fn parcel_table(state: &AppState, parcels: &[Parcel]) -> String {
+fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> String {
     let mut out = String::from(
         "<table>\n<thead><tr><th>Status</th><th>Parcel</th><th>Carrier</th>\
          <th>Tracking</th><th>Expected</th><th>Last update</th><th></th></tr></thead>\n<tbody>\n",
@@ -139,7 +142,7 @@ fn parcel_table(state: &AppState, parcels: &[Parcel]) -> String {
             "<tr><td>{status}</td><td><a href=\"{detail}\">{name}</a></td>\
              <td>{carrier}</td><td class=\"mono\">{tracking}</td>\
              <td>{expected}</td><td>{last}</td><td>{track}</td></tr>\n",
-            status = status_badge(parcel.status),
+            status = status_badge(parcel.display_status(now, state.stale_after_days)),
             detail = escape(&detail),
             name = escape(parcel.description.as_deref().unwrap_or("Parcel")),
             carrier = escape(parcel.carrier_label()),
@@ -181,7 +184,20 @@ async fn parcel_detail(
         escape(&state.url("/")),
         escape(parcel.description.as_deref().unwrap_or("Parcel"))
     );
-    body.push_str(&format!("<p>{}</p>\n", status_badge(parcel.status)));
+    let now = Utc::now();
+    body.push_str(&format!(
+        "<p>{}</p>\n",
+        status_badge(parcel.display_status(now, state.stale_after_days))
+    ));
+    // Say why the status is Unknown, rather than leaving it a mystery.
+    if parcel.is_stale(now, state.stale_after_days) {
+        body.push_str(&format!(
+            "<p class=\"meta\">No news for over {} days; the last status recorded was \
+             {}.</p>\n",
+            state.stale_after_days,
+            escape(parcel.effective_status().label())
+        ));
+    }
 
     body.push_str("<dl>\n");
     body.push_str(&definition("Tracking number", &parcel.tracking_number));
@@ -273,11 +289,11 @@ struct ParcelSummary {
     last_polled: Option<String>,
 }
 
-impl From<&Parcel> for ParcelSummary {
-    fn from(parcel: &Parcel) -> Self {
+impl ParcelSummary {
+    fn new(parcel: &Parcel, now: DateTime<Utc>, stale_after_days: i64) -> Self {
         Self {
             tracking_number: parcel.tracking_number.clone(),
-            status: parcel.status,
+            status: parcel.display_status(now, stale_after_days),
             carrier: parcel.carrier_label().to_string(),
             description: parcel.description.clone(),
             merchant: parcel.merchant.clone(),
@@ -294,10 +310,17 @@ async fn api_parcels(State(state): State<AppState>) -> Response {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
-    let (current, previous) = partition(parcels, state.retain_days, Utc::now());
+    let now = Utc::now();
+    let (current, previous) = partition(parcels, state.retain_days, now);
+    let summarise = |parcels: &[Parcel]| {
+        parcels
+            .iter()
+            .map(|p| ParcelSummary::new(p, now, state.stale_after_days))
+            .collect::<Vec<_>>()
+    };
     Json(json!({
-        "current": current.iter().map(ParcelSummary::from).collect::<Vec<_>>(),
-        "previous": previous.iter().map(ParcelSummary::from).collect::<Vec<_>>(),
+        "current": summarise(&current),
+        "previous": summarise(&previous),
     }))
     .into_response()
 }
@@ -495,6 +518,7 @@ mod tests {
             store: Arc::new(Store::new(dir.to_path_buf())),
             base_path: String::new(),
             retain_days: 90,
+            stale_after_days: 365,
         }
     }
 

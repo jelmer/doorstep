@@ -30,6 +30,7 @@ round and exits, which is what you want from a systemd timer or cron.
     listen = "127.0.0.1:8080"
     poll_interval = 3600
     retain_days = 90
+    stale_after_days = 365
 
     # Optional: mount under a sub-path behind a reverse proxy.
     # base_path = "/mailroom"
@@ -77,6 +78,25 @@ even the consumer URL now redirects.
 USPS v3 retires on 31 July 2027, replaced by an incompatible
 batch-oriented v3r2. That will be a rewrite of `carriers/usps.rs`
 rather than a tweak.
+
+## Reading a status honestly
+
+Two things stop the dashboard reporting a status it shouldn't.
+
+A parcel whose history contains a delivery is shown as delivered even
+if its top-level `deliveryStatus` says otherwise. Older mailsift
+versions could overwrite the status with an older mail's, leaving a
+delivered parcel claiming to be in transit; that is fixed upstream,
+but records already on disk still carry the damage.
+
+A parcel with no news for `stale_after_days` is shown as `Unknown`
+rather than whatever its last email said. Carriers stop emailing once
+a parcel is done and not every delivery produces a final
+notification, so a record stuck at "out for delivery" for a year means
+the trail went cold, not that the parcel is still out. Its last known
+status is still on the parcel's own page, along with a note saying why
+it is being discounted. Delivered parcels are never stale -- an old
+delivery is history, not uncertainty.
 
 ## Endpoints
 

@@ -84,6 +84,7 @@ fn state(dir: &std::path::Path) -> AppState {
         store: Arc::new(Store::new(dir.to_path_buf())),
         base_path: String::new(),
         retain_days: 3650,
+        stale_after_days: 365,
     }
 }
 
@@ -298,4 +299,56 @@ async fn a_stored_tracking_url_is_left_alone() {
         parsed["current"][0]["tracking_url"],
         "https://example.org/extractor-supplied"
     );
+}
+
+#[tokio::test]
+async fn a_delivered_history_entry_moves_the_parcel_to_previous() {
+    // The shape older mailsift versions left on disk: the record says
+    // out for delivery, its own history says delivered.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("OZ307272718GB.json"),
+        serde_json::to_vec_pretty(&json!({
+            "trackingNumber": "OZ307272718GB",
+            "deliveryStatus": "OutForDelivery",
+            "provider": {"@id": "royal-mail", "name": "Royal Mail"},
+            "history": [
+                {"seen_at": "2026-08-27T19:04:13Z", "deliveryStatus": "Delivered"},
+                {"seen_at": "2026-08-27T19:04:18Z", "deliveryStatus": "OutForDelivery"}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (_, api) = get(tmp.path(), "/api/parcels").await;
+    let parsed: Value = serde_json::from_str(&api).unwrap();
+    assert_eq!(parsed["current"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["previous"][0]["status"], "Delivered");
+}
+
+#[tokio::test]
+async fn a_parcel_with_no_news_for_years_shows_as_unknown() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("QR092007784GB.json"),
+        serde_json::to_vec_pretty(&json!({
+            "trackingNumber": "QR092007784GB",
+            "deliveryStatus": "OnItsWay",
+            "receivedAt": "2020-10-06T09:00:00Z",
+            "provider": {"@id": "royal-mail", "name": "Royal Mail"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (_, api) = get(tmp.path(), "/api/parcels").await;
+    let parsed: Value = serde_json::from_str(&api).unwrap();
+    assert_eq!(parsed["current"][0]["status"], "Unknown");
+
+    // The detail page explains why, rather than just saying Unknown.
+    let (status, body) = get(tmp.path(), "/parcel/QR092007784GB").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("No news for over 365 days"), "{body}");
+    assert!(body.contains("On its way"), "{body}");
 }

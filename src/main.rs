@@ -68,6 +68,7 @@ async fn main() -> Result<()> {
         store: Arc::clone(&store),
         base_path: web::normalise_base_path(&config.base_path),
         retain_days: config.retain_days,
+        stale_after_days: config.stale_after_days,
     };
 
     let listen = args.listen.unwrap_or_else(|| config.listen.clone());

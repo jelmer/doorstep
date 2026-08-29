@@ -27,6 +27,13 @@ fn default_retain_days() -> i64 {
     90
 }
 
+/// How long a parcel can go without news before its status stops being
+/// believable. A year is deliberately generous: it only catches
+/// records whose trail went cold entirely.
+fn default_stale_after_days() -> i64 {
+    365
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -50,6 +57,11 @@ pub struct Config {
     /// How many days a delivered parcel stays on the dashboard.
     #[serde(default = "default_retain_days")]
     pub retain_days: i64,
+
+    /// After how many days without news an undelivered parcel is shown
+    /// as `Unknown` rather than whatever its last email claimed.
+    #[serde(default = "default_stale_after_days")]
+    pub stale_after_days: i64,
 
     #[serde(default)]
     pub royal_mail: Option<RoyalMailConfig>,
@@ -130,6 +142,9 @@ impl Config {
         }
         if self.poll_interval == 0 {
             bail!("poll_interval must be greater than zero");
+        }
+        if self.stale_after_days <= 0 {
+            bail!("stale_after_days must be greater than zero");
         }
         Ok(())
     }
