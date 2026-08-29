@@ -240,3 +240,62 @@ async fn an_unparseable_record_does_not_break_the_dashboard() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("Paperback"), "{body}");
 }
+
+#[tokio::test]
+async fn synthesised_tracking_links_appear_for_records_without_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    // An Amazon record as mailsift files them: no trackingUrl, since
+    // its URL feature postdates most records and Amazon has no API.
+    std::fs::write(
+        tmp.path().join("026-1728891-1719529.json"),
+        serde_json::to_vec_pretty(&json!({
+            "@type": "ParcelDelivery",
+            "trackingNumber": "026-1728891-1719529",
+            "deliveryStatus": "OrderInTransit",
+            "provider": {"@id": "amazon-uk", "name": "Amazon"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (status, body) = get(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    // The number is percent-encoded with the same character set
+    // mailsift uses, so hyphens arrive as %2D.
+    assert!(
+        body.contains("amazon.co.uk/progress-tracker/package/026%2D1728891%2D1719529"),
+        "{body}"
+    );
+
+    let (_, api) = get(tmp.path(), "/api/parcels").await;
+    let parsed: Value = serde_json::from_str(&api).unwrap();
+    assert!(
+        parsed["current"][0]["tracking_url"]
+            .as_str()
+            .unwrap()
+            .contains("amazon.co.uk"),
+    );
+}
+
+#[tokio::test]
+async fn a_stored_tracking_url_is_left_alone() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(
+        tmp.path().join("EVRI1.json"),
+        serde_json::to_vec_pretty(&json!({
+            "trackingNumber": "EVRI1",
+            "deliveryStatus": "OnItsWay",
+            "provider": {"@id": "evri"},
+            "trackingUrl": "https://example.org/extractor-supplied"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let (_, api) = get(tmp.path(), "/api/parcels").await;
+    let parsed: Value = serde_json::from_str(&api).unwrap();
+    assert_eq!(
+        parsed["current"][0]["tracking_url"],
+        "https://example.org/extractor-supplied"
+    );
+}

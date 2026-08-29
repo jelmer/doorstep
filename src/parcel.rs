@@ -226,6 +226,20 @@ impl Parcel {
             .or(self.received_at)
     }
 
+    /// A link to the carrier's public tracking page.
+    ///
+    /// The stored `trackingUrl` wins; failing that we synthesise one
+    /// from the carrier and tracking number. Most records mailsift
+    /// filed before it started stamping URLs have none, and Amazon
+    /// parcels never will, since there is no Amazon API to ask.
+    pub fn tracking_url(&self) -> Option<String> {
+        if let Some(url) = &self.tracking_url {
+            return Some(url.clone());
+        }
+        let carrier = self.carrier_id.as_deref()?;
+        crate::tracking_url::tracking_url_for(carrier, &self.tracking_number)
+    }
+
     /// What to call the carrier in the UI.
     pub fn carrier_label(&self) -> &str {
         self.carrier_name
@@ -483,6 +497,55 @@ mod tests {
         let err =
             Parcel::from_value(PathBuf::from("/p/x.json"), json!({"foo": "bar"})).unwrap_err();
         assert!(err.to_string().contains("no trackingNumber"), "got: {err}");
+    }
+
+    #[test]
+    fn stored_tracking_url_wins_over_synthesis() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "TQ123GB",
+            "provider": {"@id": "royal-mail"},
+            "trackingUrl": "https://example.org/custom"
+        }));
+        assert_eq!(parcel.tracking_url().unwrap(), "https://example.org/custom");
+    }
+
+    #[test]
+    fn tracking_url_is_synthesised_when_absent() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "TQ123GB",
+            "provider": {"@id": "royal-mail"}
+        }));
+        let url = parcel.tracking_url().unwrap();
+        assert!(url.contains("royalmail.com"), "got: {url}");
+        assert!(url.contains("TQ123GB"), "got: {url}");
+    }
+
+    #[test]
+    fn amazon_records_get_a_synthesised_url() {
+        // No Amazon API exists, so synthesis is the only source.
+        let parcel = parcel_from(json!({
+            "trackingNumber": "026-1728891-1719529",
+            "provider": {"@id": "amazon-uk"}
+        }));
+        assert!(
+            parcel
+                .tracking_url()
+                .unwrap()
+                .contains("amazon.co.uk/progress-tracker")
+        );
+    }
+
+    #[test]
+    fn no_url_without_a_recognised_carrier() {
+        assert_eq!(
+            parcel_from(json!({"trackingNumber": "X"})).tracking_url(),
+            None
+        );
+        assert_eq!(
+            parcel_from(json!({"trackingNumber": "X", "provider": {"@id": "moon-post"}}))
+                .tracking_url(),
+            None
+        );
     }
 
     #[test]

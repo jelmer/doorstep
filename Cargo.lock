@@ -834,6 +834,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",

@@ -114,7 +114,7 @@ async fn index(State(state): State<AppState>) -> Response {
 fn parcel_table(state: &AppState, parcels: &[Parcel]) -> String {
     let mut out = String::from(
         "<table>\n<thead><tr><th>Status</th><th>Parcel</th><th>Carrier</th>\
-         <th>Tracking</th><th>Expected</th><th>Last update</th></tr></thead>\n<tbody>\n",
+         <th>Tracking</th><th>Expected</th><th>Last update</th><th></th></tr></thead>\n<tbody>\n",
     );
     for parcel in parcels {
         let detail = state.url(&format!("/parcel/{}", parcel.tracking_number));
@@ -126,10 +126,19 @@ fn parcel_table(state: &AppState, parcels: &[Parcel]) -> String {
             .last_activity()
             .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "-".into());
+        // Link straight out to the carrier's own page, which is
+        // where you go to actually do something about a parcel.
+        let track = match parcel.tracking_url() {
+            Some(url) => format!(
+                "<a href=\"{}\" rel=\"noopener noreferrer\">track</a>",
+                escape(&url)
+            ),
+            None => String::new(),
+        };
         out.push_str(&format!(
             "<tr><td>{status}</td><td><a href=\"{detail}\">{name}</a></td>\
              <td>{carrier}</td><td class=\"mono\">{tracking}</td>\
-             <td>{expected}</td><td>{last}</td></tr>\n",
+             <td>{expected}</td><td>{last}</td><td>{track}</td></tr>\n",
             status = status_badge(parcel.status),
             detail = escape(&detail),
             name = escape(parcel.description.as_deref().unwrap_or("Parcel")),
@@ -198,10 +207,10 @@ async fn parcel_detail(
             &polled.format("%Y-%m-%d %H:%M").to_string(),
         ));
     }
-    if let Some(url) = &parcel.tracking_url {
+    if let Some(url) = parcel.tracking_url() {
         body.push_str(&format!(
             "<dt>Track</dt><dd><a href=\"{u}\" rel=\"noopener noreferrer\">{u}</a></dd>\n",
-            u = escape(url)
+            u = escape(&url)
         ));
     }
     body.push_str("</dl>\n");
@@ -272,7 +281,7 @@ impl From<&Parcel> for ParcelSummary {
             carrier: parcel.carrier_label().to_string(),
             description: parcel.description.clone(),
             merchant: parcel.merchant.clone(),
-            tracking_url: parcel.tracking_url.clone(),
+            tracking_url: parcel.tracking_url(),
             expected_arrival: parcel.expected_arrival.map(|d| d.to_string()),
             delivered_at: parcel.delivered_at.map(|t| t.to_rfc3339()),
             last_polled: parcel.last_polled.map(|t| t.to_rfc3339()),
