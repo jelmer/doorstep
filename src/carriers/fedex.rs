@@ -30,6 +30,8 @@ pub struct Fedex {
     client_id: String,
     client_secret: String,
     token: Mutex<Option<(String, Instant)>>,
+    api_url: String,
+    token_url: String,
 }
 
 impl Fedex {
@@ -39,6 +41,20 @@ impl Fedex {
             client_id: config.client_id.clone(),
             client_secret: read_secret(&config.client_secret_file)?,
             token: Mutex::new(None),
+            api_url: API_URL.to_string(),
+            token_url: TOKEN_URL.to_string(),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_base(api_url: String, token_url: String) -> Result<Self> {
+        Ok(Self {
+            client: build_client("FedEx")?,
+            client_id: "test-id".into(),
+            client_secret: "test-secret".into(),
+            token: Mutex::new(None),
+            api_url,
+            token_url,
         })
     }
 
@@ -56,7 +72,7 @@ impl Fedex {
 
         let response = self
             .client
-            .post(TOKEN_URL)
+            .post(&self.token_url)
             .form(&[
                 ("grant_type", "client_credentials"),
                 ("client_id", self.client_id.as_str()),
@@ -64,7 +80,7 @@ impl Fedex {
             ])
             .send()
             .await
-            .with_context(|| format!("POST {TOKEN_URL}"))?;
+            .with_context(|| format!("POST {}", self.token_url))?;
 
         let status = response.status();
         let body = response.text().await.context("reading FedEx token")?;
@@ -101,13 +117,13 @@ impl Carrier for Fedex {
 
         let response = self
             .client
-            .post(API_URL)
+            .post(&self.api_url)
             .bearer_auth(&token)
             .header("X-locale", "en_US")
             .json(&request)
             .send()
             .await
-            .with_context(|| format!("POST {API_URL}"))?;
+            .with_context(|| format!("POST {}", self.api_url))?;
 
         let status = response.status();
         let body = response.text().await.context("reading FedEx response")?;
@@ -379,5 +395,136 @@ mod tests {
     #[test]
     fn empty_results_are_handled() {
         assert!(result_from(r#"{"output":{"completeTrackResults":[]}}"#).is_none());
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use wiremock::matchers::{body_string_contains, header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn client(server: &MockServer) -> Fedex {
+        Fedex::with_base(
+            format!("{}/track/v1/trackingnumbers", server.uri()),
+            format!("{}/oauth/token", server.uri()),
+        )
+        .unwrap()
+    }
+
+    async fn mount_token(server: &MockServer, expect: u64) {
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            // FedEx wants credentials in the form body, unlike UPS.
+            .and(body_string_contains("client_id=test-id"))
+            .and(body_string_contains("client_secret=test-secret"))
+            .and(body_string_contains("grant_type=client_credentials"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok-abc", "token_type": "bearer", "expires_in": 3600
+            })))
+            .expect(expect)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn fetches_a_token_then_tracks() {
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("POST"))
+            .and(path("/track/v1/trackingnumbers"))
+            .and(header("authorization", "Bearer tok-abc"))
+            .and(header("X-locale", "en_US"))
+            .and(body_string_contains("includeDetailedScans"))
+            .and(body_string_contains("123456789012"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "output": {"completeTrackResults": [{"trackResults": [{
+                    "latestStatusDetail": {"derivedCode": "DL", "description": "Delivered"},
+                    "dateAndTimes": [{"type": "ACTUAL_DELIVERY",
+                                      "dateTime": "2026-08-28T14:02:00+00:00"}]
+                }]}]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let update = client(&server)
+            .await
+            .track("123456789012")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.status, DeliveryStatus::Delivered);
+        assert_eq!(
+            update.delivered_at.unwrap().to_rfc3339(),
+            "2026-08-28T14:02:00+00:00"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_is_cached_across_lookups() {
+        // FedEx throttle their token endpoint hard (403 for ten
+        // minutes on violation), so a token must be reused.
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("POST"))
+            .and(path("/track/v1/trackingnumbers"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "output": {"completeTrackResults": [{"trackResults": [{
+                    "latestStatusDetail": {"derivedCode": "IT"}}]}]}
+            })))
+            .expect(3)
+            .mount(&server)
+            .await;
+
+        let client = client(&server).await;
+        for _ in 0..3 {
+            client.track("123456789012").await.unwrap();
+        }
+        // The token mock asserts exactly one call on drop.
+    }
+
+    #[tokio::test]
+    async fn token_failure_is_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth/token"))
+            .respond_with(ResponseTemplate::new(401).set_body_string("bad credentials"))
+            .mount(&server)
+            .await;
+        let err = client(&server).await.track("X").await.unwrap_err();
+        assert!(
+            err.to_string().contains("token request failed"),
+            "got: {err}"
+        );
+        assert!(err.to_string().contains("401"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn a_not_found_result_is_no_record_not_an_error() {
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("POST"))
+            .and(path("/track/v1/trackingnumbers"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "output": {"completeTrackResults": [{"trackResults": [{
+                    "error": {"code": "TRACKING.TRACKINGNUMBER.NOTFOUND",
+                              "message": "Tracking number cannot be found"}}]}]}
+            })))
+            .mount(&server)
+            .await;
+        assert!(client(&server).await.track("X").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn tracking_error_status_is_reported() {
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("POST"))
+            .and(path("/track/v1/trackingnumbers"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&server)
+            .await;
+        assert!(client(&server).await.track("X").await.is_err());
     }
 }

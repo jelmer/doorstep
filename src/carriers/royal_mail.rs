@@ -25,6 +25,7 @@ pub struct RoyalMail {
     client: Client,
     client_id: String,
     client_secret: String,
+    api_base: String,
 }
 
 impl RoyalMail {
@@ -33,6 +34,17 @@ impl RoyalMail {
             client: build_client("Royal Mail")?,
             client_id: config.client_id.clone(),
             client_secret: read_secret(&config.client_secret_file)?,
+            api_base: API_BASE.to_string(),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_base(api_base: String) -> Result<Self> {
+        Ok(Self {
+            client: build_client("Royal Mail")?,
+            client_id: "test-id".into(),
+            client_secret: "test-secret".into(),
+            api_base,
         })
     }
 }
@@ -44,7 +56,7 @@ impl Carrier for RoyalMail {
     }
 
     async fn track(&self, tracking_number: &str) -> Result<Option<StatusUpdate>> {
-        let url = format!("{API_BASE}/{tracking_number}/events");
+        let url = format!("{}/{tracking_number}/events", self.api_base);
         let response = self
             .client
             .get(&url)
@@ -284,5 +296,80 @@ mod tests {
         let update = update_from(r#"{"mailPieces":{}}"#);
         assert_eq!(update.status, DeliveryStatus::Unknown);
         assert_eq!(update.description, None);
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn client(server: &MockServer) -> RoyalMail {
+        RoyalMail::with_base(format!("{}/mailpieces/v2", server.uri())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sends_the_ibm_and_terms_headers() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/mailpieces/v2/TQ123GB/events"))
+            .and(header("X-IBM-Client-Id", "test-id"))
+            .and(header("X-IBM-Client-Secret", "test-secret"))
+            // Royal Mail rejects every request without this header.
+            .and(header("X-Accept-RMG-Terms", "yes"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "mailPieces": {"summary": {"statusCategory": "IN TRANSIT",
+                                           "statusDescription": "On its way"}}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let update = client(&server)
+            .await
+            .track("TQ123GB")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.status, DeliveryStatus::OnItsWay);
+    }
+
+    #[tokio::test]
+    async fn missing_terms_header_error_surfaces() {
+        // What Royal Mail actually returns when the terms header is
+        // absent, so the operator sees the real cause.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(400).set_body_json(serde_json::json!({
+                "httpCode": "400", "httpMessage": "Bad Request",
+                "moreInformation": "E0004 Terms not accepted"
+            })))
+            .mount(&server)
+            .await;
+        let err = client(&server).await.track("X").await.unwrap_err();
+        assert!(err.to_string().contains("E0004"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn not_found_means_no_record_yet() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        assert!(client(&server).await.track("X").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_surfaces() {
+        // The on-boarding plan allows 25 calls per 12 hours.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).set_body_string("rate limit exceeded"))
+            .mount(&server)
+            .await;
+        let err = client(&server).await.track("X").await.unwrap_err();
+        assert!(err.to_string().contains("429"), "got: {err}");
     }
 }

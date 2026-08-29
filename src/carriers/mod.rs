@@ -118,3 +118,91 @@ pub fn truncate(s: &str, max: usize) -> String {
     let cut: String = s.chars().take(max).collect();
     format!("{cut}...")
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Stub(&'static str);
+
+    #[async_trait::async_trait]
+    impl Carrier for Stub {
+        fn id(&self) -> &str {
+            self.0
+        }
+        async fn track(&self, _: &str) -> Result<Option<StatusUpdate>> {
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn empty_registry() {
+        let registry = Registry::new();
+        assert!(registry.is_empty());
+        assert!(registry.get("dhl").is_none());
+        assert_eq!(registry.ids(), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn insert_and_get() {
+        let mut registry = Registry::new();
+        registry.insert(Box::new(Stub("dhl")));
+        registry.insert(Box::new(Stub("ups")));
+        assert!(!registry.is_empty());
+        assert_eq!(registry.get("dhl").unwrap().id(), "dhl");
+        assert!(registry.get("fedex").is_none());
+        // ids() is sorted, so log output is stable.
+        assert_eq!(registry.ids(), vec!["dhl", "ups"]);
+    }
+
+    #[test]
+    fn hermes_resolves_to_evri() {
+        // Extractors emit either name for the same carrier.
+        let mut registry = Registry::new();
+        registry.insert(Box::new(Stub("evri")));
+        assert_eq!(registry.get("hermes").unwrap().id(), "evri");
+        assert_eq!(registry.get("evri").unwrap().id(), "evri");
+    }
+
+    #[test]
+    fn reinserting_replaces() {
+        let mut registry = Registry::new();
+        registry.insert(Box::new(Stub("dhl")));
+        registry.insert(Box::new(Stub("dhl")));
+        assert_eq!(registry.ids(), vec!["dhl"]);
+    }
+
+    #[tokio::test]
+    async fn track_with_postcode_defaults_to_track() {
+        // A carrier that doesn't need a postcode must ignore one.
+        let stub = Stub("dhl");
+        assert!(!stub.needs_postcode());
+        assert!(
+            stub.track_with_postcode("X", "CB1 2AB")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn truncate_shortens_long_bodies() {
+        assert_eq!(truncate("short", 20), "short");
+        assert_eq!(truncate("  padded  ", 20), "padded");
+        assert_eq!(truncate("abcdefghij", 5), "abcde...");
+    }
+
+    #[test]
+    fn truncate_counts_characters_not_bytes() {
+        // Slicing by byte would panic mid-character here.
+        assert_eq!(
+            truncate("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}", 3),
+            "\u{e9}\u{e9}\u{e9}..."
+        );
+    }
+
+    #[test]
+    fn client_builds_with_a_user_agent() {
+        assert!(build_client("test").is_ok());
+    }
+}

@@ -31,12 +31,22 @@ const API_BASE: &str = "https://apis.track.dpd.co.uk/v1/parcels";
 
 pub struct Dpd {
     client: Client,
+    api_base: String,
 }
 
 impl Dpd {
     pub fn new() -> Result<Self> {
         Ok(Self {
             client: build_client("DPD")?,
+            api_base: API_BASE.to_string(),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_base(api_base: String) -> Result<Self> {
+        Ok(Self {
+            client: build_client("DPD")?,
+            api_base,
         })
     }
 
@@ -89,7 +99,7 @@ impl Carrier for Dpd {
         postcode: &str,
     ) -> Result<Option<StatusUpdate>> {
         let code = Self::parcel_code(tracking_number, postcode)?;
-        let url = format!("{API_BASE}/{code}/parcelevents");
+        let url = format!("{}/{code}/parcelevents", self.api_base);
 
         let response = self
             .client
@@ -326,5 +336,110 @@ mod tests {
         assert!(parse_timestamp("2026-08-28 14:22:00").is_some());
         assert!(parse_timestamp("2026-08-28T14:22:00Z").is_some());
         assert_eq!(parse_timestamp("garbage"), None);
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn client(server: &MockServer) -> Dpd {
+        Dpd::with_base(format!("{}/v1/parcels", server.uri())).unwrap()
+    }
+
+    #[tokio::test]
+    async fn builds_the_parcel_code_into_the_path() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/parcels/15500806388448*CB12A/parcelevents"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "data": [{"eventDate": "2026-08-28T14:22:00", "eventText": "Parcel delivered",
+                          "eventLocation": "Cambridge"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let update = client(&server)
+            .await
+            .track_with_postcode("15500806388448", "CB1 2AB")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.status, DeliveryStatus::Delivered);
+        assert_eq!(update.location.as_deref(), Some("Cambridge"));
+    }
+
+    #[tokio::test]
+    async fn empty_data_means_no_record_yet() {
+        // DPD returns 200 with an empty array for unknown parcels
+        // rather than a 404.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+            .mount(&server)
+            .await;
+        assert!(
+            client(&server)
+                .await
+                .track_with_postcode("15500806388448", "CB12AB")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_parcel_code_is_rejected_by_dpd() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("bad parcel code"))
+            .mount(&server)
+            .await;
+        let err = client(&server)
+            .await
+            .track_with_postcode("15500806388448", "CB12AB")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("400"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn plain_track_refuses_without_a_postcode() {
+        let server = MockServer::start().await;
+        let err = client(&server)
+            .await
+            .track("15500806388448")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("postcode"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn unexpected_shape_does_not_silently_become_unknown() {
+        // If DPD change the envelope, we want a parse error, not a
+        // quiet "no update".
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": "surprise"})),
+            )
+            .mount(&server)
+            .await;
+        assert!(
+            client(&server)
+                .await
+                .track_with_postcode("15500806388448", "CB12AB")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn needs_postcode_is_advertised() {
+        let server = MockServer::start().await;
+        assert!(client(&server).await.needs_postcode());
     }
 }

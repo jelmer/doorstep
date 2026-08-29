@@ -158,3 +158,210 @@ pub fn read_secret(path: &Path) -> Result<String> {
     }
     Ok(secret)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    /// Write a config alongside a real parcels dir, since `validate`
+    /// insists the directory exists.
+    fn config_from(body: &str) -> (tempfile::TempDir, Result<Config>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let parcels = tmp.path().join("parcels");
+        fs::create_dir_all(&parcels).unwrap();
+        let path = tmp.path().join("config.toml");
+        let body = body.replace("PARCELS_DIR", parcels.to_str().unwrap());
+        fs::write(&path, body).unwrap();
+        let loaded = Config::load(&path);
+        (tmp, loaded)
+    }
+
+    #[test]
+    fn minimal_config_gets_defaults() {
+        let (_tmp, config) = config_from(r#"parcels_dir = "PARCELS_DIR""#);
+        let config = config.unwrap();
+        assert_eq!(config.listen, "127.0.0.1:8080");
+        assert_eq!(config.poll_interval, 3600);
+        assert_eq!(config.retain_days, 90);
+        assert_eq!(config.base_path, "");
+        assert!(!config.dpd);
+        assert!(config.dhl.is_none());
+        assert_eq!(config.poll_interval(), Duration::from_secs(3600));
+    }
+
+    #[test]
+    fn full_config_parses() {
+        let (tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            listen = "0.0.0.0:9000"
+            base_path = "/mailroom"
+            poll_interval = 900
+            retain_days = 30
+            dpd = true
+
+            [dhl]
+            api_key_file = "/etc/mailroom/dhl.key"
+
+            [royal_mail]
+            client_id = "rm-id"
+            client_secret_file = "/etc/mailroom/rm.secret"
+
+            [ups]
+            client_id = "ups-id"
+            client_secret_file = "/etc/mailroom/ups.secret"
+
+            [fedex]
+            client_id = "fx-id"
+            client_secret_file = "/etc/mailroom/fx.secret"
+
+            [usps]
+            client_id = "us-id"
+            client_secret_file = "/etc/mailroom/us.secret"
+            "#,
+        );
+        let config = config.unwrap();
+        assert_eq!(config.listen, "0.0.0.0:9000");
+        assert_eq!(config.base_path, "/mailroom");
+        assert_eq!(config.poll_interval, 900);
+        assert_eq!(config.retain_days, 30);
+        assert!(config.dpd);
+        assert_eq!(config.parcels_dir, tmp.path().join("parcels"));
+        assert_eq!(config.royal_mail.unwrap().client_id, "rm-id".to_string());
+        assert_eq!(
+            config.dhl.unwrap().api_key_file,
+            PathBuf::from("/etc/mailroom/dhl.key")
+        );
+        assert_eq!(config.ups.unwrap().client_id, "ups-id".to_string());
+        assert_eq!(config.fedex.unwrap().client_id, "fx-id".to_string());
+        assert_eq!(config.usps.unwrap().client_id, "us-id".to_string());
+    }
+
+    #[test]
+    fn missing_parcels_dir_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(&path, r#"parcels_dir = "/nonexistent/parcels""#).unwrap();
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("is not a directory"), "got: {err}");
+    }
+
+    #[test]
+    fn parcels_dir_pointing_at_a_file_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("not-a-dir");
+        fs::write(&file, "x").unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(&path, format!("parcels_dir = {:?}", file.to_str().unwrap())).unwrap();
+        assert!(
+            Config::load(&path)
+                .unwrap_err()
+                .to_string()
+                .contains("not a directory")
+        );
+    }
+
+    #[test]
+    fn zero_poll_interval_is_rejected() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            poll_interval = 0
+            "#,
+        );
+        let err = config.unwrap_err();
+        assert!(err.to_string().contains("greater than zero"), "got: {err}");
+    }
+
+    #[test]
+    fn parcels_dir_is_required() {
+        let (_tmp, config) = config_from(r#"listen = "127.0.0.1:1""#);
+        assert!(config.is_err());
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_rather_than_ignored() {
+        // A typo in a config key should be loud, not silently dropped.
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            poll_intervall = 60
+            "#,
+        );
+        // anyhow's Display shows only the outer context; the key
+        // name is in the source chain, which is what the user sees.
+        let err = format!("{:#}", config.unwrap_err());
+        assert!(err.contains("poll_intervall"), "got: {err}");
+    }
+
+    #[test]
+    fn unknown_carrier_key_is_rejected() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            [dhl]
+            api_key_file = "/k"
+            api_key = "inline-secret-not-supported"
+            "#,
+        );
+        assert!(config.is_err());
+    }
+
+    #[test]
+    fn missing_config_file_is_an_error() {
+        let err = Config::load(Path::new("/nonexistent/mailroom.toml")).unwrap_err();
+        assert!(err.to_string().contains("reading config"), "got: {err}");
+    }
+
+    #[test]
+    fn malformed_toml_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::write(&path, "parcels_dir = [unclosed").unwrap();
+        let err = Config::load(&path).unwrap_err();
+        assert!(err.to_string().contains("parsing config"), "got: {err}");
+    }
+
+    fn secret_file(contents: &str) -> tempfile::NamedTempFile {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(contents.as_bytes()).unwrap();
+        file.flush().unwrap();
+        file
+    }
+
+    #[test]
+    fn secret_is_trimmed() {
+        // Editors add a trailing newline; it must not end up in an
+        // Authorization header.
+        let file = secret_file("s3cret\n");
+        assert_eq!(read_secret(file.path()).unwrap(), "s3cret");
+        let padded = secret_file("  s3cret  \n\n");
+        assert_eq!(read_secret(padded.path()).unwrap(), "s3cret");
+    }
+
+    #[test]
+    fn empty_secret_is_rejected() {
+        let file = secret_file("\n  \n");
+        let err = read_secret(file.path()).unwrap_err();
+        assert!(err.to_string().contains("is empty"), "got: {err}");
+    }
+
+    #[test]
+    fn missing_secret_file_is_an_error() {
+        assert!(read_secret(Path::new("/nonexistent/secret")).is_err());
+    }
+
+    #[test]
+    fn default_path_follows_xdg_config_home() {
+        // Config::default_path reads the environment, so assert on the
+        // shape rather than mutating process-wide state.
+        if let Some(path) = Config::default_path() {
+            assert!(
+                path.ends_with("mailroom/config.toml"),
+                "got: {}",
+                path.display()
+            );
+        }
+    }
+}

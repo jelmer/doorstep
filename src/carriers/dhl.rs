@@ -19,6 +19,7 @@ const API_URL: &str = "https://api-eu.dhl.com/track/shipments";
 pub struct Dhl {
     client: Client,
     api_key: String,
+    api_url: String,
 }
 
 impl Dhl {
@@ -26,6 +27,16 @@ impl Dhl {
         Ok(Self {
             client: build_client("DHL")?,
             api_key: read_secret(&config.api_key_file)?,
+            api_url: API_URL.to_string(),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_url(api_url: String, api_key: String) -> Result<Self> {
+        Ok(Self {
+            client: build_client("DHL")?,
+            api_key,
+            api_url,
         })
     }
 }
@@ -39,12 +50,12 @@ impl Carrier for Dhl {
     async fn track(&self, tracking_number: &str) -> Result<Option<StatusUpdate>> {
         let response = self
             .client
-            .get(API_URL)
+            .get(&self.api_url)
             .header("DHL-API-Key", &self.api_key)
             .query(&[("trackingNumber", tracking_number)])
             .send()
             .await
-            .with_context(|| format!("GET {API_URL}"))?;
+            .with_context(|| format!("GET {}", self.api_url))?;
 
         // A number DHL hasn't scanned yet is a 404, not a failure.
         if response.status() == StatusCode::NOT_FOUND {
@@ -249,5 +260,108 @@ mod tests {
             "2019-08-30T06:59:00+00:00"
         );
         assert_eq!(parse_timestamp("not a date"), None);
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn client(server: &MockServer) -> Dhl {
+        Dhl::with_url(
+            format!("{}/track/shipments", server.uri()),
+            "test-key".into(),
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn sends_api_key_header_and_tracking_query() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/track/shipments"))
+            .and(header("DHL-API-Key", "test-key"))
+            .and(query_param("trackingNumber", "00340434292135100186"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "shipments": [{
+                    "id": "00340434292135100186",
+                    "status": {"timestamp": "2026-08-28T09:00:00", "statusCode": "transit",
+                               "status": "In transit"}
+                }]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let update = client(&server)
+            .await
+            .track("00340434292135100186")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.status, DeliveryStatus::OnItsWay);
+    }
+
+    #[tokio::test]
+    async fn not_found_means_no_record_yet() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        assert!(client(&server).await.track("NOPE").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn server_error_is_reported_not_swallowed() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("upstream exploded"))
+            .mount(&server)
+            .await;
+        let err = client(&server).await.track("X").await.unwrap_err();
+        let text = err.to_string();
+        assert!(text.contains("500"), "got: {text}");
+        assert!(text.contains("upstream exploded"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn rate_limit_is_an_error() {
+        // DHL's free tier is 250/day; a 429 must surface rather than
+        // look like "no update".
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429))
+            .mount(&server)
+            .await;
+        assert!(client(&server).await.track("X").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_json_is_an_error() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{not json"))
+            .mount(&server)
+            .await;
+        let err = client(&server).await.track("X").await.unwrap_err();
+        assert!(
+            err.to_string().contains("parsing DHL response"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_shipment_list_means_no_record() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"shipments": []})),
+            )
+            .mount(&server)
+            .await;
+        assert!(client(&server).await.track("X").await.unwrap().is_none());
     }
 }

@@ -1,0 +1,242 @@
+//! End-to-end tests: a parcels directory shaped the way mailsift
+//! writes one, driven through the poller and rendered by the web
+//! handlers.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use mailroom::carriers::{Carrier, Registry};
+use mailroom::parcel::{DeliveryStatus, StatusUpdate};
+use mailroom::poller::Poller;
+use mailroom::store::Store;
+use mailroom::web::{AppState, router};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+/// A carrier that always reports the same status.
+struct Fixed {
+    id: &'static str,
+    status: DeliveryStatus,
+}
+
+#[async_trait::async_trait]
+impl Carrier for Fixed {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    async fn track(&self, _tracking_number: &str) -> anyhow::Result<Option<StatusUpdate>> {
+        Ok(Some(StatusUpdate {
+            status: self.status,
+            description: Some("carrier says so".into()),
+            location: Some("Cambridge".into()),
+            expected_arrival: None,
+            delivered_at: None,
+            source: self.id.to_string(),
+        }))
+    }
+}
+
+/// A parcels directory as mailsift leaves it.
+fn parcels_dir() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let records = [
+        (
+            "TQ123GB",
+            json!({
+                "@type": "ParcelDelivery",
+                "trackingNumber": "TQ123GB",
+                "deliveryStatus": "OnItsWay",
+                "description": "Paperback",
+                "receivedAt": "2026-08-20T09:00:00Z",
+                "trackingUrl": "https://www.royalmail.com/track-your-item#/tracking-results/TQ123GB",
+                "provider": {"@id": "royal-mail", "name": "Royal Mail"},
+                "history": [{"seen_at": "2026-08-20T09:00:00Z", "deliveryStatus": "OnItsWay"}]
+            }),
+        ),
+        (
+            "DHL999",
+            json!({
+                "@type": "ParcelDelivery",
+                "trackingNumber": "DHL999",
+                "deliveryStatus": "Delivered",
+                "description": "Headphones",
+                "receivedAt": "2026-08-10T09:00:00Z",
+                "actualDeliveryTime": "2026-08-12T15:30:00Z",
+                "provider": {"@id": "dhl", "name": "DHL"},
+                "history": [{"seen_at": "2026-08-12T15:30:00Z", "deliveryStatus": "Delivered"}]
+            }),
+        ),
+    ];
+    for (name, body) in records {
+        std::fs::write(
+            tmp.path().join(format!("{name}.json")),
+            serde_json::to_vec_pretty(&body).unwrap(),
+        )
+        .unwrap();
+    }
+    tmp
+}
+
+fn state(dir: &std::path::Path) -> AppState {
+    AppState {
+        store: Arc::new(Store::new(dir.to_path_buf())),
+        base_path: String::new(),
+        retain_days: 3650,
+    }
+}
+
+async fn get(dir: &std::path::Path, uri: &str) -> (StatusCode, String) {
+    let response = router(state(dir))
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn dashboard_separates_in_transit_from_delivered() {
+    let tmp = parcels_dir();
+    let (status, body) = get(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("1 in transit, 1 delivered"), "{body}");
+
+    // Both appear, under their respective headings.
+    let in_transit = body.find("In transit").unwrap();
+    let delivered = body.find("Previously delivered").unwrap();
+    let paperback = body.find("Paperback").unwrap();
+    let headphones = body.find("Headphones").unwrap();
+    assert!(in_transit < paperback && paperback < delivered, "{body}");
+    assert!(delivered < headphones, "{body}");
+}
+
+#[tokio::test]
+async fn api_reflects_the_same_split() {
+    let tmp = parcels_dir();
+    let (status, body) = get(tmp.path(), "/api/parcels").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["current"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["current"][0]["tracking_number"], "TQ123GB");
+    assert_eq!(parsed["current"][0]["carrier"], "Royal Mail");
+    assert_eq!(parsed["previous"].as_array().unwrap().len(), 1);
+    assert_eq!(parsed["previous"][0]["tracking_number"], "DHL999");
+    assert_eq!(parsed["previous"][0]["status"], "Delivered");
+}
+
+#[tokio::test]
+async fn polling_moves_a_parcel_from_current_to_previous() {
+    let tmp = parcels_dir();
+    let store = Arc::new(Store::new(tmp.path().to_path_buf()));
+
+    let mut registry = Registry::new();
+    registry.insert(Box::new(Fixed {
+        id: "royal-mail",
+        status: DeliveryStatus::Delivered,
+    }));
+
+    Poller::new(
+        Arc::clone(&store),
+        Arc::new(registry),
+        std::time::Duration::from_secs(3600),
+    )
+    .poll_round()
+    .await;
+
+    // The record on disk now says delivered, with the poll recorded.
+    let record = store.load("TQ123GB").unwrap().unwrap();
+    assert_eq!(record.status, DeliveryStatus::Delivered);
+    assert_eq!(record.events.len(), 2);
+    assert_eq!(record.events[1].source.as_deref(), Some("royal-mail"));
+    // The extractor's own fields survived.
+    assert_eq!(record.description.as_deref(), Some("Paperback"));
+    assert_eq!(record.raw["receivedAt"], "2026-08-20T09:00:00Z");
+
+    // And the dashboard has moved it across.
+    let (_, body) = get(tmp.path(), "/api/parcels").await;
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["current"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["previous"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_second_poll_after_delivery_changes_nothing() {
+    let tmp = parcels_dir();
+    let store = Arc::new(Store::new(tmp.path().to_path_buf()));
+    let mut registry = Registry::new();
+    registry.insert(Box::new(Fixed {
+        id: "royal-mail",
+        status: DeliveryStatus::Delivered,
+    }));
+    let poller = Poller::new(
+        Arc::clone(&store),
+        Arc::new(registry),
+        std::time::Duration::from_secs(3600),
+    );
+
+    poller.poll_round().await;
+    let after_first = store.load("TQ123GB").unwrap().unwrap().raw;
+    poller.poll_round().await;
+    let after_second = store.load("TQ123GB").unwrap().unwrap().raw;
+
+    assert_eq!(after_first, after_second, "terminal parcel must not churn");
+}
+
+#[tokio::test]
+async fn detail_page_shows_history_with_provenance() {
+    let tmp = parcels_dir();
+    let store = Arc::new(Store::new(tmp.path().to_path_buf()));
+    let mut registry = Registry::new();
+    registry.insert(Box::new(Fixed {
+        id: "royal-mail",
+        status: DeliveryStatus::OutForDelivery,
+    }));
+    Poller::new(
+        store,
+        Arc::new(registry),
+        std::time::Duration::from_secs(3600),
+    )
+    .poll_round()
+    .await;
+
+    let (status, body) = get(tmp.path(), "/parcel/TQ123GB").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Out for delivery"), "{body}");
+    assert!(body.contains("carrier says so"), "{body}");
+    // Provenance: the mail-derived entry and the polled one.
+    assert!(body.contains("royal-mail"), "{body}");
+    assert!(body.contains("mail"), "{body}");
+}
+
+#[tokio::test]
+async fn raw_record_is_served_verbatim() {
+    let tmp = parcels_dir();
+    let (status, body) = get(tmp.path(), "/api/parcel/DHL999").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["@type"], "ParcelDelivery");
+    assert_eq!(parsed["provider"]["@id"], "dhl");
+    assert_eq!(parsed["actualDeliveryTime"], "2026-08-12T15:30:00Z");
+}
+
+#[tokio::test]
+async fn traversal_in_the_url_is_rejected() {
+    let tmp = parcels_dir();
+    // A path that would escape the parcels dir must not serve a file.
+    let (status, _) = get(tmp.path(), "/api/parcel/..%2F..%2Fetc%2Fpasswd").await;
+    assert_ne!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn an_unparseable_record_does_not_break_the_dashboard() {
+    let tmp = parcels_dir();
+    std::fs::write(tmp.path().join("BROKEN.json"), "{ not json").unwrap();
+    let (status, body) = get(tmp.path(), "/").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Paperback"), "{body}");
+}

@@ -23,6 +23,7 @@ const TOKEN_URL: &str = "https://onlinetools.ups.com/security/v1/oauth/token";
 pub struct Ups {
     client: Client,
     tokens: TokenCache,
+    api_base: String,
 }
 
 impl Ups {
@@ -34,6 +35,16 @@ impl Ups {
                 config.client_id.clone(),
                 read_secret(&config.client_secret_file)?,
             ),
+            api_base: API_BASE.to_string(),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_base(api_base: String, token_url: String) -> Result<Self> {
+        Ok(Self {
+            client: build_client("UPS")?,
+            tokens: TokenCache::new(token_url, "test-id".into(), "test-secret".into()),
+            api_base,
         })
     }
 }
@@ -46,7 +57,7 @@ impl Carrier for Ups {
 
     async fn track(&self, tracking_number: &str) -> Result<Option<StatusUpdate>> {
         let token = self.tokens.token(&self.client).await?;
-        let url = format!("{API_BASE}/{tracking_number}");
+        let url = format!("{}/{tracking_number}", self.api_base);
         let response = self
             .client
             .get(&url)
@@ -355,5 +366,116 @@ mod tests {
                 .next()
                 .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use wiremock::matchers::{body_string_contains, header, header_exists, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn client(server: &MockServer) -> Ups {
+        Ups::with_base(
+            format!("{}/api/track/v1/details", server.uri()),
+            format!("{}/security/v1/oauth/token", server.uri()),
+        )
+        .unwrap()
+    }
+
+    async fn mount_token(server: &MockServer, expect: u64) {
+        Mock::given(method("POST"))
+            .and(path("/security/v1/oauth/token"))
+            // UPS wants Basic auth, not credentials in the body.
+            .and(header_exists("authorization"))
+            .and(body_string_contains("grant_type=client_credentials"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok-xyz", "token_type": "Bearer", "expires_in": "3600"
+            })))
+            .expect(expect)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn sends_required_transaction_headers() {
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("GET"))
+            .and(path("/api/track/v1/details/1Z023E2X0214323462"))
+            .and(header("authorization", "Bearer tok-xyz"))
+            // Both are required: the spec rejects requests without them.
+            .and(header("transId", "1Z023E2X0214323462"))
+            .and(header("transactionSrc", "mailroom"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "trackResponse": {"shipment": [{"package": [{
+                    "currentStatus": {"type": "I", "description": "In transit"}}]}]}
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let update = client(&server)
+            .await
+            .track("1Z023E2X0214323462")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.status, DeliveryStatus::OnItsWay);
+    }
+
+    #[tokio::test]
+    async fn string_expires_in_is_accepted_and_token_cached() {
+        // UPS returns expires_in as a string.
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "trackResponse": {"shipment": [{"package": [{
+                    "currentStatus": {"type": "D"}}]}]}
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = client(&server).await;
+        client.track("1Z1").await.unwrap();
+        client.track("1Z2").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn not_found_means_no_record_yet() {
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        assert!(client(&server).await.track("X").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn error_status_is_reported() {
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(503).set_body_string("unavailable"))
+            .mount(&server)
+            .await;
+        let err = client(&server).await.track("X").await.unwrap_err();
+        assert!(err.to_string().contains("503"), "got: {err}");
+    }
+
+    #[tokio::test]
+    async fn empty_package_list_means_no_record() {
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "trackResponse": {"shipment": []}
+            })))
+            .mount(&server)
+            .await;
+        assert!(client(&server).await.track("X").await.unwrap().is_none());
     }
 }

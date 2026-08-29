@@ -160,3 +160,458 @@ impl Poller {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use anyhow::anyhow;
+    use chrono::{DateTime, NaiveDate, Utc};
+    use serde_json::{Value, json};
+
+    use crate::carriers::Carrier;
+    use crate::parcel::{DeliveryStatus, StatusUpdate};
+
+    /// A carrier that returns a canned answer and records what it was
+    /// asked about.
+    struct StubCarrier {
+        id: &'static str,
+        answer: Mutex<Option<std::result::Result<Option<StatusUpdate>, String>>>,
+        calls: AtomicUsize,
+        seen_postcode: Mutex<Option<String>>,
+        needs_postcode: bool,
+    }
+
+    impl StubCarrier {
+        fn returning(id: &'static str, update: Option<StatusUpdate>) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                answer: Mutex::new(Some(Ok(update))),
+                calls: AtomicUsize::new(0),
+                seen_postcode: Mutex::new(None),
+                needs_postcode: false,
+            })
+        }
+
+        fn failing(id: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                answer: Mutex::new(Some(Err("carrier is down".into()))),
+                calls: AtomicUsize::new(0),
+                seen_postcode: Mutex::new(None),
+                needs_postcode: false,
+            })
+        }
+
+        fn needing_postcode(id: &'static str, update: Option<StatusUpdate>) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                answer: Mutex::new(Some(Ok(update))),
+                calls: AtomicUsize::new(0),
+                seen_postcode: Mutex::new(None),
+                needs_postcode: true,
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn answer(&self) -> anyhow::Result<Option<StatusUpdate>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.answer.lock().unwrap().clone() {
+                Some(Ok(update)) => Ok(update),
+                Some(Err(message)) => Err(anyhow!(message)),
+                None => Ok(None),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Carrier for Arc<StubCarrier> {
+        fn id(&self) -> &str {
+            self.id
+        }
+
+        async fn track(&self, _tracking_number: &str) -> anyhow::Result<Option<StatusUpdate>> {
+            self.answer()
+        }
+
+        fn needs_postcode(&self) -> bool {
+            self.needs_postcode
+        }
+
+        async fn track_with_postcode(
+            &self,
+            _tracking_number: &str,
+            postcode: &str,
+        ) -> anyhow::Result<Option<StatusUpdate>> {
+            *self.seen_postcode.lock().unwrap() = Some(postcode.to_string());
+            self.answer()
+        }
+    }
+
+    fn update(status: DeliveryStatus, source: &str) -> StatusUpdate {
+        StatusUpdate {
+            status,
+            description: Some(format!("{} per carrier", status.as_str())),
+            location: Some("Cambridge".into()),
+            expected_arrival: None,
+            delivered_at: None,
+            source: source.to_string(),
+        }
+    }
+
+    struct Fixture {
+        _tmp: tempfile::TempDir,
+        store: Arc<Store>,
+    }
+
+    impl Fixture {
+        fn with(records: &[(&str, Value)]) -> Self {
+            let tmp = tempfile::tempdir().unwrap();
+            for (name, body) in records {
+                std::fs::write(
+                    tmp.path().join(format!("{name}.json")),
+                    serde_json::to_vec_pretty(body).unwrap(),
+                )
+                .unwrap();
+            }
+            let store = Arc::new(Store::new(tmp.path().to_path_buf()));
+            Self { _tmp: tmp, store }
+        }
+
+        fn record(&self, tracking: &str) -> Value {
+            self.store.load(tracking).unwrap().unwrap().raw
+        }
+
+        fn poller(&self, carriers: Registry) -> Poller {
+            Poller::new(
+                Arc::clone(&self.store),
+                Arc::new(carriers),
+                Duration::from_secs(3600),
+            )
+        }
+    }
+
+    fn registry_with(carrier: Arc<StubCarrier>) -> Registry {
+        let mut registry = Registry::new();
+        registry.insert(Box::new(carrier));
+        registry
+    }
+
+    #[tokio::test]
+    async fn poll_writes_a_new_status_and_appends_history() {
+        let fixture = Fixture::with(&[(
+            "TQ1",
+            json!({
+                "trackingNumber": "TQ1",
+                "deliveryStatus": "OnItsWay",
+                "receivedAt": "2026-08-01T09:00:00Z",
+                "provider": {"@id": "dhl"},
+                "history": [{"seen_at": "2026-08-01T09:00:00Z", "deliveryStatus": "OnItsWay"}]
+            }),
+        )]);
+        let carrier =
+            StubCarrier::returning("dhl", Some(update(DeliveryStatus::OutForDelivery, "dhl")));
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+
+        assert_eq!(carrier.calls(), 1);
+        let record = fixture.record("TQ1");
+        assert_eq!(record["deliveryStatus"], "OutForDelivery");
+        // The original filing date survives the poll.
+        assert_eq!(record["receivedAt"], "2026-08-01T09:00:00Z");
+        assert!(record["lastPolledAt"].is_string());
+
+        let history = record["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1]["deliveryStatus"], "OutForDelivery");
+        assert_eq!(history[1]["source"], "dhl");
+        assert_eq!(history[1]["location"], "Cambridge");
+    }
+
+    #[tokio::test]
+    async fn unchanged_status_leaves_the_record_untouched() {
+        let original = json!({
+            "trackingNumber": "TQ1",
+            "deliveryStatus": "OnItsWay",
+            "provider": {"@id": "dhl"},
+            "history": [{"seen_at": "2026-08-01T09:00:00Z", "deliveryStatus": "OnItsWay",
+                         "description": "OnItsWay per carrier"}]
+        });
+        let fixture = Fixture::with(&[("TQ1", original.clone())]);
+        let carrier = StubCarrier::returning("dhl", Some(update(DeliveryStatus::OnItsWay, "dhl")));
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+
+        assert_eq!(carrier.calls(), 1);
+        // No history entry, and no lastPolledAt: nothing was written.
+        assert_eq!(fixture.record("TQ1"), original);
+    }
+
+    #[tokio::test]
+    async fn delivered_parcels_are_not_polled() {
+        let fixture = Fixture::with(&[(
+            "DONE",
+            json!({
+                "trackingNumber": "DONE",
+                "deliveryStatus": "Delivered",
+                "provider": {"@id": "dhl"}
+            }),
+        )]);
+        let carrier = StubCarrier::returning("dhl", Some(update(DeliveryStatus::Delivered, "dhl")));
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+
+        assert_eq!(carrier.calls(), 0, "terminal parcels must not spend quota");
+    }
+
+    #[tokio::test]
+    async fn returned_parcels_are_not_polled() {
+        let fixture = Fixture::with(&[(
+            "BACK",
+            json!({"trackingNumber": "BACK", "deliveryStatus": "Returned",
+                   "provider": {"@id": "dhl"}}),
+        )]);
+        let carrier = StubCarrier::returning("dhl", None);
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+        assert_eq!(carrier.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn parcels_without_a_carrier_id_are_skipped() {
+        let fixture = Fixture::with(&[(
+            "NOCARRIER",
+            json!({"trackingNumber": "NOCARRIER", "deliveryStatus": "OnItsWay"}),
+        )]);
+        let carrier = StubCarrier::returning("dhl", Some(update(DeliveryStatus::Delivered, "dhl")));
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+        assert_eq!(carrier.calls(), 0);
+        assert_eq!(fixture.record("NOCARRIER")["deliveryStatus"], "OnItsWay");
+    }
+
+    #[tokio::test]
+    async fn parcels_for_unconfigured_carriers_are_skipped() {
+        let fixture = Fixture::with(&[(
+            "EVRI1",
+            json!({"trackingNumber": "EVRI1", "deliveryStatus": "OnItsWay",
+                   "provider": {"@id": "evri"}}),
+        )]);
+        let carrier = StubCarrier::returning("dhl", Some(update(DeliveryStatus::Delivered, "dhl")));
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+        assert_eq!(carrier.calls(), 0);
+        assert_eq!(fixture.record("EVRI1")["deliveryStatus"], "OnItsWay");
+    }
+
+    #[tokio::test]
+    async fn a_failing_carrier_leaves_the_record_alone() {
+        let original = json!({
+            "trackingNumber": "TQ1", "deliveryStatus": "OnItsWay",
+            "provider": {"@id": "dhl"}
+        });
+        let fixture = Fixture::with(&[("TQ1", original.clone())]);
+        let carrier = StubCarrier::failing("dhl");
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+
+        assert_eq!(carrier.calls(), 1);
+        assert_eq!(fixture.record("TQ1"), original);
+    }
+
+    #[tokio::test]
+    async fn one_failing_parcel_does_not_stop_the_round() {
+        let fixture = Fixture::with(&[
+            (
+                "BAD",
+                json!({"trackingNumber": "BAD", "deliveryStatus": "OnItsWay",
+                       "provider": {"@id": "broken"}}),
+            ),
+            (
+                "GOOD",
+                json!({"trackingNumber": "GOOD", "deliveryStatus": "OnItsWay",
+                       "provider": {"@id": "dhl"}}),
+            ),
+        ]);
+        let mut registry = Registry::new();
+        registry.insert(Box::new(StubCarrier::failing("broken")));
+        let good = StubCarrier::returning("dhl", Some(update(DeliveryStatus::Delivered, "dhl")));
+        registry.insert(Box::new(Arc::clone(&good)));
+
+        fixture.poller(registry).poll_round().await;
+
+        assert_eq!(good.calls(), 1);
+        assert_eq!(fixture.record("GOOD")["deliveryStatus"], "Delivered");
+        assert_eq!(fixture.record("BAD")["deliveryStatus"], "OnItsWay");
+    }
+
+    #[tokio::test]
+    async fn carrier_reporting_no_record_yet_writes_nothing() {
+        let original = json!({
+            "trackingNumber": "TQ1", "deliveryStatus": "Scheduled",
+            "provider": {"@id": "dhl"}
+        });
+        let fixture = Fixture::with(&[("TQ1", original.clone())]);
+        let carrier = StubCarrier::returning("dhl", None);
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+
+        assert_eq!(carrier.calls(), 1);
+        assert_eq!(fixture.record("TQ1"), original);
+    }
+
+    #[tokio::test]
+    async fn postcode_is_passed_to_carriers_that_need_one() {
+        let fixture = Fixture::with(&[(
+            "DPD1",
+            json!({
+                "trackingNumber": "DPD1", "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "dpd"}, "deliveryPostalCode": "CB1 2AB"
+            }),
+        )]);
+        let carrier =
+            StubCarrier::needing_postcode("dpd", Some(update(DeliveryStatus::Delivered, "dpd")));
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+
+        assert_eq!(carrier.calls(), 1);
+        assert_eq!(
+            carrier.seen_postcode.lock().unwrap().as_deref(),
+            Some("CB1 2AB")
+        );
+        assert_eq!(fixture.record("DPD1")["deliveryStatus"], "Delivered");
+    }
+
+    #[tokio::test]
+    async fn a_carrier_needing_a_postcode_skips_records_without_one() {
+        let fixture = Fixture::with(&[(
+            "DPD1",
+            json!({"trackingNumber": "DPD1", "deliveryStatus": "OnItsWay",
+                   "provider": {"@id": "dpd"}}),
+        )]);
+        let carrier =
+            StubCarrier::needing_postcode("dpd", Some(update(DeliveryStatus::Delivered, "dpd")));
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+
+        assert_eq!(carrier.calls(), 0, "must not call without a postcode");
+        assert_eq!(fixture.record("DPD1")["deliveryStatus"], "OnItsWay");
+    }
+
+    #[tokio::test]
+    async fn delivery_stamps_the_actual_delivery_time() {
+        let fixture = Fixture::with(&[(
+            "TQ1",
+            json!({"trackingNumber": "TQ1", "deliveryStatus": "OutForDelivery",
+                   "provider": {"@id": "dhl"}}),
+        )]);
+        let mut delivered = update(DeliveryStatus::Delivered, "dhl");
+        delivered.delivered_at = Some(
+            DateTime::parse_from_rfc3339("2026-08-28T14:02:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        );
+        delivered.expected_arrival = Some(NaiveDate::from_ymd_opt(2026, 8, 28).unwrap());
+
+        fixture
+            .poller(registry_with(StubCarrier::returning(
+                "dhl",
+                Some(delivered),
+            )))
+            .poll_round()
+            .await;
+
+        let record = fixture.record("TQ1");
+        assert_eq!(record["deliveryStatus"], "Delivered");
+        assert_eq!(record["actualDeliveryTime"], "2026-08-28T14:02:00+00:00");
+        assert_eq!(record["expectedArrivalUntil"], "2026-08-28");
+    }
+
+    #[tokio::test]
+    async fn a_delivered_parcel_is_not_polled_again_on_the_next_round() {
+        let fixture = Fixture::with(&[(
+            "TQ1",
+            json!({"trackingNumber": "TQ1", "deliveryStatus": "OnItsWay",
+                   "provider": {"@id": "dhl"}}),
+        )]);
+        let carrier = StubCarrier::returning("dhl", Some(update(DeliveryStatus::Delivered, "dhl")));
+        let poller = fixture.poller(registry_with(Arc::clone(&carrier)));
+
+        poller.poll_round().await;
+        assert_eq!(carrier.calls(), 1);
+        assert_eq!(fixture.record("TQ1")["deliveryStatus"], "Delivered");
+
+        // The record is now terminal, so the second round skips it.
+        poller.poll_round().await;
+        assert_eq!(carrier.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_parcels_dir_does_not_panic() {
+        let store = Arc::new(Store::new(std::path::PathBuf::from("/nonexistent/parcels")));
+        let poller = Poller::new(store, Arc::new(Registry::new()), Duration::from_secs(60));
+        poller.poll_round().await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_dir_is_a_no_op() {
+        let fixture = Fixture::with(&[]);
+        let carrier = StubCarrier::returning("dhl", None);
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+        assert_eq!(carrier.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn unparseable_records_are_skipped_not_fatal() {
+        let fixture = Fixture::with(&[(
+            "GOOD",
+            json!({"trackingNumber": "GOOD", "deliveryStatus": "OnItsWay",
+                   "provider": {"@id": "dhl"}}),
+        )]);
+        std::fs::write(fixture.store.dir().join("BAD.json"), "{not json").unwrap();
+        let carrier = StubCarrier::returning("dhl", Some(update(DeliveryStatus::Delivered, "dhl")));
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .poll_round()
+            .await;
+
+        assert_eq!(carrier.calls(), 1);
+        assert_eq!(fixture.record("GOOD")["deliveryStatus"], "Delivered");
+    }
+}

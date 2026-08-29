@@ -33,6 +33,8 @@ pub struct Usps {
     client_id: String,
     client_secret: String,
     token: Mutex<Option<(String, Instant)>>,
+    api_base: String,
+    token_url: String,
 }
 
 impl Usps {
@@ -42,6 +44,20 @@ impl Usps {
             client_id: config.client_id.clone(),
             client_secret: read_secret(&config.client_secret_file)?,
             token: Mutex::new(None),
+            api_base: API_BASE.to_string(),
+            token_url: TOKEN_URL.to_string(),
+        })
+    }
+
+    #[cfg(test)]
+    fn with_base(api_base: String, token_url: String) -> Result<Self> {
+        Ok(Self {
+            client: build_client("USPS")?,
+            client_id: "test-id".into(),
+            client_secret: "test-secret".into(),
+            token: Mutex::new(None),
+            api_base,
+            token_url,
         })
     }
 
@@ -55,7 +71,7 @@ impl Usps {
 
         let response = self
             .client
-            .post(TOKEN_URL)
+            .post(&self.token_url)
             .json(&TokenRequest {
                 client_id: &self.client_id,
                 client_secret: &self.client_secret,
@@ -64,7 +80,7 @@ impl Usps {
             })
             .send()
             .await
-            .with_context(|| format!("POST {TOKEN_URL}"))?;
+            .with_context(|| format!("POST {}", self.token_url))?;
 
         let status = response.status();
         let body = response.text().await.context("reading USPS token")?;
@@ -91,7 +107,7 @@ impl Carrier for Usps {
 
     async fn track(&self, tracking_number: &str) -> Result<Option<StatusUpdate>> {
         let token = self.token().await?;
-        let url = format!("{API_BASE}/{tracking_number}");
+        let url = format!("{}/{tracking_number}", self.api_base);
         let response = self
             .client
             .get(&url)
@@ -355,5 +371,119 @@ mod tests {
         let update = update_from("{}");
         assert_eq!(update.status, DeliveryStatus::Unknown);
         assert_eq!(update.delivered_at, None);
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::*;
+    use wiremock::matchers::{body_json_string, header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    async fn client(server: &MockServer) -> Usps {
+        Usps::with_base(
+            format!("{}/tracking/v3/tracking", server.uri()),
+            format!("{}/oauth2/v3/token", server.uri()),
+        )
+        .unwrap()
+    }
+
+    async fn mount_token(server: &MockServer, expect: u64) {
+        Mock::given(method("POST"))
+            .and(path("/oauth2/v3/token"))
+            // USPS takes a JSON body, not a form.
+            .and(body_json_string(
+                r#"{"client_id":"test-id","client_secret":"test-secret","grant_type":"client_credentials","scope":"tracking"}"#,
+            ))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok-usps", "token_type": "Bearer", "expires_in": 3600
+            })))
+            .expect(expect)
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn sends_json_token_request_then_expands_detail() {
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("GET"))
+            .and(path("/tracking/v3/tracking/9400100000000000000000"))
+            .and(header("authorization", "Bearer tok-usps"))
+            .and(query_param("expand", "DETAIL"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "trackingNumber": "9400100000000000000000",
+                "status": "Delivered", "statusCategory": "Delivered",
+                "trackingEvents": [{"eventTimestamp": "2026-08-28T14:02:00Z",
+                                    "eventCity": "CAMBRIDGE"}]
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let update = client(&server)
+            .await
+            .track("9400100000000000000000")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.status, DeliveryStatus::Delivered);
+        assert_eq!(
+            update.delivered_at.unwrap().to_rfc3339(),
+            "2026-08-28T14:02:00+00:00"
+        );
+    }
+
+    #[tokio::test]
+    async fn token_is_cached() {
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "statusCategory": "In Transit"
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let client = client(&server).await;
+        client.track("A").await.unwrap();
+        client.track("B").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn token_failure_is_reported() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/oauth2/v3/token"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("invalid_client"))
+            .mount(&server)
+            .await;
+        let err = client(&server).await.track("X").await.unwrap_err();
+        assert!(
+            err.to_string().contains("token request failed"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn not_found_means_no_record_yet() {
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        assert!(client(&server).await.track("X").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn error_status_is_reported() {
+        let server = MockServer::start().await;
+        mount_token(&server, 1).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(429).set_body_string("too many requests"))
+            .mount(&server)
+            .await;
+        assert!(client(&server).await.track("X").await.is_err());
     }
 }
