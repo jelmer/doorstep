@@ -25,11 +25,17 @@ pub fn tracking_url_for(carrier_id: &str, tracking_number: &str) -> Option<Strin
     }
 
     // Amazon order numbers are the dedup key for Amazon parcels, and
-    // its tracker is per-marketplace.
+    // its tracker is per-marketplace. The order number goes in a
+    // query parameter: the path-segment form mailsift uses lands on
+    // the general orders page rather than the parcel.
+    //
+    // Amazon's own links also carry an `itemId` saying which shipment
+    // of the order this is, which we don't have -- so a multi-parcel
+    // order opens on whichever one Amazon picks.
     if let Some(domain) = amazon_domain(carrier_id) {
         let enc = encode(tracking);
         return Some(format!(
-            "https://www.{domain}/progress-tracker/package/{enc}"
+            "https://www.{domain}/progress-tracker/package/?orderId={enc}"
         ));
     }
 
@@ -133,6 +139,15 @@ mod tests {
         assert_eq!(
             tracking_url_for("hermes", "T03IZA0005407734"),
             tracking_url_for("evri", "T03IZA0005407734")
+        );
+    }
+
+    #[test]
+    fn amazon_puts_the_order_in_a_query_parameter() {
+        // The path-segment form resolves to the general orders page.
+        assert_eq!(
+            tracking_url_for("amazon-uk", "026-1728891-1719529").unwrap(),
+            "https://www.amazon.co.uk/progress-tracker/package/?orderId=026%2D1728891%2D1719529"
         );
     }
 
