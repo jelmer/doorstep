@@ -1,0 +1,97 @@
+//! Carrier tracking clients.
+//!
+//! Each carrier gets a [`Carrier`] implementation that turns a tracking
+//! number into a [`StatusUpdate`]. The carrier ids match the ones
+//! mailsift extractors emit in `provider.@id` (`royal-mail`, `dhl`,
+//! `ups`, ...), so a parcel record routes to a client without any
+//! translation table.
+//!
+//! Carriers whose tracking is only available through a scraped consumer
+//! website rather than a documented API are deliberately absent: the
+//! record still carries a `trackingUrl` for those, which the dashboard
+//! links to.
+
+use std::collections::HashMap;
+
+use anyhow::Result;
+
+use crate::parcel::StatusUpdate;
+
+pub mod dhl;
+pub mod fedex;
+pub mod oauth;
+pub mod royal_mail;
+pub mod ups;
+pub mod usps;
+
+/// A carrier we can ask about a tracking number.
+#[async_trait::async_trait]
+pub trait Carrier: Send + Sync {
+    /// The canonical carrier id, matching `provider.@id` in the parcel
+    /// record.
+    fn id(&self) -> &str;
+
+    /// Fetch the current state of a tracking number.
+    ///
+    /// `Ok(None)` means the carrier has no record of this number yet --
+    /// a normal state for a parcel whose label exists but which hasn't
+    /// been scanned. Errors are transport or API failures.
+    async fn track(&self, tracking_number: &str) -> Result<Option<StatusUpdate>>;
+}
+
+/// The set of carriers configured with credentials.
+#[derive(Default)]
+pub struct Registry {
+    carriers: HashMap<String, Box<dyn Carrier>>,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, carrier: Box<dyn Carrier>) {
+        self.carriers.insert(carrier.id().to_string(), carrier);
+    }
+
+    pub fn get(&self, carrier_id: &str) -> Option<&dyn Carrier> {
+        // `hermes` is Evri's former name; extractors emit either.
+        let key = match carrier_id {
+            "hermes" => "evri",
+            other => other,
+        };
+        self.carriers.get(key).map(|c| c.as_ref())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.carriers.is_empty()
+    }
+
+    pub fn ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = self.carriers.keys().map(String::as_str).collect();
+        ids.sort_unstable();
+        ids
+    }
+}
+
+/// Shared HTTP client construction. A timeout matters here: a carrier
+/// API that hangs would otherwise stall the whole poll round.
+pub fn build_client(carrier: &str) -> Result<reqwest::Client> {
+    use anyhow::Context;
+    reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .user_agent(concat!("mailroom/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .with_context(|| format!("building HTTP client for {carrier}"))
+}
+
+/// Trim a response body for an error message, so a carrier returning
+/// an HTML error page doesn't dump a screenful into the log.
+pub fn truncate(s: &str, max: usize) -> String {
+    let s = s.trim();
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max).collect();
+    format!("{cut}...")
+}

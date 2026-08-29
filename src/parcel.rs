@@ -1,0 +1,577 @@
+//! The on-disk parcel record, as written by mailsift's parcel target.
+//!
+//! mailsift files each parcel at `<parcels_dir>/<tracking-number>.json`
+//! as loose schema.org `ParcelDelivery` JSON, merging follow-up emails
+//! onto the same record and appending to a `history` array. We read
+//! those files, and when a carrier poll turns up a newer status we
+//! merge it back using the same semantics so mailsift and mailroom
+//! stay interchangeable writers of the same file.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use chrono::{DateTime, NaiveDate, Utc};
+use serde::Serialize;
+use serde_json::{Map, Value};
+
+/// Where a parcel is in its journey. Mirrors schema.org's
+/// `DeliveryEvent` vocabulary, which is what extractors emit into
+/// `deliveryStatus`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum DeliveryStatus {
+    Scheduled,
+    OnItsWay,
+    OutForDelivery,
+    Delivered,
+    Returned,
+    Problem,
+    Unknown,
+}
+
+impl DeliveryStatus {
+    /// Parse the free-form `deliveryStatus` string carriers and
+    /// extractors use. Matching is case- and separator-insensitive so
+    /// `OutForDelivery`, `out_for_delivery` and `Out for delivery` all
+    /// land in the same bucket.
+    pub fn parse(raw: &str) -> Self {
+        let normalised: String = raw
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match normalised.as_str() {
+            "scheduled" | "preadvice" | "labelcreated" | "infonotice" => Self::Scheduled,
+            "onitsway" | "intransit" | "transit" | "dispatched" | "shipped" => Self::OnItsWay,
+            "outfordelivery" | "withcourier" | "outfordeliverytoday" => Self::OutForDelivery,
+            "delivered" | "deliveredtoneighbour" | "collected" => Self::Delivered,
+            "returned" | "returnedtosender" | "returntosender" => Self::Returned,
+            "problem" | "exception" | "failedattempt" | "delayed" | "lost" => Self::Problem,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// The value we write back into `deliveryStatus`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scheduled => "Scheduled",
+            Self::OnItsWay => "OnItsWay",
+            Self::OutForDelivery => "OutForDelivery",
+            Self::Delivered => "Delivered",
+            Self::Returned => "Returned",
+            Self::Problem => "Problem",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    /// Human-readable label for the dashboard.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Scheduled => "Scheduled",
+            Self::OnItsWay => "On its way",
+            Self::OutForDelivery => "Out for delivery",
+            Self::Delivered => "Delivered",
+            Self::Returned => "Returned",
+            Self::Problem => "Problem",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    /// Whether the parcel has reached a terminal state. Terminal
+    /// parcels move to the "previous" list in the UI and stop being
+    /// polled.
+    pub fn is_final(self) -> bool {
+        matches!(self, Self::Delivered | Self::Returned)
+    }
+}
+
+/// A parcel record loaded from disk. The full JSON is retained in
+/// `raw` so that a merge-back preserves every field an extractor set,
+/// including ones mailroom knows nothing about.
+#[derive(Debug, Clone)]
+pub struct Parcel {
+    pub path: PathBuf,
+    pub tracking_number: String,
+    pub carrier_id: Option<String>,
+    pub carrier_name: Option<String>,
+    pub status: DeliveryStatus,
+    pub tracking_url: Option<String>,
+    pub description: Option<String>,
+    pub merchant: Option<String>,
+    pub received_at: Option<DateTime<Utc>>,
+    pub expected_arrival: Option<NaiveDate>,
+    pub delivered_at: Option<DateTime<Utc>>,
+    pub last_polled: Option<DateTime<Utc>>,
+    pub events: Vec<TrackingEvent>,
+    pub raw: Value,
+}
+
+/// One entry from the record's `history` array: a status the parcel
+/// was observed in, either from an email or from a carrier poll.
+#[derive(Debug, Clone, Serialize)]
+pub struct TrackingEvent {
+    pub seen_at: Option<DateTime<Utc>>,
+    pub status: Option<String>,
+    pub description: Option<String>,
+    pub location: Option<String>,
+    /// Which source reported it: `"mail"` for a mailsift-filed entry,
+    /// or the carrier id for one we polled.
+    pub source: Option<String>,
+}
+
+impl Parcel {
+    /// Load a parcel from a mailsift `<tracking>.json` file.
+    pub fn load(path: &Path) -> Result<Self> {
+        let body = fs::read_to_string(path)
+            .with_context(|| format!("reading parcel {}", path.display()))?;
+        let raw: Value = serde_json::from_str(&body)
+            .with_context(|| format!("parsing parcel {}", path.display()))?;
+        Self::from_value(path.to_path_buf(), raw)
+    }
+
+    fn from_value(path: PathBuf, raw: Value) -> Result<Self> {
+        let obj = raw
+            .as_object()
+            .with_context(|| format!("parcel {} is not a JSON object", path.display()))?;
+
+        // mailsift keys the file by trackingNumber, falling back to
+        // identifier; mirror that so we agree on the dedup key.
+        let tracking_number = str_field(obj, "trackingNumber")
+            .or_else(|| str_field(obj, "identifier"))
+            .with_context(|| format!("parcel {} has no trackingNumber", path.display()))?;
+
+        let provider = obj.get("provider").and_then(Value::as_object);
+        let carrier_id = provider.and_then(|p| str_field(p, "@id"));
+        let carrier_name = provider.and_then(|p| str_field(p, "name"));
+
+        let status = obj
+            .get("deliveryStatus")
+            .and_then(Value::as_str)
+            .map(DeliveryStatus::parse)
+            .unwrap_or(DeliveryStatus::Unknown);
+
+        let events = obj
+            .get("history")
+            .and_then(Value::as_array)
+            .map(|entries| entries.iter().map(parse_event).collect())
+            .unwrap_or_default();
+
+        Ok(Self {
+            tracking_number,
+            carrier_id,
+            carrier_name,
+            status,
+            tracking_url: str_field(obj, "trackingUrl").or_else(|| str_field(obj, "url")),
+            description: str_field(obj, "description").or_else(|| str_field(obj, "name")),
+            merchant: obj
+                .get("partOfOrder")
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("seller"))
+                .and_then(Value::as_object)
+                .and_then(|s| str_field(s, "name"))
+                .or_else(|| str_field(obj, "seller")),
+            received_at: obj
+                .get("receivedAt")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp),
+            expected_arrival: obj
+                .get("expectedArrivalUntil")
+                .or_else(|| obj.get("expectedArrivalFrom"))
+                .and_then(Value::as_str)
+                .and_then(parse_date),
+            delivered_at: obj
+                .get("actualDeliveryTime")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp),
+            last_polled: obj
+                .get("lastPolledAt")
+                .and_then(Value::as_str)
+                .and_then(parse_timestamp),
+            events,
+            path,
+            raw,
+        })
+    }
+
+    /// Parcels still worth polling: anything that hasn't reached a
+    /// terminal state.
+    pub fn is_active(&self) -> bool {
+        !self.status.is_final()
+    }
+
+    /// The timestamp the UI sorts and groups by: when the parcel last
+    /// did something, falling back to when we first heard about it.
+    pub fn last_activity(&self) -> Option<DateTime<Utc>> {
+        self.delivered_at
+            .or_else(|| self.events.iter().filter_map(|e| e.seen_at).max())
+            .or(self.received_at)
+    }
+
+    /// What to call the carrier in the UI.
+    pub fn carrier_label(&self) -> &str {
+        self.carrier_name
+            .as_deref()
+            .or(self.carrier_id.as_deref())
+            .unwrap_or("Unknown carrier")
+    }
+}
+
+/// A status update from a carrier poll, ready to be merged into a
+/// record.
+#[derive(Debug, Clone)]
+pub struct StatusUpdate {
+    pub status: DeliveryStatus,
+    pub description: Option<String>,
+    pub location: Option<String>,
+    pub expected_arrival: Option<NaiveDate>,
+    pub delivered_at: Option<DateTime<Utc>>,
+    /// Carrier id that produced this update, recorded on the history
+    /// entry so the provenance of each entry stays visible.
+    pub source: String,
+}
+
+impl StatusUpdate {
+    /// Whether this update actually says anything new about the
+    /// parcel. Polling every few minutes would otherwise append an
+    /// identical history entry each time.
+    pub fn is_novel(&self, parcel: &Parcel) -> bool {
+        if self.status != DeliveryStatus::Unknown && self.status != parcel.status {
+            return true;
+        }
+        if self.expected_arrival.is_some() && self.expected_arrival != parcel.expected_arrival {
+            return true;
+        }
+        if self.delivered_at.is_some() && self.delivered_at != parcel.delivered_at {
+            return true;
+        }
+        // Same status, but the carrier's own wording moved on ("Left
+        // the depot" -> "With your courier").
+        match (&self.description, parcel.events.last()) {
+            (Some(desc), Some(last)) => last.description.as_deref() != Some(desc.as_str()),
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+}
+
+/// Apply a carrier update to a parcel's JSON, returning the new
+/// document. Follows mailsift's merge semantics: overlay the changed
+/// top-level fields and append one `history` entry. The original
+/// `receivedAt` is left alone -- it records when the parcel was first
+/// filed, not when it last moved.
+pub fn apply_update(parcel: &Parcel, update: &StatusUpdate, now: DateTime<Utc>) -> Value {
+    let mut obj = match parcel.raw.clone() {
+        Value::Object(obj) => obj,
+        _ => Map::new(),
+    };
+
+    if update.status != DeliveryStatus::Unknown {
+        obj.insert(
+            "deliveryStatus".into(),
+            Value::String(update.status.as_str().into()),
+        );
+    }
+    if let Some(date) = update.expected_arrival {
+        obj.insert(
+            "expectedArrivalUntil".into(),
+            Value::String(date.format("%Y-%m-%d").to_string()),
+        );
+    }
+    if let Some(delivered) = update.delivered_at {
+        obj.insert(
+            "actualDeliveryTime".into(),
+            Value::String(delivered.to_rfc3339()),
+        );
+    }
+    obj.insert("lastPolledAt".into(), Value::String(now.to_rfc3339()));
+
+    let mut entry = Map::new();
+    entry.insert("seen_at".into(), Value::String(now.to_rfc3339()));
+    entry.insert("source".into(), Value::String(update.source.clone()));
+    if update.status != DeliveryStatus::Unknown {
+        entry.insert(
+            "deliveryStatus".into(),
+            Value::String(update.status.as_str().into()),
+        );
+    }
+    if let Some(desc) = &update.description {
+        entry.insert("description".into(), Value::String(desc.clone()));
+    }
+    if let Some(loc) = &update.location {
+        entry.insert("location".into(), Value::String(loc.clone()));
+    }
+
+    let history = obj
+        .entry("history")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    match history {
+        Value::Array(arr) => arr.push(Value::Object(entry)),
+        // A non-array `history` is corrupt rather than something to
+        // silently work around; replacing it would throw away data.
+        other => *other = Value::Array(vec![std::mem::take(other), Value::Object(entry)]),
+    }
+
+    Value::Object(obj)
+}
+
+fn parse_event(value: &Value) -> TrackingEvent {
+    let Some(obj) = value.as_object() else {
+        return TrackingEvent {
+            seen_at: None,
+            status: value.as_str().map(str::to_string),
+            description: None,
+            location: None,
+            source: None,
+        };
+    };
+    TrackingEvent {
+        seen_at: obj
+            .get("seen_at")
+            .and_then(Value::as_str)
+            .and_then(parse_timestamp),
+        status: str_field(obj, "deliveryStatus"),
+        description: str_field(obj, "description"),
+        location: str_field(obj, "location"),
+        // History entries mailsift wrote carry no `source`; they all
+        // came from email.
+        source: str_field(obj, "source").or_else(|| Some("mail".to_string())),
+    }
+}
+
+fn str_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    let s = obj.get(key)?.as_str()?.trim();
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn parse_date(raw: &str) -> Option<NaiveDate> {
+    // Extractors emit either a bare date or a full timestamp.
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .ok()
+        .or_else(|| parse_timestamp(raw).map(|dt| dt.date_naive()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn parcel_from(value: Value) -> Parcel {
+        Parcel::from_value(PathBuf::from("/parcels/TQ1.json"), value).unwrap()
+    }
+
+    #[test]
+    fn status_parsing_is_separator_insensitive() {
+        assert_eq!(
+            DeliveryStatus::parse("OutForDelivery"),
+            DeliveryStatus::OutForDelivery
+        );
+        assert_eq!(
+            DeliveryStatus::parse("out_for_delivery"),
+            DeliveryStatus::OutForDelivery
+        );
+        assert_eq!(
+            DeliveryStatus::parse("Out for delivery"),
+            DeliveryStatus::OutForDelivery
+        );
+        assert_eq!(
+            DeliveryStatus::parse("In Transit"),
+            DeliveryStatus::OnItsWay
+        );
+        assert_eq!(DeliveryStatus::parse("wat"), DeliveryStatus::Unknown);
+    }
+
+    #[test]
+    fn final_statuses() {
+        assert!(DeliveryStatus::Delivered.is_final());
+        assert!(DeliveryStatus::Returned.is_final());
+        assert!(!DeliveryStatus::OnItsWay.is_final());
+        assert!(!DeliveryStatus::Problem.is_final());
+    }
+
+    #[test]
+    fn loads_mailsift_record() {
+        let parcel = parcel_from(json!({
+            "@type": "ParcelDelivery",
+            "trackingNumber": "TQ123GB",
+            "deliveryStatus": "OnItsWay",
+            "trackingUrl": "https://example.org/t/TQ123GB",
+            "receivedAt": "2026-08-01T09:00:00Z",
+            "expectedArrivalUntil": "2026-08-05",
+            "provider": {"@id": "royal-mail", "name": "Royal Mail"},
+            "history": [
+                {"seen_at": "2026-08-01T09:00:00Z", "deliveryStatus": "OnItsWay"}
+            ]
+        }));
+        assert_eq!(parcel.tracking_number, "TQ123GB");
+        assert_eq!(parcel.carrier_id.as_deref(), Some("royal-mail"));
+        assert_eq!(parcel.carrier_label(), "Royal Mail");
+        assert_eq!(parcel.status, DeliveryStatus::OnItsWay);
+        assert_eq!(
+            parcel.expected_arrival,
+            Some(NaiveDate::from_ymd_opt(2026, 8, 5).unwrap())
+        );
+        assert_eq!(parcel.events.len(), 1);
+        assert_eq!(parcel.events[0].source.as_deref(), Some("mail"));
+        assert!(parcel.is_active());
+    }
+
+    #[test]
+    fn falls_back_to_identifier_for_tracking_number() {
+        let parcel = parcel_from(json!({"identifier": "ABC123"}));
+        assert_eq!(parcel.tracking_number, "ABC123");
+        assert_eq!(parcel.status, DeliveryStatus::Unknown);
+    }
+
+    #[test]
+    fn record_without_tracking_number_is_an_error() {
+        let err =
+            Parcel::from_value(PathBuf::from("/p/x.json"), json!({"foo": "bar"})).unwrap_err();
+        assert!(err.to_string().contains("no trackingNumber"), "got: {err}");
+    }
+
+    #[test]
+    fn carrier_label_falls_back_to_id_then_placeholder() {
+        let with_id = parcel_from(json!({
+            "trackingNumber": "X", "provider": {"@id": "dpd"}
+        }));
+        assert_eq!(with_id.carrier_label(), "dpd");
+        let bare = parcel_from(json!({"trackingNumber": "X"}));
+        assert_eq!(bare.carrier_label(), "Unknown carrier");
+    }
+
+    fn update(status: DeliveryStatus) -> StatusUpdate {
+        StatusUpdate {
+            status,
+            description: None,
+            location: None,
+            expected_arrival: None,
+            delivered_at: None,
+            source: "royal-mail".into(),
+        }
+    }
+
+    #[test]
+    fn update_with_same_status_is_not_novel() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X", "deliveryStatus": "OnItsWay"
+        }));
+        assert!(!update(DeliveryStatus::OnItsWay).is_novel(&parcel));
+        assert!(update(DeliveryStatus::OutForDelivery).is_novel(&parcel));
+    }
+
+    #[test]
+    fn unknown_status_alone_is_not_novel() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X", "deliveryStatus": "OnItsWay"
+        }));
+        assert!(!update(DeliveryStatus::Unknown).is_novel(&parcel));
+    }
+
+    #[test]
+    fn new_carrier_wording_is_novel() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay",
+            "history": [{"seen_at": "2026-08-01T09:00:00Z", "description": "Left the depot"}]
+        }));
+        let mut u = update(DeliveryStatus::OnItsWay);
+        u.description = Some("Left the depot".into());
+        assert!(!u.is_novel(&parcel));
+        u.description = Some("With your courier".into());
+        assert!(u.is_novel(&parcel));
+    }
+
+    #[test]
+    fn changed_expected_arrival_is_novel() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay",
+            "expectedArrivalUntil": "2026-08-05"
+        }));
+        let mut u = update(DeliveryStatus::OnItsWay);
+        u.expected_arrival = Some(NaiveDate::from_ymd_opt(2026, 8, 5).unwrap());
+        assert!(!u.is_novel(&parcel));
+        u.expected_arrival = Some(NaiveDate::from_ymd_opt(2026, 8, 7).unwrap());
+        assert!(u.is_novel(&parcel));
+    }
+
+    #[test]
+    fn apply_update_overlays_and_appends_history() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay",
+            "receivedAt": "2026-08-01T09:00:00Z",
+            "description": "Book",
+            "history": [{"seen_at": "2026-08-01T09:00:00Z", "deliveryStatus": "OnItsWay"}]
+        }));
+        let mut u = update(DeliveryStatus::OutForDelivery);
+        u.description = Some("With your courier".into());
+        u.location = Some("Cambridge".into());
+        let now = DateTime::parse_from_rfc3339("2026-08-04T07:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+
+        let merged = apply_update(&parcel, &u, now);
+        let obj = merged.as_object().unwrap();
+        assert_eq!(obj["deliveryStatus"], "OutForDelivery");
+        // Untouched extractor fields survive the merge.
+        assert_eq!(obj["description"], "Book");
+        // The original filing date is not overwritten by the poll.
+        assert_eq!(obj["receivedAt"], "2026-08-01T09:00:00Z");
+        assert_eq!(obj["lastPolledAt"], "2026-08-04T07:30:00+00:00");
+
+        let history = obj["history"].as_array().unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1]["deliveryStatus"], "OutForDelivery");
+        assert_eq!(history[1]["description"], "With your courier");
+        assert_eq!(history[1]["location"], "Cambridge");
+        assert_eq!(history[1]["source"], "royal-mail");
+    }
+
+    #[test]
+    fn apply_update_records_delivery() {
+        let parcel =
+            parcel_from(json!({"trackingNumber": "X", "deliveryStatus": "OutForDelivery"}));
+        let mut u = update(DeliveryStatus::Delivered);
+        u.delivered_at = Some(
+            DateTime::parse_from_rfc3339("2026-08-04T14:02:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        );
+        let now = Utc::now();
+        let merged = apply_update(&parcel, &u, now);
+        assert_eq!(merged["deliveryStatus"], "Delivered");
+        assert_eq!(merged["actualDeliveryTime"], "2026-08-04T14:02:00+00:00");
+
+        // The merged record reloads as a delivered, inactive parcel.
+        let reloaded = Parcel::from_value(PathBuf::from("/p/X.json"), merged).unwrap();
+        assert_eq!(reloaded.status, DeliveryStatus::Delivered);
+        assert!(!reloaded.is_active());
+    }
+
+    #[test]
+    fn last_activity_prefers_delivery_then_history() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "receivedAt": "2026-08-01T09:00:00Z",
+            "history": [
+                {"seen_at": "2026-08-01T09:00:00Z"},
+                {"seen_at": "2026-08-03T11:00:00Z"}
+            ]
+        }));
+        assert_eq!(
+            parcel.last_activity().unwrap().to_rfc3339(),
+            "2026-08-03T11:00:00+00:00"
+        );
+    }
+}
