@@ -1,0 +1,67 @@
+# mailroom config.
+#
+# Loaded from $XDG_CONFIG_HOME/mailroom/config.toml when present; pass
+# --config <path> to override.
+
+# Directory of <tracking-number>.json parcel records. This is the same
+# directory as mailsift's `parcels_dir`; both programs read and write
+# it.
+parcels_dir = "/home/jelmer/Documents/parcels"
+
+# Address for the dashboard.
+listen = "127.0.0.1:8080"
+
+# Seconds between polling rounds. Carrier APIs are rate limited and a
+# parcel rarely changes state more than a few times a day, so hourly is
+# a sensible floor.
+poll_interval = 3600
+
+# How long a delivered parcel stays listed on the dashboard. The JSON
+# files are never deleted; this only controls the view.
+retain_days = 90
+
+# URL prefix when served behind a reverse proxy under a sub-path.
+# base_path = "/mailroom"
+
+# Carrier credentials. Each section is optional: a carrier without one
+# is never polled, and its parcels keep the status their emails gave
+# them. Secrets are read from files rather than written here.
+
+# Royal Mail Tracking API V2. Contract-gated: the developer portal is
+# open, but the tracking product needs an account manager. The
+# on-boarding plan allows only 25 calls per 12 hours, so keep
+# poll_interval high if that is your tier.
+# [royal_mail]
+# client_id = "..."
+# client_secret_file = "/etc/mailroom/royalmail.secret"
+
+# DHL Unified Shipment Tracking. Self-signup, free tier is 250 calls a
+# day and one call per five seconds.
+# [dhl]
+# api_key_file = "/etc/mailroom/dhl.key"
+
+# UPS Tracking API. Self-signup, but needs a UPS.com account with a
+# linked account number. UPS publish no rate limits.
+# [ups]
+# client_id = "..."
+# client_secret_file = "/etc/mailroom/ups.secret"
+
+# FedEx Track API. Self-signup; production access needs a FedEx
+# account number.
+# [fedex]
+# client_id = "..."
+# client_secret_file = "/etc/mailroom/fedex.secret"
+
+# USPS Tracking API v3. Needs a Business Customer Gateway account.
+# Note v3 retires on 31 July 2027 in favour of the incompatible v3r2.
+# [usps]
+# client_id = "..."
+# client_secret_file = "/etc/mailroom/usps.secret"
+
+# DPD UK. No credentials needed: this uses the unauthenticated endpoint
+# behind DPD's consumer tracking site. It is undocumented and
+# unversioned, so it may break or change shape without notice --
+# enabling it is a deliberate choice. Each parcel record also needs a
+# `deliveryPostalCode`, since DPD keys lookups on parcel number plus
+# postcode.
+# dpd = true

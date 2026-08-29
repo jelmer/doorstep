@@ -61,6 +61,14 @@ pub struct Config {
     pub fedex: Option<FedexConfig>,
     #[serde(default)]
     pub usps: Option<UspsConfig>,
+
+    /// Poll DPD UK through the unauthenticated endpoint behind their
+    /// consumer tracking site. Off by default: it is undocumented,
+    /// unversioned and may break or change shape without notice, so
+    /// enabling it is a deliberate choice. Needs no credentials, but
+    /// does need `deliveryPostalCode` on each parcel record.
+    #[serde(default)]
+    pub dpd: bool,
 }
 
 /// Royal Mail's Tracking API. Business account required; credentials

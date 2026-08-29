@@ -6,7 +6,7 @@ use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use mailroom::carriers::Registry;
+use mailroom::carriers::{Registry, dhl, dpd, fedex, royal_mail, ups, usps};
 use mailroom::config::Config;
 use mailroom::poller::Poller;
 use mailroom::store::Store;
@@ -88,7 +88,26 @@ async fn main() -> Result<()> {
 /// configured. A carrier with no config section is simply absent;
 /// parcels for it keep their mail-derived status.
 fn build_registry(config: &Config) -> Result<Registry> {
-    let registry = Registry::new();
-    let _ = config;
+    let mut registry = Registry::new();
+    if let Some(cfg) = &config.royal_mail {
+        registry.insert(Box::new(royal_mail::RoyalMail::new(cfg)?));
+    }
+    if let Some(cfg) = &config.dhl {
+        registry.insert(Box::new(dhl::Dhl::new(cfg)?));
+    }
+    if let Some(cfg) = &config.ups {
+        registry.insert(Box::new(ups::Ups::new(cfg)?));
+    }
+    if let Some(cfg) = &config.fedex {
+        registry.insert(Box::new(fedex::Fedex::new(cfg)?));
+    }
+    if let Some(cfg) = &config.usps {
+        registry.insert(Box::new(usps::Usps::new(cfg)?));
+    }
+    // DPD needs no credentials: its consumer endpoint is
+    // unauthenticated. Opt in explicitly, since it is undocumented.
+    if config.dpd {
+        registry.insert(Box::new(dpd::Dpd::new()?));
+    }
     Ok(registry)
 }

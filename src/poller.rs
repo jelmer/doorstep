@@ -97,7 +97,25 @@ impl Poller {
             return false;
         };
 
-        let update = match carrier.track(&parcel.tracking_number).await {
+        // Carriers like DPD key their lookup on the delivery postcode
+        // as well as the tracking number. Without one we can't ask.
+        let lookup = if carrier.needs_postcode() {
+            let Some(postcode) = parcel.postcode.as_deref() else {
+                debug!(
+                    tracking = %parcel.tracking_number,
+                    carrier = carrier_id,
+                    "carrier needs a delivery postcode; record has none"
+                );
+                return false;
+            };
+            carrier
+                .track_with_postcode(&parcel.tracking_number, postcode)
+                .await
+        } else {
+            carrier.track(&parcel.tracking_number).await
+        };
+
+        let update = match lookup {
             Ok(Some(update)) => update,
             Ok(None) => {
                 debug!(

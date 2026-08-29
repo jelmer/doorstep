@@ -1,0 +1,92 @@
+# mailroom
+
+A dashboard and carrier-tracking poller for parcels, built on top of
+[mailsift](https://github.com/jelmer/mailsift).
+
+mailsift watches your mail and files each parcel it recognises as
+`<parcels_dir>/<tracking-number>.json`. That record is only ever as
+fresh as the last email the carrier bothered to send. mailroom serves
+an overview of those records over HTTP and keeps them current by
+polling the carriers' own tracking APIs, merging what it learns back
+into the same files.
+
+Both programs are writers of the same directory. mailroom follows
+mailsift's merge semantics exactly: overlay the changed top-level
+fields, append a `history` entry, and leave `receivedAt` alone. A
+history entry carries a `source` so you can tell a status that came
+from an email from one that came from a poll.
+
+## Running
+
+    mailroom --config /etc/mailroom/config.toml
+
+By default this serves the dashboard and polls in the same process.
+`--no-poll` serves without polling; `--poll-once` runs a single polling
+round and exits, which is what you want from a systemd timer or cron.
+
+## Configuration
+
+    parcels_dir = "/home/jelmer/Documents/parcels"
+    listen = "127.0.0.1:8080"
+    poll_interval = 3600
+    retain_days = 90
+
+    # Optional: mount under a sub-path behind a reverse proxy.
+    # base_path = "/mailroom"
+
+Each carrier is configured in its own section and is only polled when
+its credentials are present. Parcels from a carrier with no section
+keep whatever status their emails gave them, and the dashboard still
+links to the carrier's public tracking page.
+
+Secrets live in files rather than in the config, matching mailsift's
+convention. See `config.example.toml` for every section.
+
+## Carrier coverage
+
+| Carrier | How | Access |
+| --- | --- | --- |
+| DHL | Unified Shipment Tracking API | Self-signup, 250 calls/day |
+| FedEx | Track API | Self-signup; production needs an account number |
+| UPS | Tracking API | Self-signup; needs a linked account number |
+| USPS | Tracking API v3 | Business Customer Gateway account |
+| Royal Mail | Tracking API V2 | Contract, via an account manager |
+| DPD UK | Consumer-site endpoint, opt-in | None needed |
+
+DPD is a special case worth understanding before you enable it. DPD
+publish no tracking API, but the backend behind their consumer
+tracking site answers unauthenticated. mailroom can use it, and the
+field names were recovered from their site's JavaScript rather than
+from any specification. There is no contract, no versioning promise
+and no SLA, so it may break or change shape without notice. It is off
+by default; set `dpd = true` to opt in. It also needs a
+`deliveryPostalCode` on the parcel record, because DPD keys lookups on
+parcel number plus postcode.
+
+Because DPD's status vocabulary is unpublished, unrecognised event
+wording maps to an unknown status, which leaves the record's
+mail-derived status untouched. A stale status beats a confidently
+wrong one.
+
+Evri, Parcelforce and Yodel have no usable route: their tracking pages
+render client-side behind bot protection, and their internal APIs
+refuse unauthenticated requests. Parcels from those keep their
+mail-derived status. Yodel has additionally migrated to InPost, so
+even the consumer URL now redirects.
+
+USPS v3 retires on 31 July 2027, replaced by an incompatible
+batch-oriented v3r2. That will be a rewrite of `carriers/usps.rs`
+rather than a tweak.
+
+## Endpoints
+
+| Path | What |
+| --- | --- |
+| `/` | Overview: parcels in transit, then recent deliveries |
+| `/parcel/<tracking>` | One parcel with its full history |
+| `/api/parcels` | The same overview as JSON |
+| `/api/parcel/<tracking>` | The raw on-disk record |
+
+## Licence
+
+GPL-3.0-or-later.

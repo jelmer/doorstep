@@ -6,10 +6,14 @@
 //! `ups`, ...), so a parcel record routes to a client without any
 //! translation table.
 //!
-//! Carriers whose tracking is only available through a scraped consumer
-//! website rather than a documented API are deliberately absent: the
-//! record still carries a `trackingUrl` for those, which the dashboard
-//! links to.
+//! Coverage is uneven, because carrier APIs are. Royal Mail, DHL, UPS,
+//! FedEx and USPS have real APIs and get real clients. DPD has no
+//! published API but does have an unauthenticated endpoint behind its
+//! consumer site, which `dpd` uses on an opt-in basis. Evri,
+//! Parcelforce and Yodel have neither: their tracking pages are
+//! JavaScript shells behind bot protection, so parcels from those
+//! keep whatever status their emails gave them and the dashboard
+//! links to the carrier's own tracking page.
 
 use std::collections::HashMap;
 
@@ -18,6 +22,7 @@ use anyhow::Result;
 use crate::parcel::StatusUpdate;
 
 pub mod dhl;
+pub mod dpd;
 pub mod fedex;
 pub mod oauth;
 pub mod royal_mail;
@@ -37,6 +42,24 @@ pub trait Carrier: Send + Sync {
     /// a normal state for a parcel whose label exists but which hasn't
     /// been scanned. Errors are transport or API failures.
     async fn track(&self, tracking_number: &str) -> Result<Option<StatusUpdate>>;
+
+    /// Whether this carrier needs the delivery postcode as well as the
+    /// tracking number. The UK consumer couriers key their lookups on
+    /// both, to stop arbitrary tracking numbers being enumerated.
+    fn needs_postcode(&self) -> bool {
+        false
+    }
+
+    /// Fetch with a delivery postcode. Carriers that don't need one
+    /// ignore it and fall through to [`Carrier::track`].
+    async fn track_with_postcode(
+        &self,
+        tracking_number: &str,
+        postcode: &str,
+    ) -> Result<Option<StatusUpdate>> {
+        let _ = postcode;
+        self.track(tracking_number).await
+    }
 }
 
 /// The set of carriers configured with credentials.

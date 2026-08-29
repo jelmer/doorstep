@@ -96,6 +96,10 @@ pub struct Parcel {
     pub carrier_name: Option<String>,
     pub status: DeliveryStatus,
     pub tracking_url: Option<String>,
+    /// Delivery postcode, when the extractor captured one. The UK
+    /// consumer couriers key their lookups on it as well as the
+    /// tracking number.
+    pub postcode: Option<String>,
     pub description: Option<String>,
     pub merchant: Option<String>,
     pub received_at: Option<DateTime<Utc>>,
@@ -162,6 +166,11 @@ impl Parcel {
             carrier_name,
             status,
             tracking_url: str_field(obj, "trackingUrl").or_else(|| str_field(obj, "url")),
+            postcode: str_field(obj, "deliveryPostalCode").or_else(|| {
+                obj.get("deliveryAddress")
+                    .and_then(Value::as_object)
+                    .and_then(|a| str_field(a, "postalCode"))
+            }),
             description: str_field(obj, "description").or_else(|| str_field(obj, "name")),
             merchant: obj
                 .get("partOfOrder")
