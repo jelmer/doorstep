@@ -47,16 +47,14 @@ pub fn tracking_url_for(carrier_id: &str, tracking_number: &str) -> Option<Strin
         "ups" => format!("https://www.ups.com/track?tracknum={enc}"),
         "fedex" => format!("https://www.fedex.com/fedextrack/?trknbr={enc}"),
         "usps" => format!("https://tools.usps.com/go/TrackConfirmAction?tLabels={enc}"),
-        // bol.com keys its order pages on the order number, which
-        // mailsift stores with a `bol-` prefix to keep it distinct
-        // from other carriers' numbers.
-        "bol" => {
-            let order = tracking.strip_prefix("bol-").unwrap_or(tracking);
-            if order.is_empty() {
-                return None;
-            }
-            format!("https://www.bol.com/nl/nl/order-details/{}/", encode(order))
-        }
+        // bol.com puts order pages behind a login, and the per-order
+        // path could not be confirmed from outside it -- every
+        // candidate redirects to the login before any order lookup.
+        // Link to the order list instead, which is verifiably real;
+        // the order number is on the record for you to match up.
+        // TODO: link straight to the order once the authenticated
+        // path is known.
+        "bol" => "https://www.bol.com/nl/nl/rnwy/account/bestellingen".to_string(),
         _ => return None,
     };
     Some(url)
@@ -169,19 +167,13 @@ mod tests {
     }
 
     #[test]
-    fn bol_strips_its_prefix() {
-        let url = tracking_url_for("bol", "bol-C000C2C9RW").unwrap();
-        assert_eq!(url, "https://www.bol.com/nl/nl/order-details/C000C2C9RW/");
-        // A number without the prefix is used as-is.
+    fn bol_links_to_the_order_list() {
+        // Per-order pages sit behind bol's login and 404 when guessed,
+        // so this is deliberately the list page.
         assert_eq!(
-            tracking_url_for("bol", "C000C2C9RW").unwrap(),
-            "https://www.bol.com/nl/nl/order-details/C000C2C9RW/"
+            tracking_url_for("bol", "bol-C000C2C9RW").unwrap(),
+            "https://www.bol.com/nl/nl/rnwy/account/bestellingen"
         );
-    }
-
-    #[test]
-    fn bol_prefix_alone_yields_nothing() {
-        assert_eq!(tracking_url_for("bol", "bol-"), None);
     }
 
     #[test]
