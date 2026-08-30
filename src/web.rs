@@ -4,6 +4,9 @@
 //! views of the same data so the server doubles as a data source for
 //! other tools.
 
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -408,18 +411,162 @@ fn escape(raw: &str) -> String {
     out
 }
 
+/// Default permission bits for a unix socket. 0666 so a reverse proxy
+/// running as a different user can connect; the socket usually lives
+/// under `$HOME`, where the directory already limits who can reach it.
+pub const DEFAULT_SOCKET_MODE: u32 = 0o666;
+
+/// Where the dashboard listens. Mirrors mailsift's convention so the
+/// two can be deployed the same way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Listen {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
+}
+
+impl Listen {
+    /// Parse `unix:/path/to/sock`, or else a TCP `host:port`.
+    pub fn parse(spec: &str) -> Result<Self> {
+        if let Some(path) = spec.strip_prefix("unix:") {
+            if path.is_empty() {
+                anyhow::bail!("empty unix socket path in listen spec {spec:?}");
+            }
+            return Ok(Self::Unix(PathBuf::from(path)));
+        }
+        let addr = spec
+            .parse()
+            .with_context(|| format!("parsing listen spec {spec:?}"))?;
+        Ok(Self::Tcp(addr))
+    }
+}
+
 /// Serve until the process is asked to stop.
-pub async fn serve(listen: &str, state: AppState) -> Result<()> {
-    let listener = tokio::net::TcpListener::bind(listen)
+pub async fn serve(listen: &str, state: AppState, socket_mode: Option<u32>) -> Result<()> {
+    match Listen::parse(listen)? {
+        Listen::Tcp(addr) => serve_tcp(addr, router(state)).await,
+        Listen::Unix(path) => {
+            serve_unix(
+                &path,
+                router(state),
+                socket_mode.unwrap_or(DEFAULT_SOCKET_MODE),
+            )
+            .await
+        }
+    }
+}
+
+async fn serve_tcp(addr: SocketAddr, app: Router) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .with_context(|| format!("binding {listen}"))?;
-    tracing::info!(addr = %listener.local_addr()?, "listening");
-    axum::serve(listener, router(state))
+        .with_context(|| format!("binding {addr}"))?;
+    tracing::info!(addr = %listener.local_addr().unwrap_or(addr), "listening");
+    axum::serve(listener, app)
         .with_graceful_shutdown(async {
             let _ = tokio::signal::ctrl_c().await;
         })
         .await
         .context("serving HTTP")
+}
+
+/// Accept-loop for a unix socket. axum 0.7's `serve` only takes a
+/// `TcpListener`, so drive hyper directly. Each connection gets its own
+/// task and a `Router` clone, which is cheap -- it is an `Arc` inside.
+async fn serve_unix(path: &Path, app: Router, mode: u32) -> Result<()> {
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder;
+    use std::os::unix::fs::FileTypeExt;
+    use tower_service::Service;
+
+    // A socket left behind by an unclean exit would make bind fail.
+    // Only a socket, though: refusing to unlink anything else keeps a
+    // misconfigured path from eating a regular file.
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                anyhow::bail!("{} exists and is not a socket", path.display());
+            }
+            fs::remove_file(path)
+                .with_context(|| format!("removing stale socket {}", path.display()))?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(e).with_context(|| format!("stat {}", path.display()));
+        }
+    }
+
+    // A socket is created 0777 masked by the umask, so binding at the
+    // final path and chmod-ing after would briefly expose a socket the
+    // caller asked to be private. Bind inside a directory only this
+    // user can enter, set the mode there, then move it into place --
+    // a rename is atomic, so nothing ever observes a loose socket at
+    // the real path. This avoids touching the process-wide umask,
+    // which would race any concurrent file creation.
+    // A bare filename has an empty parent, which means the current
+    // directory rather than no directory at all.
+    let dir = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    // Kept short: the staged path is what actually gets bound, and a
+    // unix socket path is limited to about 108 bytes.
+    let staging = tempfile::Builder::new()
+        .prefix(".s")
+        .tempdir_in(dir)
+        .with_context(|| format!("creating staging dir in {}", dir.display()))?;
+    let staged = staging.path().join("s");
+
+    let listener = tokio::net::UnixListener::bind(&staged).with_context(|| {
+        format!(
+            "binding {} (staged at {}, which must fit the ~108 byte unix socket path limit)",
+            path.display(),
+            staged.display()
+        )
+    })?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&staged)
+            .with_context(|| format!("stat {}", staged.display()))?
+            .permissions();
+        perms.set_mode(mode);
+        fs::set_permissions(&staged, perms)
+            .with_context(|| format!("chmod {}", staged.display()))?;
+    }
+    fs::rename(&staged, path)
+        .with_context(|| format!("moving socket into place at {}", path.display()))?;
+    // The socket now lives at its real path, so the staging directory
+    // is empty and can go. Dropping the guard removes it; doing so
+    // explicitly keeps it from lingering for the life of the server.
+    drop(staging);
+    tracing::info!(path = %path.display(), mode = format!("{mode:o}"), "listening");
+
+    let mut shutdown = std::pin::pin!(tokio::signal::ctrl_c());
+    loop {
+        let (stream, _addr) = tokio::select! {
+            accepted = listener.accept() => accepted.context("accepting unix connection")?,
+            _ = &mut shutdown => break,
+        };
+        let io = TokioIo::new(stream);
+        let app = app.clone();
+        tokio::spawn(async move {
+            let svc = service_fn(move |req: hyper::Request<Incoming>| {
+                let mut app = app.clone();
+                let req = req.map(axum::body::Body::new);
+                async move { app.call(req).await }
+            });
+            if let Err(err) = Builder::new(TokioExecutor::new())
+                .serve_connection(io, svc)
+                .await
+            {
+                tracing::warn!(error = %err, "unix connection failed");
+            }
+        });
+    }
+
+    // The socket is useless once nobody is accepting on it.
+    let _ = fs::remove_file(path);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -429,6 +576,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request;
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
     use tower::ServiceExt;
 
     #[test]
@@ -651,5 +799,162 @@ mod tests {
             .unwrap();
         let body = body_string(response).await;
         assert!(body.contains("href=\"/mailroom/parcel/TQ123GB\""), "{body}");
+    }
+
+    #[test]
+    fn listen_specs_parse() {
+        assert_eq!(
+            Listen::parse("127.0.0.1:8080").unwrap(),
+            Listen::Tcp("127.0.0.1:8080".parse().unwrap())
+        );
+        assert_eq!(
+            Listen::parse("unix:/run/mailroom.sock").unwrap(),
+            Listen::Unix(PathBuf::from("/run/mailroom.sock"))
+        );
+        assert!(Listen::parse("unix:").is_err());
+        assert!(Listen::parse("not-an-address").is_err());
+    }
+
+    /// The whole point of the unix listener: a request written to the
+    /// socket comes back as a real response.
+    #[tokio::test]
+    async fn a_request_over_the_unix_socket_is_served() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp = populated_dir();
+        let sock = tmp.path().join("web.sock");
+        let app = router(test_state(tmp.path()));
+
+        let path = sock.clone();
+        let server = tokio::spawn(async move { serve_unix(&path, app, 0o600).await });
+
+        // The listener binds inside the task, so wait for it to appear.
+        for _ in 0..100 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        stream
+            .write_all(b"GET /api/parcels HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+
+        assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+        assert!(response.contains("TQ123GB"), "{response}");
+
+        server.abort();
+    }
+
+    /// The socket is created 0777 masked by the umask, so a tightened
+    /// mode relies on the umask being narrowed across the bind rather
+    /// than on the chmod that follows.
+    #[tokio::test]
+    async fn a_tightened_socket_is_not_accessible_to_others() {
+        let tmp = populated_dir();
+        let sock = tmp.path().join("web.sock");
+        let app = router(test_state(tmp.path()));
+
+        let path = sock.clone();
+        let server = tokio::spawn(async move { serve_unix(&path, app, 0o600).await });
+        for _ in 0..100 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let mode = fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        server.abort();
+    }
+
+    /// The socket is staged in a temporary directory before being
+    /// moved into place; that directory must not outlive the move.
+    #[tokio::test]
+    async fn staging_leaves_nothing_behind() {
+        let tmp = populated_dir();
+        let sock = tmp.path().join("web.sock");
+        let app = router(test_state(tmp.path()));
+
+        let path = sock.clone();
+        let server = tokio::spawn(async move { serve_unix(&path, app, 0o600).await });
+        for _ in 0..100 {
+            if sock.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(sock.exists(), "socket never appeared");
+
+        let strays: Vec<String> = fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(strays.is_empty(), "staging dir left behind: {strays:?}");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_stale_socket_is_replaced() {
+        let tmp = populated_dir();
+        let sock = tmp.path().join("web.sock");
+
+        // Bind and drop, leaving the socket file behind as an unclean
+        // exit would.
+        let stale = tokio::net::UnixListener::bind(&sock).unwrap();
+        drop(stale);
+        assert!(sock.exists());
+
+        let app = router(test_state(tmp.path()));
+        let path = sock.clone();
+        let server = tokio::spawn(async move { serve_unix(&path, app, 0o600).await });
+
+        for _ in 0..100 {
+            if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            tokio::net::UnixStream::connect(&sock).await.is_ok(),
+            "server did not take over the stale socket path"
+        );
+
+        server.abort();
+    }
+
+    /// A regular file at the socket path is a misconfiguration, not a
+    /// stale socket, so it must not be unlinked.
+    #[tokio::test]
+    async fn a_regular_file_at_the_socket_path_is_not_removed() {
+        let tmp = populated_dir();
+        let occupied = tmp.path().join("not-a-socket");
+        fs::write(&occupied, b"important").unwrap();
+
+        let app = router(test_state(tmp.path()));
+        // Bounded: were the check to regress, serve_unix would bind and
+        // accept forever, and an unbounded await would hang the suite
+        // instead of failing it.
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            serve_unix(&occupied, app, 0o600),
+        )
+        .await
+        .expect("serve_unix should reject the path, not start serving");
+
+        let err = result.unwrap_err();
+        assert!(err.to_string().contains("is not a socket"), "{err}");
+        assert_eq!(fs::read(&occupied).unwrap(), b"important");
     }
 }

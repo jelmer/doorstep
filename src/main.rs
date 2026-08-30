@@ -23,9 +23,16 @@ struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
 
-    /// Address to listen on, overriding the config.
+    /// Where to listen, overriding the config: `host:port` for TCP,
+    /// or `unix:/path/to/sock` for a unix socket.
     #[arg(long)]
     listen: Option<String>,
+
+    /// Permission bits for the unix socket, in octal. Defaults to 0666
+    /// so a reverse proxy running as another user can connect. Ignored
+    /// for TCP listens.
+    #[arg(long, value_parser = mailroom::config::parse_octal_mode)]
+    socket_mode: Option<u32>,
 
     /// Serve the dashboard without polling carriers.
     #[arg(long)]
@@ -72,15 +79,16 @@ async fn main() -> Result<()> {
     };
 
     let listen = args.listen.unwrap_or_else(|| config.listen.clone());
+    let socket_mode = args.socket_mode.or(config.socket_mode);
     if args.no_poll {
-        return web::serve(&listen, state).await;
+        return web::serve(&listen, state, socket_mode).await;
     }
 
     let poller = Poller::new(store, carriers, config.poll_interval());
     // Both tasks stop on ctrl-c; whichever returns first ends the
     // process, and the other is dropped with it.
     tokio::select! {
-        result = web::serve(&listen, state) => result,
+        result = web::serve(&listen, state, socket_mode) => result,
         () = poller.run() => Ok(()),
     }
 }
