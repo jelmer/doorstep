@@ -32,6 +32,11 @@ round and exits, which is what you want from a systemd timer or cron.
     retain_days = 90
     stale_after_days = 365
 
+    # Or listen on a unix socket, which is what you want behind a
+    # reverse proxy on the same host:
+    # listen = "unix:/run/user/1000/mailroom.sock"
+    # socket_mode = "0660"
+
     # Optional: mount under a sub-path behind a reverse proxy.
     # base_path = "/mailroom"
 

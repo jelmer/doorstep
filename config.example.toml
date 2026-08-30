@@ -8,8 +8,16 @@
 # it.
 parcels_dir = "/home/jelmer/Documents/parcels"
 
-# Address for the dashboard.
+# Where the dashboard listens: "host:port" for TCP, or
+# "unix:/path/to/sock" for a unix socket. A socket is the better fit
+# behind a reverse proxy on the same host, since nothing else on the
+# machine can reach it through the network stack.
 listen = "127.0.0.1:8080"
+
+# Permission bits for the unix socket, in octal. Defaults to 0666 so a
+# reverse proxy running as another user can connect; tighten to 0660
+# with a shared group on a multi-user host. Ignored for TCP listens.
+# socket_mode = "0660"
 
 # Seconds between polling rounds. Carrier APIs are rate limited and a
 # parcel rarely changes state more than a few times a day, so hourly is

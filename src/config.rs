@@ -20,6 +20,60 @@ fn default_listen() -> String {
     "127.0.0.1:8080".to_string()
 }
 
+/// Accept a socket mode as a string of octal digits.
+///
+/// A bare TOML integer is refused rather than guessed at. `0660` is not
+/// valid TOML at all; `660` would be decimal 660, which is not the mode
+/// anyone writing it means; and `0o660` is a TOML octal literal that
+/// arrives already decoded, indistinguishable from a decimal 432. All
+/// three read as a permission mode to a human, so rather than pick one
+/// interpretation and silently apply the wrong bits, ask for a quoted
+/// string.
+fn de_octal_mode<'de, D>(de: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let Some(raw) = Option::<toml::Value>::deserialize(de)? else {
+        return Ok(None);
+    };
+    let text = match raw {
+        toml::Value::String(s) => s,
+        toml::Value::Integer(n) => {
+            return Err(D::Error::custom(format!(
+                "socket_mode must be a quoted string of octal digits, \
+                 e.g. \"0660\", not the bare number {n}"
+            )));
+        }
+        other => {
+            return Err(D::Error::custom(format!(
+                "socket_mode must be a quoted string of octal digits, got {}",
+                other.type_str()
+            )));
+        }
+    };
+    parse_octal_mode(&text).map(Some).map_err(D::Error::custom)
+}
+
+/// Parse octal permission bits, with or without a `0`/`0o` prefix, so
+/// `0666`, `0o666` and `666` all mean the same thing.
+pub fn parse_octal_mode(raw: &str) -> Result<u32, String> {
+    let trimmed = raw.trim();
+    let digits = trimmed
+        .strip_prefix("0o")
+        .or_else(|| trimmed.strip_prefix("0O"))
+        .unwrap_or(trimmed);
+    if digits.is_empty() {
+        return Err(format!("invalid octal mode {raw:?}: no digits"));
+    }
+    let mode =
+        u32::from_str_radix(digits, 8).map_err(|e| format!("invalid octal mode {raw:?}: {e}"))?;
+    if mode > 0o7777 {
+        return Err(format!("invalid octal mode {raw:?}: out of range"));
+    }
+    Ok(mode)
+}
+
 /// How long after delivery a parcel keeps being polled. Carriers post
 /// a final "delivered" scan and sometimes a signature image minutes
 /// later, but nothing after that.
@@ -41,9 +95,16 @@ pub struct Config {
     /// mailsift's `parcels_dir`.
     pub parcels_dir: PathBuf,
 
-    /// Address to listen on, `host:port`.
+    /// Where to listen: `host:port` for TCP, or `unix:/path/to/sock`
+    /// for a unix socket.
     #[serde(default = "default_listen")]
     pub listen: String,
+
+    /// Permission bits for the unix socket, in octal. Defaults to
+    /// 0666 so a reverse proxy running as another user can connect.
+    /// Ignored for TCP listens.
+    #[serde(default, deserialize_with = "de_octal_mode")]
+    pub socket_mode: Option<u32>,
 
     /// URL prefix the app is mounted under when behind a reverse
     /// proxy. Empty when served at the site root.
@@ -190,6 +251,70 @@ mod tests {
         fs::write(&path, body).unwrap();
         let loaded = Config::load(&path);
         (tmp, loaded)
+    }
+
+    #[test]
+    fn socket_mode_reads_a_quoted_string_as_octal() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            socket_mode = "0660"
+        "#,
+        );
+        assert_eq!(config.unwrap().socket_mode, Some(0o660));
+    }
+
+    #[test]
+    fn socket_mode_accepts_a_prefixed_string() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            socket_mode = "0o600"
+        "#,
+        );
+        assert_eq!(config.unwrap().socket_mode, Some(0o600));
+    }
+
+    /// A TOML octal literal arrives already decoded, so re-reading it
+    /// as octal would quietly apply the wrong bits. Refuse instead.
+    #[test]
+    fn a_bare_number_socket_mode_is_refused_rather_than_guessed() {
+        for body in [
+            "parcels_dir = \"PARCELS_DIR\"\nsocket_mode = 660",
+            "parcels_dir = \"PARCELS_DIR\"\nsocket_mode = 0o660",
+        ] {
+            let (_tmp, config) = config_from(body);
+            let err = format!("{:#}", config.unwrap_err());
+            assert!(err.contains("quoted string"), "{err}");
+        }
+    }
+
+    #[test]
+    fn socket_mode_defaults_to_unset() {
+        let (_tmp, config) = config_from(r#"parcels_dir = "PARCELS_DIR""#);
+        assert_eq!(config.unwrap().socket_mode, None);
+    }
+
+    #[test]
+    fn a_non_octal_socket_mode_is_rejected() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            socket_mode = "999"
+        "#,
+        );
+        assert!(config.is_err());
+    }
+
+    #[test]
+    fn octal_modes_parse_with_or_without_a_prefix() {
+        assert_eq!(parse_octal_mode("0666"), Ok(0o666));
+        assert_eq!(parse_octal_mode("0o660"), Ok(0o660));
+        assert_eq!(parse_octal_mode("600"), Ok(0o600));
+        assert!(parse_octal_mode("").is_err());
+        assert!(parse_octal_mode("0o").is_err());
+        assert!(parse_octal_mode("888").is_err());
+        assert!(parse_octal_mode("77777").is_err());
     }
 
     #[test]
