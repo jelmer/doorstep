@@ -17,11 +17,11 @@ use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tracing::error;
 
 use crate::parcel::{DeliveryStatus, Parcel};
-use crate::store::Store;
+use crate::store::{SaveOutcome, Store};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -45,7 +45,12 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/parcel/:tracking", get(parcel_detail))
         .route("/api/parcels", get(api_parcels))
-        .route("/api/parcel/:tracking", get(api_parcel))
+        .route(
+            "/api/parcel/:tracking",
+            get(api_parcel)
+                .put(api_put_parcel)
+                .delete(api_delete_parcel),
+        )
         .with_state(state)
 }
 
@@ -336,6 +341,77 @@ async fn api_parcel(State(state): State<AppState>, UrlPath(tracking): UrlPath<St
         Ok(None) => not_found(),
         Err(e) => internal_error("loading parcel", e),
     }
+}
+
+/// Create or replace a parcel record. The URL's tracking number wins:
+/// if the body sets `trackingNumber` to something else it's rejected,
+/// and if it's absent we fill it in.
+async fn api_put_parcel(
+    State(state): State<AppState>,
+    UrlPath(tracking): UrlPath<String>,
+    Json(mut document): Json<Value>,
+) -> Response {
+    if !Store::is_valid_tracking_number(&tracking) {
+        return api_bad_request(&format!("invalid tracking number {tracking:?}"));
+    }
+    let obj = match document.as_object_mut() {
+        Some(obj) => obj,
+        None => return api_bad_request("body must be a JSON object"),
+    };
+    match obj.get("trackingNumber") {
+        Some(Value::String(s)) if s == &tracking => {}
+        Some(Value::String(s)) => {
+            return api_bad_request(&format!(
+                "trackingNumber {s:?} in body does not match URL {tracking:?}"
+            ));
+        }
+        Some(_) => return api_bad_request("trackingNumber must be a string"),
+        None => {
+            obj.insert("trackingNumber".into(), Value::String(tracking.clone()));
+        }
+    }
+    match state.store.save(&tracking, &document) {
+        Ok(SaveOutcome::Created) => (StatusCode::CREATED, Json(document)).into_response(),
+        Ok(SaveOutcome::Replaced) => (StatusCode::OK, Json(document)).into_response(),
+        Err(e) => api_internal_error("saving parcel", &tracking, e),
+    }
+}
+
+/// Remove a parcel record. Missing is 404, not idempotent-silent, so
+/// callers can tell the difference between "gone" and "never there".
+async fn api_delete_parcel(
+    State(state): State<AppState>,
+    UrlPath(tracking): UrlPath<String>,
+) -> Response {
+    if !Store::is_valid_tracking_number(&tracking) {
+        return api_bad_request(&format!("invalid tracking number {tracking:?}"));
+    }
+    match state.store.delete(&tracking) {
+        Ok(true) => StatusCode::NO_CONTENT.into_response(),
+        Ok(false) => api_not_found(),
+        Err(e) => api_internal_error("deleting parcel", &tracking, e),
+    }
+}
+
+fn api_bad_request(message: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
+}
+
+fn api_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "no such parcel" })),
+    )
+        .into_response()
+}
+
+fn api_internal_error(context: &str, tracking: &str, error: anyhow::Error) -> Response {
+    error!(context, tracking, error = %error, "request failed");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "internal error" })),
+    )
+        .into_response()
 }
 
 fn not_found() -> Response {
@@ -786,6 +862,145 @@ mod tests {
             .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
         assert_eq!(parsed["provider"]["@id"], "royal-mail");
+    }
+
+    fn put_request(uri: &str, body: serde_json::Value) -> Request<Body> {
+        Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn api_put_creates_a_new_parcel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router(test_state(tmp.path()));
+        let response = app
+            .oneshot(put_request(
+                "/api/parcel/NEW1",
+                json!({"trackingNumber": "NEW1", "deliveryStatus": "OnItsWay"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("NEW1.json")).unwrap()).unwrap();
+        assert_eq!(on_disk["trackingNumber"], "NEW1");
+        assert_eq!(on_disk["deliveryStatus"], "OnItsWay");
+    }
+
+    #[tokio::test]
+    async fn api_put_replaces_an_existing_parcel() {
+        let tmp = populated_dir();
+        let app = router(test_state(tmp.path()));
+        let response = app
+            .oneshot(put_request(
+                "/api/parcel/TQ123GB",
+                json!({"trackingNumber": "TQ123GB", "deliveryStatus": "Delivered"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("TQ123GB.json")).unwrap())
+                .unwrap();
+        assert_eq!(on_disk["deliveryStatus"], "Delivered");
+        // The previous fields are gone: this is a replace, not a merge.
+        assert!(on_disk.get("provider").is_none());
+    }
+
+    #[tokio::test]
+    async fn api_put_fills_in_a_missing_tracking_number() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router(test_state(tmp.path()));
+        let response = app
+            .oneshot(put_request(
+                "/api/parcel/AUTO1",
+                json!({"deliveryStatus": "OnItsWay"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let parsed: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(parsed["trackingNumber"], "AUTO1");
+    }
+
+    #[tokio::test]
+    async fn api_put_rejects_a_mismatched_tracking_number() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router(test_state(tmp.path()));
+        let response = app
+            .oneshot(put_request(
+                "/api/parcel/URL1",
+                json!({"trackingNumber": "OTHER"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!tmp.path().join("URL1.json").exists());
+        assert!(!tmp.path().join("OTHER.json").exists());
+    }
+
+    #[tokio::test]
+    async fn api_put_rejects_a_non_object_body() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router(test_state(tmp.path()));
+        let response = app
+            .oneshot(put_request("/api/parcel/X1", json!([1, 2, 3])))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn api_put_rejects_an_invalid_tracking_number() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router(test_state(tmp.path()));
+        let response = app
+            .oneshot(put_request(
+                "/api/parcel/bad.name",
+                json!({"trackingNumber": "bad.name"}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn api_delete_removes_a_parcel() {
+        let tmp = populated_dir();
+        let app = router(test_state(tmp.path()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/parcel/TQ123GB")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert!(!tmp.path().join("TQ123GB.json").exists());
+    }
+
+    #[tokio::test]
+    async fn api_delete_missing_is_404() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router(test_state(tmp.path()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri("/api/parcel/NOSUCH")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

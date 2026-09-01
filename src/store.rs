@@ -15,6 +15,13 @@ use tracing::warn;
 
 use crate::parcel::Parcel;
 
+/// Whether a save call created a new record or replaced an existing one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveOutcome {
+    Created,
+    Replaced,
+}
+
 /// The parcels directory mailsift files into.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -73,6 +80,29 @@ impl Store {
         Parcel::load(&path).map(Some)
     }
 
+    /// Save a parcel document under the given tracking number, returning
+    /// whether it created a new file or replaced an existing one.
+    pub fn save(&self, tracking_number: &str, document: &Value) -> Result<SaveOutcome> {
+        let path = self.path_for(tracking_number)?;
+        let existed = path.exists();
+        self.write(&path, document)?;
+        Ok(if existed {
+            SaveOutcome::Replaced
+        } else {
+            SaveOutcome::Created
+        })
+    }
+
+    /// Remove a parcel file, returning whether one was actually there.
+    pub fn delete(&self, tracking_number: &str) -> Result<bool> {
+        let path = self.path_for(tracking_number)?;
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("removing {}", path.display())),
+        }
+    }
+
     /// Write a parcel document back, atomically: write a sibling
     /// temporary file and rename over the target, so a reader (mailsift
     /// or our own web handlers) never sees a half-written record.
@@ -101,15 +131,22 @@ impl Store {
         Ok(())
     }
 
+    /// Whether a tracking number is safe to use as a filename: same
+    /// check `path_for` enforces, exposed for callers that want to
+    /// reject bad input before touching the store.
+    pub fn is_valid_tracking_number(tracking_number: &str) -> bool {
+        !tracking_number.is_empty()
+            && tracking_number
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    }
+
     /// Resolve a tracking number to its file, rejecting anything that
     /// would escape the parcels directory. Tracking numbers reach us
     /// from URL paths, so this is a traversal guard, not a formality.
     fn path_for(&self, tracking_number: &str) -> Result<PathBuf> {
         anyhow::ensure!(
-            !tracking_number.is_empty()
-                && tracking_number
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'),
+            Self::is_valid_tracking_number(tracking_number),
             "invalid tracking number {tracking_number:?}"
         );
         Ok(self.dir.join(format!("{tracking_number}.json")))
@@ -209,5 +246,44 @@ mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert_eq!(leftovers, Vec::<String>::new());
+    }
+
+    #[test]
+    fn save_reports_created_versus_replaced() {
+        let (_tmp, store) = store_with(&[]);
+        assert_eq!(
+            store
+                .save("NEW1", &json!({"trackingNumber": "NEW1"}))
+                .unwrap(),
+            SaveOutcome::Created
+        );
+        assert_eq!(
+            store
+                .save(
+                    "NEW1",
+                    &json!({"trackingNumber": "NEW1", "deliveryStatus": "Delivered"})
+                )
+                .unwrap(),
+            SaveOutcome::Replaced
+        );
+        assert_eq!(
+            store.load("NEW1").unwrap().unwrap().status,
+            crate::parcel::DeliveryStatus::Delivered
+        );
+    }
+
+    #[test]
+    fn delete_reports_whether_a_file_was_there() {
+        let (_tmp, store) = store_with(&[("TQ1.json", json!({"trackingNumber": "TQ1"}))]);
+        assert!(store.delete("TQ1").unwrap());
+        assert!(store.load("TQ1").unwrap().is_none());
+        assert!(!store.delete("TQ1").unwrap());
+    }
+
+    #[test]
+    fn save_and_delete_reject_traversal_attempts() {
+        let (_tmp, store) = store_with(&[]);
+        assert!(store.save("../evil", &json!({})).is_err());
+        assert!(store.delete("../evil").is_err());
     }
 }

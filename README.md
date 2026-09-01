@@ -105,12 +105,14 @@ delivery is history, not uncertainty.
 
 ## Endpoints
 
-| Path | What |
-| --- | --- |
-| `/` | Overview: parcels in transit, then recent deliveries |
-| `/parcel/<tracking>` | One parcel with its full history |
-| `/api/parcels` | The same overview as JSON |
-| `/api/parcel/<tracking>` | The raw on-disk record |
+| Method | Path | What |
+| --- | --- | --- |
+| GET | `/` | Overview: parcels in transit, then recent deliveries |
+| GET | `/parcel/<tracking>` | One parcel with its full history |
+| GET | `/api/parcels` | The same overview as JSON |
+| GET | `/api/parcel/<tracking>` | The raw on-disk record |
+| PUT | `/api/parcel/<tracking>` | Create or replace the record; body is the parcel JSON |
+| DELETE | `/api/parcel/<tracking>` | Remove the record |
 
 ## Licence
 
