@@ -111,7 +111,9 @@ delivery is history, not uncertainty.
 | GET | `/parcel/<tracking>` | One parcel with its full history |
 | GET | `/add` | HTML form for entering a parcel by hand |
 | POST | `/add` | Handle the form submission and redirect to the new parcel |
+| GET | `/stats` | Aggregate figures over every record on disk |
 | GET | `/api/parcels` | The same overview as JSON |
+| GET | `/api/stats` | The same statistics as JSON |
 | GET | `/api/parcel/<tracking>` | The raw on-disk record |
 | PUT | `/api/parcel/<tracking>` | Create or replace the record; body is the parcel JSON |
 | DELETE | `/api/parcel/<tracking>` | Remove the record |

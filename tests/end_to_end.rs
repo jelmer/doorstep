@@ -134,6 +134,32 @@ async fn api_reflects_the_same_split() {
 }
 
 #[tokio::test]
+async fn statistics_page_summarises_the_directory() {
+    let tmp = parcels_dir();
+    let (status, body) = get(tmp.path(), "/stats").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Statistics"), "{body}");
+    assert!(body.contains("Total parcels"), "{body}");
+    assert!(body.contains("Royal Mail"), "{body}");
+    assert!(body.contains("DHL"), "{body}");
+
+    let (status, body) = get(tmp.path(), "/api/stats").await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["total"], 2);
+    assert_eq!(parsed["active"], 1);
+    assert_eq!(parsed["delivered"], 1);
+    let labels: Vec<&str> = parsed["by_carrier"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["label"].as_str().unwrap())
+        .collect();
+    assert!(labels.contains(&"Royal Mail"), "{parsed}");
+    assert!(labels.contains(&"DHL"), "{parsed}");
+}
+
+#[tokio::test]
 async fn polling_moves_a_parcel_from_current_to_previous() {
     let tmp = parcels_dir();
     let store = Arc::new(Store::new(tmp.path().to_path_buf()));
