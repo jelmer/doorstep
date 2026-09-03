@@ -20,12 +20,19 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tracing::error;
 
+use crate::carriers::Registry;
 use crate::parcel::{DeliveryStatus, Parcel};
+use crate::poller::{RefreshOutcome, refresh_parcel};
 use crate::store::{SaveOutcome, Store};
 
 #[derive(Clone)]
 pub struct AppState {
     pub store: Arc<Store>,
+    /// The carrier clients used both by the poller and by the manual
+    /// refresh button. May be empty if no credentials are configured;
+    /// refresh handlers report that back to the caller rather than
+    /// silently doing nothing.
+    pub carriers: Arc<Registry>,
     /// URL prefix the app is mounted under, without a trailing slash.
     pub base_path: String,
     /// How long a delivered parcel stays listed.
@@ -45,12 +52,20 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/add", get(add_form).post(add_submit))
         .route("/parcel/:tracking", get(parcel_detail))
+        .route(
+            "/parcel/:tracking/refresh",
+            axum::routing::post(refresh_form),
+        )
         .route("/api/parcels", get(api_parcels))
         .route(
             "/api/parcel/:tracking",
             get(api_parcel)
                 .put(api_put_parcel)
                 .delete(api_delete_parcel),
+        )
+        .route(
+            "/api/parcel/:tracking/refresh",
+            axum::routing::post(api_refresh_parcel),
         )
         .with_state(state)
 }
@@ -272,6 +287,23 @@ async fn parcel_detail(
             ));
         }
         body.push_str("</tbody>\n</table>\n");
+    }
+
+    // Only offer to refresh parcels the poller would actually ask
+    // about: terminal parcels stay put, and one with no configured
+    // carrier client has nothing to refresh from.
+    if parcel.is_active()
+        && parcel
+            .carrier_id
+            .as_deref()
+            .is_some_and(|id| state.carriers.get(id).is_some())
+    {
+        body.push_str(&format!(
+            "<form method=\"post\" action=\"{}\" class=\"refresh\">\
+             <button type=\"submit\">Refresh from carrier</button>\
+             </form>\n",
+            escape(&state.url(&format!("/parcel/{}/refresh", parcel.tracking_number)))
+        ));
     }
 
     body.push_str(&format!(
@@ -593,6 +625,75 @@ async fn api_delete_parcel(
     }
 }
 
+/// Poll the carrier for this parcel right now, without waiting for the
+/// next scheduled round. On success returns the updated JSON record.
+async fn api_refresh_parcel(
+    State(state): State<AppState>,
+    UrlPath(tracking): UrlPath<String>,
+) -> Response {
+    if !Store::is_valid_tracking_number(&tracking) {
+        return api_bad_request(&format!("invalid tracking number {tracking:?}"));
+    }
+    let parcel = match state.store.load(&tracking) {
+        Ok(Some(parcel)) => parcel,
+        Ok(None) => return api_not_found(),
+        Err(e) => return api_internal_error("loading parcel", &tracking, e),
+    };
+    let outcome = match refresh_parcel(&state.store, &state.carriers, &parcel).await {
+        Ok(outcome) => outcome,
+        Err(e) => return api_internal_error("refreshing parcel", &tracking, e),
+    };
+    let reloaded = match state.store.load(&tracking) {
+        Ok(Some(parcel)) => parcel,
+        Ok(None) => {
+            return api_internal_error(
+                "reloading parcel after refresh",
+                &tracking,
+                anyhow::anyhow!("parcel disappeared during refresh"),
+            );
+        }
+        Err(e) => return api_internal_error("reloading parcel after refresh", &tracking, e),
+    };
+    Json(json!({
+        "outcome": refresh_outcome_slug(outcome),
+        "parcel": reloaded.raw,
+    }))
+    .into_response()
+}
+
+/// The form-post handler for the dashboard's Refresh button: run the
+/// same refresh as the API, then redirect back to the detail page so
+/// a browser reload doesn't re-post.
+async fn refresh_form(
+    State(state): State<AppState>,
+    UrlPath(tracking): UrlPath<String>,
+) -> Response {
+    if !Store::is_valid_tracking_number(&tracking) {
+        return not_found();
+    }
+    let parcel = match state.store.load(&tracking) {
+        Ok(Some(parcel)) => parcel,
+        Ok(None) => return not_found(),
+        Err(e) => return internal_error("loading parcel", e),
+    };
+    if let Err(e) = refresh_parcel(&state.store, &state.carriers, &parcel).await {
+        return internal_error("refreshing parcel", e);
+    }
+    let target = state.url(&format!("/parcel/{}", parcel.tracking_number));
+    (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response()
+}
+
+fn refresh_outcome_slug(outcome: RefreshOutcome) -> &'static str {
+    match outcome {
+        RefreshOutcome::Updated => "updated",
+        RefreshOutcome::Unchanged => "unchanged",
+        RefreshOutcome::NoRecord => "no_record",
+        RefreshOutcome::NoCarrier => "no_carrier",
+        RefreshOutcome::CarrierNotConfigured => "carrier_not_configured",
+        RefreshOutcome::PostcodeRequired => "postcode_required",
+    }
+}
+
 fn api_bad_request(message: &str) -> Response {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": message }))).into_response()
 }
@@ -675,6 +776,7 @@ dd { margin: 0 0 0.6rem 0; }
 form label { display: inline-block; }
 form input[type=\"text\"], form select { min-width: 20rem; padding: 0.2rem 0.3rem; }
 button { padding: 0.4rem 0.8rem; }
+form.refresh { margin: 1rem 0; }
 ";
 
 fn escape(raw: &str) -> String {
@@ -945,6 +1047,7 @@ mod tests {
     fn test_state(dir: &std::path::Path) -> AppState {
         AppState {
             store: Arc::new(Store::new(dir.to_path_buf())),
+            carriers: Arc::new(Registry::new()),
             base_path: String::new(),
             retain_days: 90,
             stale_after_days: 365,
@@ -1358,6 +1461,254 @@ mod tests {
             response.headers()[header::LOCATION].to_str().unwrap(),
             "/mailroom/parcel/BP1"
         );
+    }
+
+    /// A carrier that returns a canned answer, for the refresh tests.
+    struct StubCarrier {
+        id: &'static str,
+        update: Option<crate::parcel::StatusUpdate>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::carriers::Carrier for StubCarrier {
+        fn id(&self) -> &str {
+            self.id
+        }
+        async fn track(
+            &self,
+            _tracking_number: &str,
+        ) -> anyhow::Result<Option<crate::parcel::StatusUpdate>> {
+            Ok(self.update.clone())
+        }
+    }
+
+    fn state_with_carrier(
+        dir: &std::path::Path,
+        id: &'static str,
+        update: Option<crate::parcel::StatusUpdate>,
+    ) -> AppState {
+        let mut registry = Registry::new();
+        registry.insert(Box::new(StubCarrier { id, update }));
+        AppState {
+            store: Arc::new(Store::new(dir.to_path_buf())),
+            carriers: Arc::new(registry),
+            base_path: String::new(),
+            retain_days: 90,
+            stale_after_days: 365,
+        }
+    }
+
+    #[tokio::test]
+    async fn api_refresh_writes_a_new_status_and_returns_the_updated_record() {
+        let tmp = populated_dir();
+        let update = crate::parcel::StatusUpdate {
+            status: crate::parcel::DeliveryStatus::Delivered,
+            description: Some("Delivered".into()),
+            location: Some("Doorstep".into()),
+            expected_arrival: None,
+            delivered_at: None,
+            source: "royal-mail".into(),
+        };
+        let app = router(state_with_carrier(tmp.path(), "royal-mail", Some(update)));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/parcel/TQ123GB/refresh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["outcome"], "updated");
+        assert_eq!(body["parcel"]["deliveryStatus"], "Delivered");
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("TQ123GB.json")).unwrap())
+                .unwrap();
+        assert_eq!(on_disk["deliveryStatus"], "Delivered");
+    }
+
+    #[tokio::test]
+    async fn api_refresh_reports_unchanged_when_the_carrier_repeats_itself() {
+        let tmp = populated_dir();
+        let update = crate::parcel::StatusUpdate {
+            status: crate::parcel::DeliveryStatus::OutForDelivery,
+            description: None,
+            location: None,
+            expected_arrival: None,
+            delivered_at: None,
+            source: "royal-mail".into(),
+        };
+        let app = router(state_with_carrier(tmp.path(), "royal-mail", Some(update)));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/parcel/TQ123GB/refresh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["outcome"], "unchanged");
+    }
+
+    #[tokio::test]
+    async fn api_refresh_reports_when_no_carrier_client_is_configured() {
+        let tmp = populated_dir();
+        let app = router(test_state(tmp.path()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/parcel/TQ123GB/refresh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(body["outcome"], "carrier_not_configured");
+    }
+
+    #[tokio::test]
+    async fn api_refresh_missing_parcel_is_404() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router(test_state(tmp.path()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/parcel/NOSUCH/refresh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn api_refresh_rejects_an_invalid_tracking_number() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = router(test_state(tmp.path()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/parcel/bad.name/refresh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn refresh_form_redirects_back_to_the_detail_page() {
+        let tmp = populated_dir();
+        let update = crate::parcel::StatusUpdate {
+            status: crate::parcel::DeliveryStatus::Delivered,
+            description: Some("Delivered".into()),
+            location: None,
+            expected_arrival: None,
+            delivered_at: None,
+            source: "royal-mail".into(),
+        };
+        let app = router(state_with_carrier(tmp.path(), "royal-mail", Some(update)));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/parcel/TQ123GB/refresh")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION].to_str().unwrap(),
+            "/parcel/TQ123GB"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_button_appears_only_for_active_supported_parcels() {
+        let tmp = populated_dir();
+        // Add a delivered parcel and one with an unsupported carrier.
+        std::fs::write(
+            tmp.path().join("DONE.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "DONE",
+                "deliveryStatus": "Delivered",
+                "provider": {"@id": "royal-mail", "name": "Royal Mail"},
+                "actualDeliveryTime": "2026-08-28T10:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("EVRI1.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "EVRI1",
+                "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "evri", "name": "Evri"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let app = router(state_with_carrier(tmp.path(), "royal-mail", None));
+
+        // Active + supported: shows the button.
+        let body = body_string(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/parcel/TQ123GB")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(body.contains("Refresh from carrier"), "{body}");
+
+        // Delivered: no button.
+        let body = body_string(
+            app.clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/parcel/DONE")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(!body.contains("Refresh from carrier"), "{body}");
+
+        // Unsupported/unconfigured carrier: no button.
+        let body = body_string(
+            app.oneshot(
+                Request::builder()
+                    .uri("/parcel/EVRI1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(!body.contains("Refresh from carrier"), "{body}");
     }
 
     #[tokio::test]

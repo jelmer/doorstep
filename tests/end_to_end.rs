@@ -82,6 +82,7 @@ fn parcels_dir() -> tempfile::TempDir {
 fn state(dir: &std::path::Path) -> AppState {
     AppState {
         store: Arc::new(Store::new(dir.to_path_buf())),
+        carriers: Arc::new(Registry::new()),
         base_path: String::new(),
         retain_days: 3650,
         stale_after_days: 365,

@@ -73,6 +73,7 @@ async fn main() -> Result<()> {
 
     let state = AppState {
         store: Arc::clone(&store),
+        carriers: Arc::clone(&carriers),
         base_path: web::normalise_base_path(&config.base_path),
         retain_days: config.retain_days,
         stale_after_days: config.stale_after_days,

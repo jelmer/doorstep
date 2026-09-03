@@ -115,6 +115,7 @@ delivery is history, not uncertainty.
 | GET | `/api/parcel/<tracking>` | The raw on-disk record |
 | PUT | `/api/parcel/<tracking>` | Create or replace the record; body is the parcel JSON |
 | DELETE | `/api/parcel/<tracking>` | Remove the record |
+| POST | `/api/parcel/<tracking>/refresh` | Poll the carrier now instead of waiting for the next round |
 
 The add-parcel form covers the common case: a tracking number, and
 optionally a carrier from the dropdown, a description, and an initial
