@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 /// Where a parcel is in its journey. Mirrors schema.org's
 /// `DeliveryEvent` vocabulary, which is what extractors emit into
 /// `deliveryStatus`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 pub enum DeliveryStatus {
     Scheduled,
     OnItsWay,

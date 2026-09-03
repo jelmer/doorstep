@@ -23,6 +23,7 @@ use tracing::error;
 use crate::carriers::Registry;
 use crate::parcel::{DeliveryStatus, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
+use crate::stats::Stats;
 use crate::store::{SaveOutcome, Store};
 
 #[derive(Clone)]
@@ -53,6 +54,7 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/stats", get(stats_page))
         .route("/add", get(add_form).post(add_submit))
         .route("/parcel/:tracking", get(parcel_detail))
         .route(
@@ -60,6 +62,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(refresh_form),
         )
         .route("/api/parcels", get(api_parcels))
+        .route("/api/stats", get(api_stats))
         .route(
             "/api/parcel/:tracking",
             get(api_parcel)
@@ -190,10 +193,12 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
         "<h1>Parcels</h1>\n<p class=\"meta\">\
          <span data-count=\"transit\">{}</span> in transit, \
          <span data-count=\"delivered\">{}</span> delivered \
-         <a class=\"action\" href=\"{}\">Add a parcel</a></p>\n",
+         <a class=\"action\" href=\"{}\">Add a parcel</a> \
+         <a class=\"action\" href=\"{}\">Statistics</a></p>\n",
         current.len(),
         previous.len(),
         escape(&state.url("/add")),
+        escape(&state.url("/stats")),
     ));
 
     body.push_str(&search_form(&state, &query));
@@ -774,6 +779,120 @@ async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQue
     .into_response()
 }
 
+async fn api_stats(State(state): State<AppState>) -> Response {
+    let parcels = match state.store.load_all() {
+        Ok(parcels) => parcels,
+        Err(e) => return internal_error("loading parcels", e),
+    };
+    Json(Stats::compute(&parcels, Utc::now(), state.stale_after_days)).into_response()
+}
+
+async fn stats_page(State(state): State<AppState>) -> Response {
+    let parcels = match state.store.load_all() {
+        Ok(parcels) => parcels,
+        Err(e) => return internal_error("loading parcels", e),
+    };
+    let stats = Stats::compute(&parcels, Utc::now(), state.stale_after_days);
+    Html(page("Statistics", &render_stats(&state, &stats))).into_response()
+}
+
+fn render_stats(state: &AppState, stats: &Stats) -> String {
+    let mut body = format!(
+        "<p><a href=\"{}\">&larr; All parcels</a></p>\n<h1>Statistics</h1>\n",
+        escape(&state.url("/")),
+    );
+
+    body.push_str("<h2>Overview</h2>\n<dl>\n");
+    body.push_str(&definition("Total parcels", &stats.total.to_string()));
+    body.push_str(&definition("In transit", &stats.active.to_string()));
+    body.push_str(&definition("Delivered", &stats.delivered.to_string()));
+    body.push_str(&definition("Overdue", &stats.overdue.to_string()));
+    body.push_str("</dl>\n");
+
+    body.push_str("<h2>By status</h2>\n");
+    body.push_str(&count_table(&stats.by_status, "Status"));
+
+    body.push_str("<h2>By carrier</h2>\n");
+    body.push_str(&count_table(&stats.by_carrier, "Carrier"));
+
+    body.push_str("<h2>By merchant</h2>\n");
+    if stats.by_merchant.is_empty() {
+        body.push_str("<p class=\"empty\">No merchants recorded.</p>\n");
+    } else {
+        body.push_str(&count_table(&stats.by_merchant, "Merchant"));
+    }
+
+    body.push_str("<h2>Deliveries in the last 12 months</h2>\n");
+    body.push_str(&months_chart(&stats.deliveries_by_month));
+
+    body.push_str("<h2>Time in transit</h2>\n");
+    if let Some(dt) = &stats.delivery_time {
+        body.push_str("<dl>\n");
+        body.push_str(&definition(
+            "Sample",
+            &format!("{} delivered parcels", dt.sample),
+        ));
+        body.push_str(&definition("Median", &format!("{} days", dt.median_days)));
+        body.push_str(&definition("Mean", &format!("{} days", dt.mean_days)));
+        body.push_str(&definition("Longest", &format!("{} days", dt.max_days)));
+        body.push_str("</dl>\n");
+    } else {
+        body.push_str(
+            "<p class=\"empty\">No delivered parcel has both a first-seen \
+             timestamp and a delivery timestamp yet.</p>\n",
+        );
+    }
+
+    body
+}
+
+fn count_table(buckets: &[crate::stats::Bucket], label: &str) -> String {
+    if buckets.is_empty() {
+        return String::from("<p class=\"empty\">Nothing to show.</p>\n");
+    }
+    let total: usize = buckets.iter().map(|b| b.count).sum();
+    let mut out = format!(
+        "<table>\n<thead><tr><th>{}</th><th>Count</th><th>Share</th></tr>\
+         </thead>\n<tbody>\n",
+        escape(label)
+    );
+    for b in buckets {
+        let share = ((b.count * 100 + total / 2).checked_div(total)).unwrap_or(0);
+        out.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}%</td></tr>\n",
+            escape(&b.label),
+            b.count,
+            share,
+        ));
+    }
+    out.push_str("</tbody>\n</table>\n");
+    out
+}
+
+/// A simple horizontal bar chart, one row per month, drawn with a
+/// span whose width is proportional to the highest month's count. No
+/// SVG, no JavaScript.
+fn months_chart(months: &[crate::stats::MonthCount]) -> String {
+    let peak = months.iter().map(|m| m.count).max().unwrap_or(0);
+    if peak == 0 {
+        return String::from("<p class=\"empty\">No deliveries in the last year.</p>\n");
+    }
+    let mut out = String::from("<table class=\"chart\">\n<tbody>\n");
+    for m in months {
+        let width = (m.count * 100) / peak;
+        out.push_str(&format!(
+            "<tr><th scope=\"row\">{}</th>\
+             <td class=\"bar\"><span style=\"width:{}%\"></span></td>\
+             <td class=\"count\">{}</td></tr>\n",
+            escape(&m.month),
+            width,
+            m.count,
+        ));
+    }
+    out.push_str("</tbody>\n</table>\n");
+    out
+}
+
 /// The full on-disk record, so callers can see fields mailroom's own
 /// model doesn't model.
 async fn api_parcel(State(state): State<AppState>, UrlPath(tracking): UrlPath<String>) -> Response {
@@ -993,6 +1112,12 @@ form.filter { margin: 1rem 0; display: flex; flex-wrap: wrap; gap: 0.6rem;
               align-items: end; }
 form.filter input[type=\"search\"] { min-width: 18rem; padding: 0.2rem 0.3rem; }
 form.filter select { min-width: 10rem; padding: 0.2rem 0.3rem; }
+table.chart th[scope=\"row\"] { font-family: ui-monospace, monospace; font-weight: 400;
+                                width: 6rem; opacity: 0.8; }
+table.chart td.bar { width: 100%; }
+table.chart td.bar span { display: block; height: 0.9rem; background: #1565c088;
+                          border-radius: 0.2rem; min-width: 1px; }
+table.chart td.count { text-align: right; width: 3rem; font-variant-numeric: tabular-nums; }
 ";
 
 /// Client-side incremental filter for the index. Mirrors what

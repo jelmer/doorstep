@@ -12,6 +12,7 @@ pub mod carriers;
 pub mod config;
 pub mod parcel;
 pub mod poller;
+pub mod stats;
 pub mod store;
 pub mod tracking_url;
 pub mod web;
