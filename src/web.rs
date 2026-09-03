@@ -673,7 +673,6 @@ fn render_add_form(
          <input type=\"text\" name=\"description\" value=\"{}\"></label></p>\n",
         escape(&v.description),
     ));
-    body.push_str(&status_field(&v.delivery_status));
     body.push_str("<p><button type=\"submit\">Add parcel</button></p>\n");
     body.push_str("</form>\n");
     body
@@ -690,36 +689,6 @@ fn carrier_field(selected: &str) -> String {
         out.push_str(&format!(
             "<option value=\"{}\"{}>{}</option>\n",
             escape(id),
-            sel,
-            escape(label),
-        ));
-    }
-    out.push_str("</select></label></p>\n");
-    out
-}
-
-fn status_field(selected: &str) -> String {
-    let options = [
-        ("OnItsWay", "On its way"),
-        ("Scheduled", "Scheduled"),
-        ("OutForDelivery", "Out for delivery"),
-        ("Delivered", "Delivered"),
-        ("Returned", "Returned"),
-        ("Problem", "Problem"),
-    ];
-    // Blank submit defaults to OnItsWay, so treat that as the initially
-    // selected option too.
-    let effective = if selected.is_empty() {
-        "OnItsWay"
-    } else {
-        selected
-    };
-    let mut out = String::from("<p><label>Initial status<br>\n<select name=\"delivery_status\">\n");
-    for (value, label) in options {
-        let sel = if value == effective { " selected" } else { "" };
-        out.push_str(&format!(
-            "<option value=\"{}\"{}>{}</option>\n",
-            escape(value),
             sel,
             escape(label),
         ));
