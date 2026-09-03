@@ -1236,7 +1236,7 @@ fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> St
          <span class=\"mono\">config.toml</span>). \
          Leave the secret field blank to keep the one on file; use \
          Remove to clear a carrier entirely. \
-         DPD and PostNL need no credentials -- they run automatically \
+         Some carriers need no credentials and are polled automatically \
          when a parcel record points at them.</p>\n",
         escape(&state.url("/")),
         escape(
@@ -3176,8 +3176,9 @@ mod tests {
         // And the credentials hint asks for a secret to enable it.
         assert!(body.contains("required to enable"), "{body}");
         // Keyless carriers are no longer form-toggled -- the panel
-        // says so and doesn't render them as fieldsets.
-        assert!(body.contains("DPD and PostNL"), "{body}");
+        // notes that some carriers need no credentials and doesn't
+        // render them as fieldsets.
+        assert!(body.contains("need no credentials"), "{body}");
         assert!(!body.contains("dpd_enabled"), "{body}");
         // Every credentialed carrier links to where its credentials
         // are issued. Pinning the exact URLs in tests is churn every
