@@ -270,6 +270,17 @@ impl Parcel {
         self.effective_status()
     }
 
+    /// Whether the carrier's own promise date has slipped: an expected
+    /// arrival strictly before today's UTC date on a parcel that has not
+    /// reached a terminal state. Parcels without an expected date are
+    /// never overdue -- silence is not the same as a missed promise.
+    pub fn is_overdue(&self, now: DateTime<Utc>) -> bool {
+        match self.expected_arrival {
+            Some(date) if date < now.date_naive() => !self.effective_status().is_final(),
+            _ => false,
+        }
+    }
+
     /// When the parcel last did something in the real world, as
     /// opposed to when we happened to read the mail about it.
     fn last_event_time(&self) -> Option<DateTime<Utc>> {
@@ -633,6 +644,46 @@ mod tests {
         // Exactly 365 days is not yet stale; a day later is.
         assert!(!parcel.is_stale(at("2026-08-29T12:00:00Z"), 365));
         assert!(parcel.is_stale(at("2026-08-30T12:00:01Z"), 365));
+    }
+
+    #[test]
+    fn expected_arrival_in_the_past_is_overdue() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay",
+            "expectedArrivalUntil": "2026-08-20"
+        }));
+        assert!(parcel.is_overdue(at("2026-08-29T12:00:00Z")));
+    }
+
+    #[test]
+    fn expected_arrival_today_or_later_is_not_overdue() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay",
+            "expectedArrivalUntil": "2026-08-29"
+        }));
+        assert!(!parcel.is_overdue(at("2026-08-29T12:00:00Z")));
+        assert!(!parcel.is_overdue(at("2026-08-28T23:00:00Z")));
+    }
+
+    #[test]
+    fn a_delivered_parcel_is_not_overdue() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "Delivered",
+            "expectedArrivalUntil": "2026-08-20"
+        }));
+        assert!(!parcel.is_overdue(at("2026-08-29T12:00:00Z")));
+    }
+
+    #[test]
+    fn a_parcel_with_no_expected_arrival_is_not_overdue() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay"
+        }));
+        assert!(!parcel.is_overdue(at("2026-08-29T12:00:00Z")));
     }
 
     #[test]
