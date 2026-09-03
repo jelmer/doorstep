@@ -234,6 +234,9 @@ impl From<TrackResponse> for StatusUpdate {
                 }),
             delivered_at,
             source: "usps".to_string(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         }
     }
 }

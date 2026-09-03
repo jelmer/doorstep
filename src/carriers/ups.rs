@@ -214,6 +214,9 @@ impl From<Package> for StatusUpdate {
             expected_arrival: dated("RDD").or_else(|| dated("SDD")),
             delivered_at,
             source: "ups".to_string(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         }
     }
 }

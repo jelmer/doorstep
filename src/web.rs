@@ -514,6 +514,63 @@ async fn parcel_detail(
     }
     body.push_str("</dl>\n");
 
+    if let Some(pickup) = parcel.pickup() {
+        body.push_str("<h2>Pickup</h2>\n<dl>\n");
+        if let Some(location) = &pickup.location {
+            body.push_str(&definition("At", location));
+        }
+        if let Some(code) = &pickup.pickup_code {
+            body.push_str(&format!(
+                "<dt>Collection code</dt><dd class=\"mono\">{}</dd>\n",
+                escape(code),
+            ));
+        }
+        if let Some(from) = pickup.pickup_available_from {
+            body.push_str(&definition(
+                "Available from",
+                &from.format("%Y-%m-%d %H:%M").to_string(),
+            ));
+        }
+        if let Some(through) = pickup.pickup_available_through {
+            body.push_str(&definition(
+                "Collect by",
+                &through.format("%Y-%m-%d %H:%M").to_string(),
+            ));
+        }
+        body.push_str("</dl>\n");
+    }
+
+    if let Some(item) = parcel.item_shipped() {
+        let name = item.get("name").and_then(Value::as_str);
+        let image = item.get("image").and_then(|v| match v {
+            Value::String(s) => Some(s.as_str()),
+            // schema.org allows image to be a URL or an ImageObject;
+            // handle the object form by looking for `contentUrl`.
+            Value::Object(o) => o.get("contentUrl").and_then(Value::as_str),
+            _ => None,
+        });
+        let url = item.get("url").and_then(Value::as_str);
+        if name.is_some() || image.is_some() {
+            body.push_str("<h2>Item</h2>\n");
+            if let Some(src) = image {
+                body.push_str(&format!(
+                    "<p><img src=\"{}\" alt=\"\" style=\"max-height:8rem\"></p>\n",
+                    escape(src),
+                ));
+            }
+            if let Some(name) = name {
+                match url {
+                    Some(u) => body.push_str(&format!(
+                        "<p><a href=\"{}\" rel=\"noopener noreferrer\">{}</a></p>\n",
+                        escape(u),
+                        escape(name),
+                    )),
+                    None => body.push_str(&format!("<p>{}</p>\n", escape(name))),
+                }
+            }
+        }
+    }
+
     body.push_str("<h2>History</h2>\n");
     if parcel.events.is_empty() {
         body.push_str("<p class=\"empty\">No history recorded.</p>\n");
@@ -2081,6 +2138,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detail_renders_pickup_section_when_the_latest_event_has_pickup_info() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("3SXYZ.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "3SXYZ",
+                "deliveryStatus": "OutForDelivery",
+                "provider": {"@id": "postnl", "name": "PostNL"},
+                "history": [{
+                    "seen_at": "2026-08-04T09:15:00Z",
+                    "deliveryStatus": "OutForDelivery",
+                    "@type": "DeliveryEvent",
+                    "location": "Bruna Amsterdam CS",
+                    "accessCode": "O3SXYZ",
+                    "availableThrough": "2026-08-11T22:00:00Z",
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (status, body) = get(tmp.path(), "/parcel/3SXYZ").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<h2>Pickup</h2>"), "{body}");
+        assert!(body.contains("Bruna Amsterdam CS"), "{body}");
+        assert!(body.contains("O3SXYZ"), "{body}");
+        assert!(body.contains("Collect by"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_omits_pickup_section_when_the_latest_event_has_no_pickup_info() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("TQ123GB.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "TQ123GB",
+                "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "royal-mail", "name": "Royal Mail"},
+                "history": [{"seen_at": "2026-08-01T09:00:00Z", "deliveryStatus": "OnItsWay"}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, body) = get(tmp.path(), "/parcel/TQ123GB").await;
+        assert!(!body.contains("<h2>Pickup</h2>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_renders_item_section_when_itemshipped_is_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("A1B2.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "A1B2",
+                "deliveryStatus": "OnItsWay",
+                "itemShipped": {
+                    "@type": "Product",
+                    "name": "Nikon Z6 III",
+                    "image": "https://example.org/z6.jpg",
+                    "url": "https://example.org/z6"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, body) = get(tmp.path(), "/parcel/A1B2").await;
+        assert!(body.contains("<h2>Item</h2>"), "{body}");
+        assert!(body.contains("Nikon Z6 III"), "{body}");
+        assert!(body.contains("example.org/z6.jpg"), "{body}");
+    }
+
+    #[tokio::test]
     async fn unknown_parcel_is_404() {
         let tmp = populated_dir();
         let response = router(test_state(tmp.path()))
@@ -2539,6 +2667,9 @@ mod tests {
             expected_arrival: None,
             delivered_at: None,
             source: "royal-mail".into(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         };
         let app = router(state_with_carrier(tmp.path(), "royal-mail", Some(update)));
         let response = app
@@ -2571,6 +2702,9 @@ mod tests {
             expected_arrival: None,
             delivered_at: None,
             source: "royal-mail".into(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         };
         let app = router(state_with_carrier(tmp.path(), "royal-mail", Some(update)));
         let response = app
@@ -2651,6 +2785,9 @@ mod tests {
             expected_arrival: None,
             delivered_at: None,
             source: "royal-mail".into(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         };
         let app = router(state_with_carrier(tmp.path(), "royal-mail", Some(update)));
         let response = app

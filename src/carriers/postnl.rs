@@ -150,6 +150,31 @@ struct Package {
     analytics_info: Option<AnalyticsInfo>,
     #[serde(default)]
     route_information: Option<RouteInformation>,
+    /// True when the parcel is waiting at a PostNL punt / parcel shop.
+    /// `retailPickupBarcode` is populated even for home deliveries as a
+    /// fallback identifier, so this flag is what gates "actually at a
+    /// pickup point".
+    #[serde(default)]
+    is_at_retail_location: bool,
+    /// The collection code to show at the counter. Populated on every
+    /// parcel; only meaningful when `is_at_retail_location`.
+    retail_pickup_barcode: Option<String>,
+    /// When the parcel will be sent back to sender if not collected.
+    expected_return_date: Option<String>,
+    /// The pickup point's own details. We only look at the name.
+    #[serde(default)]
+    retail_delivery_location: Option<RetailDeliveryLocation>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RetailDeliveryLocation {
+    /// Human-readable name of the point (e.g. "Bruna Amsterdam CS").
+    /// The consumer API exposes richer fields (address, opening hours,
+    /// map coordinates) that mailroom deliberately doesn't touch --
+    /// they'd bloat the record for no dashboard value.
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -237,15 +262,41 @@ fn update_from_package(pkg: Package) -> StatusUpdate {
         })
         .and_then(parse_date);
 
+    // Pickup fields are only meaningful once the parcel actually
+    // arrived at a retail point: PostNL populates the barcode on every
+    // shipment as a fallback identifier.
+    let (pickup_code, pickup_available_through, pickup_location_name) = if pkg.is_at_retail_location
+    {
+        (
+            pkg.retail_pickup_barcode.clone(),
+            pkg.expected_return_date
+                .as_deref()
+                .and_then(parse_timestamp),
+            pkg.retail_delivery_location
+                .as_ref()
+                .and_then(|l| l.name.clone()),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    // When we have a shop name, prefer it as the location -- the
+    // description already carries the observation text.
+    let location = pickup_location_name;
+
     StatusUpdate {
         status,
         description,
-        // PostNL's consumer feed doesn't attach a location to
-        // observations, so we have nothing to show.
-        location: None,
+        location,
         expected_arrival,
         delivered_at,
         source: "postnl".to_string(),
+        pickup_code,
+        // PostNL doesn't publish a separate "collectable from" moment;
+        // the arrival observation's timestamp is the closest proxy but
+        // duplicates info we already stamp on the entry, so leave it.
+        pickup_available_from: None,
+        pickup_available_through,
     }
 }
 
@@ -525,6 +576,54 @@ mod tests {
         assert_eq!(update.status, DeliveryStatus::Unknown);
         assert_eq!(update.description, None);
         assert_eq!(update.delivered_at, None);
+    }
+
+    #[test]
+    fn a_retail_pickup_yields_pickup_fields() {
+        // Synthetic: the third-party fixtures don't cover a live pickup
+        // point, so this reflects field names observed in captured
+        // responses. If PostNL renames these, the extractor loses
+        // pickup info but the parcel is still tracked.
+        let update = update_from(
+            r#"{"colli":{"3SXYZ":{
+                "barcode":"3SXYZ",
+                "isDelivered":false,
+                "isAtRetailLocation":true,
+                "retailPickupBarcode":"O3SXYZ",
+                "expectedReturnDate":"2026-08-11T22:00:00+02:00",
+                "retailDeliveryLocation":{"name":"Bruna Amsterdam CS"},
+                "statusPhase":{"index":3,"message":"At pickup point"},
+                "analyticsInfo":{"allObservations":[
+                    {"observationDate":"2026-08-04T09:12:00+02:00","description":"Ready for collection"}
+                ]}
+            }}}"#,
+        )
+        .unwrap();
+        assert_eq!(update.pickup_code.as_deref(), Some("O3SXYZ"));
+        assert_eq!(update.location.as_deref(), Some("Bruna Amsterdam CS"));
+        assert_eq!(
+            update.pickup_available_through.unwrap().to_rfc3339(),
+            "2026-08-11T20:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn retail_pickup_barcode_alone_does_not_count_as_a_pickup() {
+        // The barcode is set on every shipment as a fallback identifier;
+        // only isAtRetailLocation gates "actually collectable".
+        let update = update_from(
+            r#"{"colli":{"3SIJVT005836083":{
+                "barcode":"3SIJVT005836083",
+                "isDelivered":true,
+                "deliveryDate":"2024-10-29T11:43:02+01:00",
+                "retailPickupBarcode":"O3SIJVT005836083",
+                "isAtRetailLocation":false,
+                "statusPhase":{"index":4,"message":"Shipment delivered"}
+            }}}"#,
+        )
+        .unwrap();
+        assert_eq!(update.pickup_code, None);
+        assert_eq!(update.pickup_available_through, None);
     }
 }
 

@@ -122,6 +122,12 @@ pub struct Parcel {
 
 /// One entry from the record's `history` array: a status the parcel
 /// was observed in, either from an email or from a carrier poll.
+///
+/// The pickup fields mirror pending.schema.org's `DeliveryEvent`
+/// vocabulary. When a parcel is routed to a pickup point, the carrier
+/// poll that observes it appends a history entry carrying the collection
+/// code and window rather than stamping the top-level record, keeping
+/// the parcel object clean and the state-transition auditable.
 #[derive(Debug, Clone, Serialize)]
 pub struct TrackingEvent {
     /// When the entry was recorded.
@@ -136,6 +142,14 @@ pub struct TrackingEvent {
     /// Which source reported it: `"mail"` for a mailsift-filed entry,
     /// or the carrier id for one we polled.
     pub source: Option<String>,
+    /// Pickup PIN / retail barcode, when the parcel is at a locker or
+    /// parcel shop. Maps to `accessCode` on `DeliveryEvent`.
+    pub pickup_code: Option<String>,
+    /// When the parcel became collectable. Maps to `availableFrom`.
+    pub pickup_available_from: Option<DateTime<Utc>>,
+    /// Deadline before the parcel is returned to sender. Maps to
+    /// `availableThrough`.
+    pub pickup_available_through: Option<DateTime<Utc>>,
 }
 
 impl Parcel {
@@ -327,6 +341,28 @@ impl Parcel {
             .or(self.carrier_id.as_deref())
             .unwrap_or("Unknown carrier")
     }
+
+    /// The schema.org `itemShipped` block, when the extractor filled
+    /// one in. Returned as raw JSON so callers pick out whichever
+    /// `Product` sub-fields (`name`, `image`, `url`) they care about
+    /// without us modelling `Product` here.
+    pub fn item_shipped(&self) -> Option<&Value> {
+        self.raw.get("itemShipped").filter(|v| !v.is_null())
+    }
+
+    /// The latest event's pickup info, when any. Wraps a lookup that
+    /// the detail-page renderer would otherwise repeat verbatim.
+    pub fn pickup(&self) -> Option<&TrackingEvent> {
+        let last = self.events.last()?;
+        if last.pickup_code.is_some()
+            || last.pickup_available_from.is_some()
+            || last.pickup_available_through.is_some()
+        {
+            Some(last)
+        } else {
+            None
+        }
+    }
 }
 
 /// A status update from a carrier poll, ready to be merged into a
@@ -341,6 +377,14 @@ pub struct StatusUpdate {
     /// Carrier id that produced this update, recorded on the history
     /// entry so the provenance of each entry stays visible.
     pub source: String,
+    /// Pickup PIN / retail barcode when the parcel is at a collection
+    /// point. Stamped onto the history entry (not the top-level record)
+    /// per pending.schema.org's `DeliveryEvent.accessCode`.
+    pub pickup_code: Option<String>,
+    /// When the parcel became collectable at the pickup point.
+    pub pickup_available_from: Option<DateTime<Utc>>,
+    /// Deadline before the parcel is returned to sender.
+    pub pickup_available_through: Option<DateTime<Utc>>,
 }
 
 impl StatusUpdate {
@@ -355,6 +399,12 @@ impl StatusUpdate {
             return true;
         }
         if self.delivered_at.is_some() && self.delivered_at != parcel.delivered_at {
+            return true;
+        }
+        // A pickup that appeared (or moved to a different code / place)
+        // is worth recording even if nothing else changed.
+        let last_pickup_code = parcel.events.last().and_then(|e| e.pickup_code.as_deref());
+        if self.pickup_code.is_some() && self.pickup_code.as_deref() != last_pickup_code {
             return true;
         }
         // Same status, but the carrier's own wording moved on ("Left
@@ -413,6 +463,24 @@ pub fn apply_update(parcel: &Parcel, update: &StatusUpdate, now: DateTime<Utc>) 
     if let Some(loc) = &update.location {
         entry.insert("location".into(), Value::String(loc.clone()));
     }
+    // Pickup-point info sits on the history entry (per DeliveryEvent
+    // in pending.schema.org), not the top level: the parcel isn't
+    // permanently at a locker -- it's transiently *observed* there.
+    if let Some(code) = &update.pickup_code {
+        entry.insert("@type".into(), Value::String("DeliveryEvent".into()));
+        entry.insert("accessCode".into(), Value::String(code.clone()));
+    }
+    if let Some(from) = update.pickup_available_from {
+        entry.insert("@type".into(), Value::String("DeliveryEvent".into()));
+        entry.insert("availableFrom".into(), Value::String(from.to_rfc3339()));
+    }
+    if let Some(through) = update.pickup_available_through {
+        entry.insert("@type".into(), Value::String("DeliveryEvent".into()));
+        entry.insert(
+            "availableThrough".into(),
+            Value::String(through.to_rfc3339()),
+        );
+    }
 
     let history = obj
         .entry("history")
@@ -436,6 +504,9 @@ fn parse_event(value: &Value) -> TrackingEvent {
             description: None,
             location: None,
             source: None,
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         };
     };
     TrackingEvent {
@@ -453,6 +524,15 @@ fn parse_event(value: &Value) -> TrackingEvent {
         // History entries mailsift wrote carry no `source`; they all
         // came from email.
         source: str_field(obj, "source").or_else(|| Some("mail".to_string())),
+        pickup_code: str_field(obj, "accessCode"),
+        pickup_available_from: obj
+            .get("availableFrom")
+            .and_then(Value::as_str)
+            .and_then(parse_timestamp),
+        pickup_available_through: obj
+            .get("availableThrough")
+            .and_then(Value::as_str)
+            .and_then(parse_timestamp),
     }
 }
 
@@ -806,6 +886,9 @@ mod tests {
             expected_arrival: None,
             delivered_at: None,
             source: "royal-mail".into(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         }
     }
 
@@ -906,6 +989,73 @@ mod tests {
         let reloaded = Parcel::from_value(PathBuf::from("/p/X.json"), merged).unwrap();
         assert_eq!(reloaded.status, DeliveryStatus::Delivered);
         assert!(!reloaded.is_active());
+    }
+
+    #[test]
+    fn apply_update_stamps_pickup_info_on_the_history_entry() {
+        // Pickup info belongs on the history entry (matching pending
+        // schema.org's DeliveryEvent), not the top level: a parcel is
+        // transiently observed at a locker, not permanently held there.
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery"
+        }));
+        let mut u = update(DeliveryStatus::OutForDelivery);
+        u.pickup_code = Some("A7Q29".into());
+        u.pickup_available_from = Some(
+            DateTime::parse_from_rfc3339("2026-08-04T09:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        );
+        u.pickup_available_through = Some(
+            DateTime::parse_from_rfc3339("2026-08-11T22:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+        );
+        let merged = apply_update(&parcel, &u, Utc::now());
+
+        // Top level is untouched -- no pickup fields leak upwards.
+        let top = merged.as_object().unwrap();
+        assert!(top.get("accessCode").is_none());
+        assert!(top.get("availableThrough").is_none());
+
+        // The new history entry carries them, with a DeliveryEvent
+        // @type so downstream readers can spot the pattern.
+        let entry = merged["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(entry["@type"], "DeliveryEvent");
+        assert_eq!(entry["accessCode"], "A7Q29");
+        assert_eq!(entry["availableFrom"], "2026-08-04T09:00:00+00:00");
+        assert_eq!(entry["availableThrough"], "2026-08-11T22:00:00+00:00");
+
+        // The reloaded parcel exposes them on the last event.
+        let reloaded = Parcel::from_value(PathBuf::from("/p/X.json"), merged).unwrap();
+        let last = reloaded.events.last().unwrap();
+        assert_eq!(last.pickup_code.as_deref(), Some("A7Q29"));
+        assert_eq!(
+            last.pickup_available_through.unwrap().to_rfc3339(),
+            "2026-08-11T22:00:00+00:00"
+        );
+    }
+
+    #[test]
+    fn pickup_code_change_is_novel_even_when_the_status_is_the_same() {
+        // A parcel dropped at a different retail point should still get
+        // a new history entry, not be dismissed as a duplicate poll.
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery",
+            "history": [{
+                "seen_at": "2026-08-04T10:00:00Z",
+                "deliveryStatus": "OutForDelivery",
+                "@type": "DeliveryEvent",
+                "accessCode": "OLD",
+            }]
+        }));
+        let mut u = update(DeliveryStatus::OutForDelivery);
+        u.pickup_code = Some("NEW".into());
+        assert!(u.is_novel(&parcel));
+        u.pickup_code = Some("OLD".into());
+        assert!(!u.is_novel(&parcel));
     }
 
     #[test]

@@ -276,6 +276,9 @@ mod tests {
             expected_arrival: None,
             delivered_at: None,
             source: source.to_string(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         }
     }
 

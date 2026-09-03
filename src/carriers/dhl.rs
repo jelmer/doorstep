@@ -143,6 +143,9 @@ impl From<Shipment> for StatusUpdate {
                 .and_then(parse_date),
             delivered_at,
             source: "dhl".to_string(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         }
     }
 }

@@ -288,6 +288,9 @@ impl From<TrackResult> for StatusUpdate {
                 }),
             delivered_at: dated("ACTUAL_DELIVERY"),
             source: "fedex".to_string(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         }
     }
 }

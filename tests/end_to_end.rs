@@ -34,6 +34,9 @@ impl Carrier for Fixed {
             expected_arrival: None,
             delivered_at: None,
             source: self.id.to_string(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         }))
     }
 }
