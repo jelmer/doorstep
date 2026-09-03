@@ -77,6 +77,12 @@ async fn main() -> Result<()> {
         base_path: web::normalise_base_path(&config.base_path),
         retain_days: config.retain_days,
         stale_after_days: config.stale_after_days,
+        default_postcode: config
+            .user
+            .postcode
+            .as_ref()
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty()),
     };
 
     let listen = args.listen.unwrap_or_else(|| config.listen.clone());

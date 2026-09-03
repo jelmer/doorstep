@@ -142,6 +142,19 @@ pub struct Config {
     /// does need `deliveryPostalCode` on each parcel record.
     #[serde(default)]
     pub dpd: bool,
+
+    #[serde(default)]
+    pub user: UserConfig,
+}
+
+/// User-scoped defaults. Currently just the default delivery postcode
+/// used to prefill the add-parcel form; DPD lookups need a postcode
+/// and typing it every time is tedious.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserConfig {
+    #[serde(default)]
+    pub postcode: Option<String>,
 }
 
 /// Royal Mail's Tracking API. Business account required; credentials
@@ -376,6 +389,24 @@ mod tests {
         assert_eq!(config.ups.unwrap().client_id, "ups-id".to_string());
         assert_eq!(config.fedex.unwrap().client_id, "fx-id".to_string());
         assert_eq!(config.usps.unwrap().client_id, "us-id".to_string());
+    }
+
+    #[test]
+    fn user_postcode_parses() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            [user]
+            postcode = "CB1 2AB"
+            "#,
+        );
+        assert_eq!(config.unwrap().user.postcode.as_deref(), Some("CB1 2AB"));
+    }
+
+    #[test]
+    fn user_section_is_optional() {
+        let (_tmp, config) = config_from(r#"parcels_dir = "PARCELS_DIR""#);
+        assert!(config.unwrap().user.postcode.is_none());
     }
 
     #[test]

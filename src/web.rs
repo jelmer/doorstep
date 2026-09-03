@@ -39,6 +39,9 @@ pub struct AppState {
     pub retain_days: i64,
     /// After how long without news a parcel's status stops being shown.
     pub stale_after_days: i64,
+    /// Default postcode used to prefill the add-parcel form. Comes from
+    /// `[user] postcode` in the config; None when unset.
+    pub default_postcode: Option<String>,
 }
 
 impl AppState {
@@ -184,7 +187,9 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
 
     let mut body = String::new();
     body.push_str(&format!(
-        "<h1>Parcels</h1>\n<p class=\"meta\">{} in transit, {} delivered \
+        "<h1>Parcels</h1>\n<p class=\"meta\">\
+         <span data-count=\"transit\">{}</span> in transit, \
+         <span data-count=\"delivered\">{}</span> delivered \
          <a class=\"action\" href=\"{}\">Add a parcel</a></p>\n",
         current.len(),
         previous.len(),
@@ -193,34 +198,32 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
 
     body.push_str(&search_form(&state, &query));
 
-    body.push_str("<h2>In transit</h2>\n");
-    if current.is_empty() {
-        body.push_str(&format!(
-            "<p class=\"empty\">{}</p>\n",
-            if query.is_empty() {
-                "Nothing on its way."
-            } else {
-                "No matches in transit."
-            }
-        ));
-    } else {
-        body.push_str(&parcel_table(&state, &current, now));
-    }
+    body.push_str(&parcel_section(
+        &state,
+        Section {
+            id: "transit",
+            heading: "In transit",
+            empty_text: "Nothing on its way.",
+            no_match_text: "No matches in transit.",
+        },
+        &current,
+        now,
+        query.is_empty(),
+    ));
+    body.push_str(&parcel_section(
+        &state,
+        Section {
+            id: "delivered",
+            heading: "Previously delivered",
+            empty_text: "No recent deliveries.",
+            no_match_text: "No matches in previous deliveries.",
+        },
+        &previous,
+        now,
+        query.is_empty(),
+    ));
 
-    body.push_str("<h2>Previously delivered</h2>\n");
-    if previous.is_empty() {
-        body.push_str(&format!(
-            "<p class=\"empty\">{}</p>\n",
-            if query.is_empty() {
-                "No recent deliveries."
-            } else {
-                "No matches in previous deliveries."
-            }
-        ));
-    } else {
-        body.push_str(&parcel_table(&state, &previous, now));
-    }
-
+    body.push_str(FILTER_SCRIPT);
     Html(page("Parcels", &body)).into_response()
 }
 
@@ -256,12 +259,14 @@ fn search_form(state: &AppState, query: &IndexQuery) -> String {
         ));
     }
     out.push_str("</select></label>\n<button type=\"submit\">Filter</button>\n");
-    if !query.is_empty() {
-        out.push_str(&format!(
-            "<a class=\"action\" href=\"{}\">Clear</a>\n",
-            escape(&state.url("/")),
-        ));
-    }
+    // The Clear link is always rendered so the client-side filter can
+    // toggle its visibility; when no filter is active it stays hidden.
+    let hidden = if query.is_empty() { " hidden" } else { "" };
+    out.push_str(&format!(
+        "<a class=\"action\" href=\"{}\"{}>Clear</a>\n",
+        escape(&state.url("/")),
+        hidden,
+    ));
     out.push_str("</form>\n");
     out
 }
@@ -269,7 +274,7 @@ fn search_form(state: &AppState, query: &IndexQuery) -> String {
 fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> String {
     let mut out = String::from(
         "<table>\n<thead><tr><th>Status</th><th>Parcel</th><th>Carrier</th>\
-         <th>Tracking</th><th>Expected</th><th>Last update</th><th></th></tr></thead>\n<tbody>\n",
+         <th>Tracking</th><th>Expected</th><th>Last update</th></tr></thead>\n<tbody>\n",
     );
     for parcel in parcels {
         let detail = state.url(&format!("/parcel/{}", parcel.tracking_number));
@@ -290,30 +295,101 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
             .last_activity()
             .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "-".into());
-        // Link straight out to the carrier's own page, which is
-        // where you go to actually do something about a parcel.
-        let track = match parcel.tracking_url() {
+        // The tracking number links straight to the carrier's own
+        // page when we know one, since that's where you go to actually
+        // do something about a parcel.
+        let tracking_cell = match parcel.tracking_url() {
             Some(url) => format!(
-                "<a href=\"{}\" rel=\"noopener noreferrer\">track</a>",
-                escape(&url)
+                "<a href=\"{}\" rel=\"noopener noreferrer\">{}</a>",
+                escape(&url),
+                escape(&parcel.tracking_number),
             ),
-            None => String::new(),
+            None => escape(&parcel.tracking_number),
         };
         let row_class = if overdue { " class=\"overdue\"" } else { "" };
+        // Data attributes let the client-side filter narrow rows without
+        // a round trip; kept in sync with what apply_filter checks server-side.
+        let display_status = parcel.display_status(now, state.stale_after_days);
+        let search_haystack = row_search_haystack(parcel);
         out.push_str(&format!(
-            "<tr{row_class}><td>{status}</td><td><a href=\"{detail}\">{name}</a></td>\
-             <td>{carrier}</td><td class=\"mono\">{tracking}</td>\
-             {expected_cell}<td>{last}</td><td>{track}</td></tr>\n",
-            status = status_badge(parcel.display_status(now, state.stale_after_days)),
+            "<tr{row_class} data-status=\"{status_value}\" data-search=\"{search}\">\
+             <td>{status}</td><td><a href=\"{detail}\">{name}</a></td>\
+             <td>{carrier}</td><td class=\"mono\">{tracking_cell}</td>\
+             {expected_cell}<td>{last}</td></tr>\n",
+            status_value = display_status.as_str(),
+            search = escape(&search_haystack),
+            status = status_badge(display_status),
             detail = escape(&detail),
             name = escape(parcel.description.as_deref().unwrap_or("Parcel")),
             carrier = escape(parcel.carrier_label()),
-            tracking = escape(&parcel.tracking_number),
-            last = escape(&last),
         ));
     }
     out.push_str("</tbody>\n</table>\n");
     out
+}
+
+struct Section {
+    id: &'static str,
+    heading: &'static str,
+    empty_text: &'static str,
+    no_match_text: &'static str,
+}
+
+/// Render one of the two parcel sections on the index. Both the table
+/// (when non-empty) and the "no matches" placeholder are emitted so
+/// the client-side filter can flip between them without a reload; the
+/// placeholder is hidden initially unless the server-side filter also
+/// found nothing.
+fn parcel_section(
+    state: &AppState,
+    section: Section,
+    parcels: &[Parcel],
+    now: DateTime<Utc>,
+    unfiltered: bool,
+) -> String {
+    let mut out = format!(
+        "<section data-section=\"{}\">\n<h2>{}</h2>\n",
+        section.id,
+        escape(section.heading),
+    );
+    let table_hidden = if parcels.is_empty() { " hidden" } else { "" };
+    out.push_str(&format!("<div data-role=\"table\"{table_hidden}>\n"));
+    if !parcels.is_empty() {
+        out.push_str(&parcel_table(state, parcels, now));
+    }
+    out.push_str("</div>\n");
+    let placeholder_hidden = if parcels.is_empty() { "" } else { " hidden" };
+    let initial_text = if unfiltered {
+        section.empty_text
+    } else {
+        section.no_match_text
+    };
+    out.push_str(&format!(
+        "<p class=\"empty\" data-role=\"empty\" \
+         data-empty=\"{}\" data-no-match=\"{}\"{}>{}</p>\n",
+        escape(section.empty_text),
+        escape(section.no_match_text),
+        placeholder_hidden,
+        escape(initial_text),
+    ));
+    out.push_str("</section>\n");
+    out
+}
+
+/// Lowercased haystack for the client-side search filter, matching the
+/// fields apply_filter checks server-side.
+fn row_search_haystack(parcel: &Parcel) -> String {
+    let mut parts: Vec<&str> = vec![&parcel.tracking_number, parcel.carrier_label()];
+    if let Some(d) = parcel.description.as_deref() {
+        parts.push(d);
+    }
+    if let Some(c) = parcel.carrier_id.as_deref() {
+        parts.push(c);
+    }
+    if let Some(m) = parcel.merchant.as_deref() {
+        parts.push(m);
+    }
+    parts.join(" ").to_lowercase()
 }
 
 fn status_badge(status: DeliveryStatus) -> String {
@@ -467,6 +543,7 @@ pub struct AddParcelForm {
     pub description: String,
     pub carrier: String,
     pub delivery_status: String,
+    pub postcode: String,
 }
 
 async fn add_form(State(state): State<AppState>) -> Response {
@@ -540,6 +617,14 @@ fn build_parcel_document(tracking: &str, form: &AddParcelForm, now: DateTime<Utc
         obj.insert("provider".into(), Value::Object(provider));
     }
 
+    let postcode = form.postcode.trim();
+    if !postcode.is_empty() {
+        obj.insert(
+            "deliveryPostalCode".into(),
+            Value::String(postcode.to_string()),
+        );
+    }
+
     let status = form.delivery_status.trim();
     let parsed = if status.is_empty() {
         DeliveryStatus::OnItsWay
@@ -600,7 +685,18 @@ fn render_add_form(
          <input type=\"text\" name=\"description\" value=\"{}\"></label></p>\n",
         escape(&v.description),
     ));
-    body.push_str(&status_field(&v.delivery_status));
+    // Prefill from the configured default only when nothing was submitted;
+    // a re-render after a validation error keeps whatever the user typed.
+    let postcode = if values.is_some() {
+        v.postcode.clone()
+    } else {
+        state.default_postcode.clone().unwrap_or_default()
+    };
+    body.push_str(&format!(
+        "<p><label>Postcode <span class=\"meta\">(optional)</span><br>\
+         <input type=\"text\" name=\"postcode\" value=\"{}\"></label></p>\n",
+        escape(&postcode),
+    ));
     body.push_str("<p><button type=\"submit\">Add parcel</button></p>\n");
     body.push_str("</form>\n");
     body
@@ -617,36 +713,6 @@ fn carrier_field(selected: &str) -> String {
         out.push_str(&format!(
             "<option value=\"{}\"{}>{}</option>\n",
             escape(id),
-            sel,
-            escape(label),
-        ));
-    }
-    out.push_str("</select></label></p>\n");
-    out
-}
-
-fn status_field(selected: &str) -> String {
-    let options = [
-        ("OnItsWay", "On its way"),
-        ("Scheduled", "Scheduled"),
-        ("OutForDelivery", "Out for delivery"),
-        ("Delivered", "Delivered"),
-        ("Returned", "Returned"),
-        ("Problem", "Problem"),
-    ];
-    // Blank submit defaults to OnItsWay, so treat that as the initially
-    // selected option too.
-    let effective = if selected.is_empty() {
-        "OnItsWay"
-    } else {
-        selected
-    };
-    let mut out = String::from("<p><label>Initial status<br>\n<select name=\"delivery_status\">\n");
-    for (value, label) in options {
-        let sel = if value == effective { " selected" } else { "" };
-        out.push_str(&format!(
-            "<option value=\"{}\"{}>{}</option>\n",
-            escape(value),
             sel,
             escape(label),
         ));
@@ -929,6 +995,61 @@ form.filter input[type=\"search\"] { min-width: 18rem; padding: 0.2rem 0.3rem; }
 form.filter select { min-width: 10rem; padding: 0.2rem 0.3rem; }
 ";
 
+/// Client-side incremental filter for the index. Mirrors what
+/// apply_filter does server-side: substring match on the row's
+/// data-search haystack, and exact match on data-status. The submit
+/// button and no-JS full-reload path still work as a fallback.
+const FILTER_SCRIPT: &str = "<script>\n\
+(function () {\n\
+  var form = document.querySelector('form.filter');\n\
+  if (!form) return;\n\
+  var qInput = form.querySelector('input[name=\"q\"]');\n\
+  var statusSel = form.querySelector('select[name=\"status\"]');\n\
+  var submit = form.querySelector('button[type=\"submit\"]');\n\
+  if (submit) submit.hidden = true;\n\
+  var sections = document.querySelectorAll('section[data-section]');\n\
+  function apply() {\n\
+    var needle = (qInput.value || '').trim().toLowerCase();\n\
+    var status = (statusSel.value || '').trim();\n\
+    var filtered = needle !== '' || status !== '';\n\
+    sections.forEach(function (section) {\n\
+      var rows = section.querySelectorAll('tbody tr');\n\
+      var shown = 0;\n\
+      rows.forEach(function (row) {\n\
+        var matches = true;\n\
+        if (status && row.getAttribute('data-status') !== status) matches = false;\n\
+        if (matches && needle) {\n\
+          var hay = row.getAttribute('data-search') || '';\n\
+          if (hay.indexOf(needle) === -1) matches = false;\n\
+        }\n\
+        row.hidden = !matches;\n\
+        if (matches) shown++;\n\
+      });\n\
+      var table = section.querySelector('[data-role=\"table\"]');\n\
+      var empty = section.querySelector('[data-role=\"empty\"]');\n\
+      if (table) table.hidden = shown === 0;\n\
+      if (empty) {\n\
+        empty.hidden = shown !== 0;\n\
+        var text = filtered ? empty.getAttribute('data-no-match')\n\
+                            : empty.getAttribute('data-empty');\n\
+        if (text) empty.textContent = text;\n\
+      }\n\
+      var counter = document.querySelector('[data-count=\"' + section.getAttribute('data-section') + '\"]');\n\
+      if (counter) counter.textContent = shown;\n\
+    });\n\
+    updateClear(filtered);\n\
+  }\n\
+  function updateClear(filtered) {\n\
+    var clear = form.querySelector('a.action');\n\
+    if (!clear) return;\n\
+    clear.hidden = !filtered;\n\
+  }\n\
+  qInput.addEventListener('input', apply);\n\
+  statusSel.addEventListener('change', apply);\n\
+  apply();\n\
+})();\n\
+</script>\n";
+
 fn escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
@@ -1201,6 +1322,7 @@ mod tests {
             base_path: String::new(),
             retain_days: 90,
             stale_after_days: 365,
+            default_postcode: None,
         }
     }
 
@@ -1262,7 +1384,10 @@ mod tests {
             .await
             .unwrap();
         let body = body_string(response).await;
-        assert!(body.contains("<tr class=\"overdue\">"), "{body}");
+        assert!(
+            body.contains("<tr class=\"overdue\" data-status="),
+            "{body}"
+        );
         assert!(
             body.contains("class=\"overdue\" title=\"Overdue\""),
             "{body}"
@@ -1640,6 +1765,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_form_prefills_the_postcode_from_the_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path());
+        state.default_postcode = Some("CB1 2AB".into());
+        let response = router(state)
+            .oneshot(Request::builder().uri("/add").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(
+            body.contains("name=\"postcode\" value=\"CB1 2AB\""),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_form_leaves_the_postcode_blank_when_no_default_is_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(Request::builder().uri("/add").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("name=\"postcode\" value=\"\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn add_submit_stores_the_postcode_when_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(form_request("/add", "tracking_number=PC1&postcode=CB1+2AB"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("PC1.json")).unwrap()).unwrap();
+        assert_eq!(on_disk["deliveryPostalCode"], "CB1 2AB");
+    }
+
+    #[tokio::test]
+    async fn add_submit_omits_the_postcode_when_blank() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(form_request("/add", "tracking_number=PC2&postcode="))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("PC2.json")).unwrap()).unwrap();
+        assert!(on_disk.get("deliveryPostalCode").is_none(), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn add_form_after_a_validation_error_keeps_a_typed_postcode() {
+        // If the user clears the prefilled default and submits an
+        // invalid tracking number, the re-rendered form must not
+        // silently re-inject the config default over their edit.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path());
+        state.default_postcode = Some("CB1 2AB".into());
+        let response = router(state)
+            .oneshot(form_request("/add", "tracking_number=&postcode="))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_string(response).await;
+        assert!(body.contains("name=\"postcode\" value=\"\""), "{body}");
+    }
+
+    #[tokio::test]
     async fn add_submit_rejects_a_missing_tracking_number() {
         let tmp = tempfile::tempdir().unwrap();
         let response = router(test_state(tmp.path()))
@@ -1727,6 +1922,7 @@ mod tests {
             base_path: String::new(),
             retain_days: 90,
             stale_after_days: 365,
+            default_postcode: None,
         }
     }
 
@@ -2274,14 +2470,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_without_a_filter_has_no_clear_link() {
+    async fn index_without_a_filter_hides_the_clear_link() {
         let tmp = mixed_dir();
         let response = router(test_state(tmp.path()))
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
         let body = body_string(response).await;
-        assert!(!body.contains(">Clear</a>"), "{body}");
+        // The link is always in the DOM so the client-side filter can
+        // toggle its visibility, but starts hidden when no filter is set.
+        assert!(body.contains("hidden>Clear</a>"), "{body}");
     }
 
     #[tokio::test]
