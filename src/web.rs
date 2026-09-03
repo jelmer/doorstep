@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
@@ -106,13 +106,81 @@ fn partition(
     (current, previous)
 }
 
-async fn index(State(state): State<AppState>) -> Response {
+/// Query-string fields the index page accepts for search and filter.
+/// Both are optional; missing fields mean no filter of that kind.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct IndexQuery {
+    /// Free-text search matched against tracking number, description,
+    /// carrier and merchant. Case-insensitive substring.
+    pub q: String,
+    /// Restrict to parcels whose display status matches. Values are the
+    /// `DeliveryStatus::as_str()` names; blank means no restriction.
+    pub status: String,
+}
+
+impl IndexQuery {
+    fn is_empty(&self) -> bool {
+        self.q.trim().is_empty() && self.status.trim().is_empty()
+    }
+
+    fn status_filter(&self) -> Option<DeliveryStatus> {
+        let s = self.status.trim();
+        if s.is_empty() {
+            None
+        } else {
+            Some(DeliveryStatus::parse(s))
+        }
+    }
+}
+
+/// Keep parcels whose visible fields match `query.q` and whose status
+/// matches `query.status`. An empty query is the identity filter.
+fn apply_filter(
+    parcels: Vec<Parcel>,
+    query: &IndexQuery,
+    now: DateTime<Utc>,
+    stale_after_days: i64,
+) -> Vec<Parcel> {
+    if query.is_empty() {
+        return parcels;
+    }
+    let needle = query.q.trim().to_lowercase();
+    let status = query.status_filter();
+    parcels
+        .into_iter()
+        .filter(|p| {
+            if let Some(want) = status
+                && p.display_status(now, stale_after_days) != want
+            {
+                return false;
+            }
+            if needle.is_empty() {
+                return true;
+            }
+            let haystacks = [
+                Some(p.tracking_number.as_str()),
+                p.description.as_deref(),
+                Some(p.carrier_label()),
+                p.carrier_id.as_deref(),
+                p.merchant.as_deref(),
+            ];
+            haystacks
+                .into_iter()
+                .flatten()
+                .any(|s| s.to_lowercase().contains(&needle))
+        })
+        .collect()
+}
+
+async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
     let parcels = match state.store.load_all() {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
     let now = Utc::now();
-    let (current, previous) = partition(parcels, state.retain_days, now);
+    let filtered = apply_filter(parcels, &query, now, state.stale_after_days);
+    let (current, previous) = partition(filtered, state.retain_days, now);
 
     let mut body = String::new();
     body.push_str(&format!(
@@ -123,21 +191,79 @@ async fn index(State(state): State<AppState>) -> Response {
         escape(&state.url("/add")),
     ));
 
+    body.push_str(&search_form(&state, &query));
+
     body.push_str("<h2>In transit</h2>\n");
     if current.is_empty() {
-        body.push_str("<p class=\"empty\">Nothing on its way.</p>\n");
+        body.push_str(&format!(
+            "<p class=\"empty\">{}</p>\n",
+            if query.is_empty() {
+                "Nothing on its way."
+            } else {
+                "No matches in transit."
+            }
+        ));
     } else {
         body.push_str(&parcel_table(&state, &current, now));
     }
 
     body.push_str("<h2>Previously delivered</h2>\n");
     if previous.is_empty() {
-        body.push_str("<p class=\"empty\">No recent deliveries.</p>\n");
+        body.push_str(&format!(
+            "<p class=\"empty\">{}</p>\n",
+            if query.is_empty() {
+                "No recent deliveries."
+            } else {
+                "No matches in previous deliveries."
+            }
+        ));
     } else {
         body.push_str(&parcel_table(&state, &previous, now));
     }
 
     Html(page("Parcels", &body)).into_response()
+}
+
+/// The search/filter bar rendered above the tables. Submits back to `/`
+/// as a GET so the query is bookmarkable and there is no JavaScript.
+fn search_form(state: &AppState, query: &IndexQuery) -> String {
+    let options = [
+        ("", "Any status"),
+        ("Scheduled", "Scheduled"),
+        ("OnItsWay", "On its way"),
+        ("OutForDelivery", "Out for delivery"),
+        ("Delivered", "Delivered"),
+        ("Returned", "Returned"),
+        ("Problem", "Problem"),
+        ("Unknown", "Unknown"),
+    ];
+    let selected = query.status.trim();
+    let mut out = format!(
+        "<form class=\"filter\" method=\"get\" action=\"{}\">\n\
+         <label>Search <input type=\"search\" name=\"q\" value=\"{}\" \
+         placeholder=\"tracking, description, carrier\"></label>\n\
+         <label>Status <select name=\"status\">\n",
+        escape(&state.url("/")),
+        escape(query.q.trim()),
+    );
+    for (value, label) in options {
+        let sel = if value == selected { " selected" } else { "" };
+        out.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>\n",
+            escape(value),
+            sel,
+            escape(label),
+        ));
+    }
+    out.push_str("</select></label>\n<button type=\"submit\">Filter</button>\n");
+    if !query.is_empty() {
+        out.push_str(&format!(
+            "<a class=\"action\" href=\"{}\">Clear</a>\n",
+            escape(&state.url("/")),
+        ));
+    }
+    out.push_str("</form>\n");
+    out
 }
 
 fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> String {
@@ -561,13 +687,14 @@ impl ParcelSummary {
     }
 }
 
-async fn api_parcels(State(state): State<AppState>) -> Response {
+async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
     let parcels = match state.store.load_all() {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
     let now = Utc::now();
-    let (current, previous) = partition(parcels, state.retain_days, now);
+    let filtered = apply_filter(parcels, &query, now, state.stale_after_days);
+    let (current, previous) = partition(filtered, state.retain_days, now);
     let summarise = |parcels: &[Parcel]| {
         parcels
             .iter()
@@ -796,6 +923,10 @@ form label { display: inline-block; }
 form input[type=\"text\"], form select { min-width: 20rem; padding: 0.2rem 0.3rem; }
 button { padding: 0.4rem 0.8rem; }
 form.refresh { margin: 1rem 0; }
+form.filter { margin: 1rem 0; display: flex; flex-wrap: wrap; gap: 0.6rem;
+              align-items: end; }
+form.filter input[type=\"search\"] { min-width: 18rem; padding: 0.2rem 0.3rem; }
+form.filter select { min-width: 10rem; padding: 0.2rem 0.3rem; }
 ";
 
 fn escape(raw: &str) -> String {
@@ -1980,5 +2111,215 @@ mod tests {
         let err = result.unwrap_err();
         assert!(err.to_string().contains("is not a socket"), "{err}");
         assert_eq!(fs::read(&occupied).unwrap(), b"important");
+    }
+
+    /// A directory with a small mix of parcels so filter tests have
+    /// something to sift through: two in transit with different
+    /// carriers, plus one delivered.
+    fn mixed_dir() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("TQ123GB.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "TQ123GB",
+                "deliveryStatus": "OutForDelivery",
+                "description": "Paperback",
+                "provider": {"@id": "royal-mail", "name": "Royal Mail"},
+                "receivedAt": "2026-08-29T09:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("DHL9999.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "DHL9999",
+                "deliveryStatus": "OnItsWay",
+                "description": "Kitchen knife",
+                "provider": {"@id": "dhl", "name": "DHL"},
+                "receivedAt": "2026-08-28T09:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("AMZ1234.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "AMZ1234",
+                "deliveryStatus": "Delivered",
+                "description": "USB cable",
+                "provider": {"@id": "amazon-uk", "name": "Amazon"},
+                "actualDeliveryTime": "2026-08-27T15:00:00Z",
+                "receivedAt": "2026-08-27T15:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        tmp
+    }
+
+    #[tokio::test]
+    async fn index_search_by_description_narrows_results() {
+        let tmp = mixed_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/?q=knife")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("DHL9999"), "{body}");
+        assert!(!body.contains("TQ123GB"), "{body}");
+        assert!(!body.contains("AMZ1234"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_search_matches_tracking_number() {
+        let tmp = mixed_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/?q=tq123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("TQ123GB"), "{body}");
+        assert!(!body.contains("DHL9999"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_search_matches_carrier_label() {
+        let tmp = mixed_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/?q=royal")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("TQ123GB"), "{body}");
+        assert!(!body.contains("DHL9999"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_filter_by_status_narrows_results() {
+        let tmp = mixed_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/?status=Delivered")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("AMZ1234"), "{body}");
+        assert!(!body.contains("TQ123GB"), "{body}");
+        assert!(!body.contains("DHL9999"), "{body}");
+        assert!(body.contains("No matches in transit."), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_search_and_status_combine() {
+        let tmp = mixed_dir();
+        // Description matches TQ123GB and DHL9999 both carry a common
+        // theme in the mixed dir; here the carrier filter narrows down.
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/?q=cable&status=Delivered")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("AMZ1234"), "{body}");
+        assert!(!body.contains("TQ123GB"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_renders_the_filter_form_prefilled() {
+        let tmp = mixed_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/?q=knife&status=OnItsWay")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("name=\"q\""), "{body}");
+        assert!(body.contains("value=\"knife\""), "{body}");
+        assert!(body.contains("name=\"status\""), "{body}");
+        assert!(
+            body.contains("value=\"OnItsWay\" selected"),
+            "expected OnItsWay to be selected: {body}"
+        );
+        // The Clear link only appears when a filter is active.
+        assert!(body.contains(">Clear</a>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_without_a_filter_has_no_clear_link() {
+        let tmp = mixed_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(!body.contains(">Clear</a>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn api_parcels_honours_the_search_filter() {
+        let tmp = mixed_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/parcels?q=knife")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let parsed: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        let current = parsed["current"].as_array().unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0]["tracking_number"], "DHL9999");
+        assert_eq!(parsed["previous"].as_array().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn api_parcels_honours_the_status_filter() {
+        let tmp = mixed_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/parcels?status=Delivered")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(parsed["current"].as_array().unwrap().len(), 0);
+        let previous = parsed["previous"].as_array().unwrap();
+        assert_eq!(previous.len(), 1);
+        assert_eq!(previous[0]["tracking_number"], "AMZ1234");
     }
 }
