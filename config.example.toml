@@ -39,6 +39,12 @@ stale_after_days = 365
 # URL prefix when served behind a reverse proxy under a sub-path.
 # base_path = "/mailroom"
 
+# Your own defaults, used to prefill the Add-a-parcel form. Currently
+# just a postcode: carriers like DPD key their lookups on parcel
+# number plus postcode, and typing it every time is tedious.
+# [user]
+# postcode = "CB1 2AB"
+
 # Carrier credentials. Each section is optional: a carrier without one
 # is never polled, and its parcels keep the status their emails gave
 # them. Secrets are read from files rather than written here.

@@ -39,6 +39,9 @@ pub struct AppState {
     pub retain_days: i64,
     /// After how long without news a parcel's status stops being shown.
     pub stale_after_days: i64,
+    /// Default postcode used to prefill the add-parcel form. Comes from
+    /// `[user] postcode` in the config; None when unset.
+    pub default_postcode: Option<String>,
 }
 
 impl AppState {
@@ -540,6 +543,7 @@ pub struct AddParcelForm {
     pub description: String,
     pub carrier: String,
     pub delivery_status: String,
+    pub postcode: String,
 }
 
 async fn add_form(State(state): State<AppState>) -> Response {
@@ -613,6 +617,14 @@ fn build_parcel_document(tracking: &str, form: &AddParcelForm, now: DateTime<Utc
         obj.insert("provider".into(), Value::Object(provider));
     }
 
+    let postcode = form.postcode.trim();
+    if !postcode.is_empty() {
+        obj.insert(
+            "deliveryPostalCode".into(),
+            Value::String(postcode.to_string()),
+        );
+    }
+
     let status = form.delivery_status.trim();
     let parsed = if status.is_empty() {
         DeliveryStatus::OnItsWay
@@ -672,6 +684,18 @@ fn render_add_form(
         "<p><label>Description <span class=\"meta\">(optional)</span><br>\
          <input type=\"text\" name=\"description\" value=\"{}\"></label></p>\n",
         escape(&v.description),
+    ));
+    // Prefill from the configured default only when nothing was submitted;
+    // a re-render after a validation error keeps whatever the user typed.
+    let postcode = if values.is_some() {
+        v.postcode.clone()
+    } else {
+        state.default_postcode.clone().unwrap_or_default()
+    };
+    body.push_str(&format!(
+        "<p><label>Postcode <span class=\"meta\">(optional)</span><br>\
+         <input type=\"text\" name=\"postcode\" value=\"{}\"></label></p>\n",
+        escape(&postcode),
     ));
     body.push_str("<p><button type=\"submit\">Add parcel</button></p>\n");
     body.push_str("</form>\n");
@@ -1298,6 +1322,7 @@ mod tests {
             base_path: String::new(),
             retain_days: 90,
             stale_after_days: 365,
+            default_postcode: None,
         }
     }
 
@@ -1740,6 +1765,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn add_form_prefills_the_postcode_from_the_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path());
+        state.default_postcode = Some("CB1 2AB".into());
+        let response = router(state)
+            .oneshot(Request::builder().uri("/add").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(
+            body.contains("name=\"postcode\" value=\"CB1 2AB\""),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_form_leaves_the_postcode_blank_when_no_default_is_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(Request::builder().uri("/add").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("name=\"postcode\" value=\"\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn add_submit_stores_the_postcode_when_given() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(form_request("/add", "tracking_number=PC1&postcode=CB1+2AB"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("PC1.json")).unwrap()).unwrap();
+        assert_eq!(on_disk["deliveryPostalCode"], "CB1 2AB");
+    }
+
+    #[tokio::test]
+    async fn add_submit_omits_the_postcode_when_blank() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(form_request("/add", "tracking_number=PC2&postcode="))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("PC2.json")).unwrap()).unwrap();
+        assert!(on_disk.get("deliveryPostalCode").is_none(), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn add_form_after_a_validation_error_keeps_a_typed_postcode() {
+        // If the user clears the prefilled default and submits an
+        // invalid tracking number, the re-rendered form must not
+        // silently re-inject the config default over their edit.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path());
+        state.default_postcode = Some("CB1 2AB".into());
+        let response = router(state)
+            .oneshot(form_request("/add", "tracking_number=&postcode="))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_string(response).await;
+        assert!(body.contains("name=\"postcode\" value=\"\""), "{body}");
+    }
+
+    #[tokio::test]
     async fn add_submit_rejects_a_missing_tracking_number() {
         let tmp = tempfile::tempdir().unwrap();
         let response = router(test_state(tmp.path()))
@@ -1827,6 +1922,7 @@ mod tests {
             base_path: String::new(),
             retain_days: 90,
             stale_after_days: 365,
+            default_postcode: None,
         }
     }
 

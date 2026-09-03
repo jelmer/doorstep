@@ -86,6 +86,7 @@ fn state(dir: &std::path::Path) -> AppState {
         base_path: String::new(),
         retain_days: 3650,
         stale_after_days: 365,
+        default_postcode: None,
     }
 }
 
