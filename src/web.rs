@@ -271,7 +271,7 @@ fn search_form(state: &AppState, query: &IndexQuery) -> String {
 fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> String {
     let mut out = String::from(
         "<table>\n<thead><tr><th>Status</th><th>Parcel</th><th>Carrier</th>\
-         <th>Tracking</th><th>Expected</th><th>Last update</th><th></th></tr></thead>\n<tbody>\n",
+         <th>Tracking</th><th>Expected</th><th>Last update</th></tr></thead>\n<tbody>\n",
     );
     for parcel in parcels {
         let detail = state.url(&format!("/parcel/{}", parcel.tracking_number));
@@ -292,14 +292,16 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
             .last_activity()
             .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
             .unwrap_or_else(|| "-".into());
-        // Link straight out to the carrier's own page, which is
-        // where you go to actually do something about a parcel.
-        let track = match parcel.tracking_url() {
+        // The tracking number links straight to the carrier's own
+        // page when we know one, since that's where you go to actually
+        // do something about a parcel.
+        let tracking_cell = match parcel.tracking_url() {
             Some(url) => format!(
-                "<a href=\"{}\" rel=\"noopener noreferrer\">track</a>",
-                escape(&url)
+                "<a href=\"{}\" rel=\"noopener noreferrer\">{}</a>",
+                escape(&url),
+                escape(&parcel.tracking_number),
             ),
-            None => String::new(),
+            None => escape(&parcel.tracking_number),
         };
         let row_class = if overdue { " class=\"overdue\"" } else { "" };
         // Data attributes let the client-side filter narrow rows without
@@ -309,16 +311,14 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
         out.push_str(&format!(
             "<tr{row_class} data-status=\"{status_value}\" data-search=\"{search}\">\
              <td>{status}</td><td><a href=\"{detail}\">{name}</a></td>\
-             <td>{carrier}</td><td class=\"mono\">{tracking}</td>\
-             {expected_cell}<td>{last}</td><td>{track}</td></tr>\n",
+             <td>{carrier}</td><td class=\"mono\">{tracking_cell}</td>\
+             {expected_cell}<td>{last}</td></tr>\n",
             status_value = display_status.as_str(),
             search = escape(&search_haystack),
             status = status_badge(display_status),
             detail = escape(&detail),
             name = escape(parcel.description.as_deref().unwrap_or("Parcel")),
             carrier = escape(parcel.carrier_label()),
-            tracking = escape(&parcel.tracking_number),
-            last = escape(&last),
         ));
     }
     out.push_str("</tbody>\n</table>\n");
