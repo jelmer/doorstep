@@ -16,10 +16,60 @@
 //! links to the carrier's own tracking page.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use anyhow::Result;
+use arc_swap::ArcSwap;
 
 use crate::parcel::StatusUpdate;
+
+/// A registry that can be swapped out without restarting.
+///
+/// The settings panel rebuilds the carrier registry on save and swaps
+/// it in atomically here; the poller and web handlers `.load()` a
+/// snapshot for each round or request.
+pub type SharedRegistry = Arc<ArcSwap<Registry>>;
+
+/// Wrap an owned registry so it can be shared and hot-swapped.
+pub fn shared(registry: Registry) -> SharedRegistry {
+    Arc::new(ArcSwap::from_pointee(registry))
+}
+
+/// Build the carrier registry from whichever credentials are
+/// configured. A carrier with no config section is simply absent;
+/// parcels for it keep their mail-derived status.
+///
+/// Called at startup and again every time the settings panel saves,
+/// so the same construction rules apply to both.
+pub fn build_registry(config: &crate::config::Config) -> Result<Registry> {
+    let mut registry = Registry::new();
+    if let Some(cfg) = &config.royal_mail {
+        registry.insert(Box::new(royal_mail::RoyalMail::new(cfg)?));
+    }
+    if let Some(cfg) = &config.dhl {
+        registry.insert(Box::new(dhl::Dhl::new(cfg)?));
+    }
+    if let Some(cfg) = &config.ups {
+        registry.insert(Box::new(ups::Ups::new(cfg)?));
+    }
+    if let Some(cfg) = &config.fedex {
+        registry.insert(Box::new(fedex::Fedex::new(cfg)?));
+    }
+    if let Some(cfg) = &config.usps {
+        registry.insert(Box::new(usps::Usps::new(cfg)?));
+    }
+    // DPD needs no credentials: its consumer endpoint is
+    // unauthenticated. Opt in explicitly, since it is undocumented.
+    if config.dpd {
+        registry.insert(Box::new(dpd::Dpd::new()?));
+    }
+    // Same story for PostNL: the consumer tracking backend answers
+    // without a key.
+    if config.postnl {
+        registry.insert(Box::new(postnl::PostNl::new()?));
+    }
+    Ok(registry)
+}
 
 pub mod dhl;
 pub mod dpd;

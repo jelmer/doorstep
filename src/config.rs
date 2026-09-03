@@ -111,6 +111,13 @@ pub struct Config {
     #[serde(default)]
     pub base_path: String,
 
+    /// Where the settings panel writes new carrier secrets. Defaults to
+    /// `$XDG_STATE_HOME/mailroom/secrets` (or `$HOME/.local/state/...`).
+    /// Any secret file already referenced from a carrier section is
+    /// used in place: this only controls where *newly* saved ones go.
+    #[serde(default)]
+    pub secrets_dir: Option<PathBuf>,
+
     /// Seconds between polling rounds.
     #[serde(default = "default_poll_interval")]
     pub poll_interval: u64,
@@ -152,6 +159,12 @@ pub struct Config {
 
     #[serde(default)]
     pub user: UserConfig,
+
+    /// The path the config was loaded from. Not deserialised; set by
+    /// `load` so the settings panel can write updates back to the same
+    /// file. Skipped when serialising so it doesn't round-trip.
+    #[serde(default, skip)]
+    pub source: PathBuf,
 }
 
 /// User-scoped defaults. Currently just the default delivery postcode
@@ -208,8 +221,9 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let body = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let config: Self =
+        let mut config: Self =
             toml::from_str(&body).with_context(|| format!("parsing config {}", path.display()))?;
+        config.source = path.to_path_buf();
         config.validate()?;
         Ok(config)
     }
@@ -241,6 +255,22 @@ impl Config {
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
         Some(base.join("mailroom").join("config.toml"))
     }
+
+    /// Where the settings panel writes new secret files. Follows the
+    /// XDG state spec, falling back to `~/.local/state/mailroom/secrets`.
+    pub fn secrets_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.secrets_dir {
+            return Some(dir.clone());
+        }
+        default_secrets_dir()
+    }
+}
+
+fn default_secrets_dir() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
+    Some(base.join("mailroom").join("secrets"))
 }
 
 /// Read a secret from a file, trimming the trailing newline an editor

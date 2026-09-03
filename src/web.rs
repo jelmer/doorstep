@@ -20,9 +20,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tracing::error;
 
+#[cfg(test)]
 use crate::carriers::Registry;
+use crate::carriers::SharedRegistry;
+use crate::config::Config;
 use crate::parcel::{DeliveryStatus, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
+use crate::settings::{self, CarrierUpdate, SettingsForm, Snapshot};
 use crate::stats::Stats;
 use crate::store::{SaveOutcome, Store};
 
@@ -33,7 +37,7 @@ pub struct AppState {
     /// refresh button. May be empty if no credentials are configured;
     /// refresh handlers report that back to the caller rather than
     /// silently doing nothing.
-    pub carriers: Arc<Registry>,
+    pub carriers: SharedRegistry,
     /// URL prefix the app is mounted under, without a trailing slash.
     pub base_path: String,
     /// How long a delivered parcel stays listed.
@@ -43,6 +47,11 @@ pub struct AppState {
     /// Default postcode used to prefill the add-parcel form. Comes from
     /// `[user] postcode` in the config; None when unset.
     pub default_postcode: Option<String>,
+    /// The live config, held for the settings panel. `None` in test
+    /// setups that don't need settings; the panel refuses to save when
+    /// unset. The settings handler rebuilds the carrier registry on
+    /// each successful save and swaps it into `carriers`.
+    pub config: Option<Arc<std::sync::Mutex<Config>>>,
 }
 
 impl AppState {
@@ -61,6 +70,7 @@ pub fn router(state: AppState) -> Router {
             "/parcel/:tracking/refresh",
             axum::routing::post(refresh_form),
         )
+        .route("/settings", get(settings_form).post(settings_submit))
         .route("/api/parcels", get(api_parcels))
         .route("/api/stats", get(api_stats))
         .route(
@@ -194,11 +204,13 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
          <span data-count=\"transit\">{}</span> in transit, \
          <span data-count=\"delivered\">{}</span> delivered \
          <a class=\"action\" href=\"{}\">Add a parcel</a> \
-         <a class=\"action\" href=\"{}\">Statistics</a></p>\n",
+         <a class=\"action\" href=\"{}\">Statistics</a> \
+         <a class=\"action\" href=\"{}\">Settings</a></p>\n",
         current.len(),
         previous.len(),
         escape(&state.url("/add")),
         escape(&state.url("/stats")),
+        escape(&state.url("/settings")),
     ));
 
     body.push_str(&search_form(&state, &query));
@@ -513,11 +525,12 @@ async fn parcel_detail(
     // Only offer to refresh parcels the poller would actually ask
     // about: terminal parcels stay put, and one with no configured
     // carrier client has nothing to refresh from.
+    let carriers = state.carriers.load();
     if parcel.is_active()
         && parcel
             .carrier_id
             .as_deref()
-            .is_some_and(|id| state.carriers.get(id).is_some())
+            .is_some_and(|id| carriers.get(id).is_some())
     {
         body.push_str(&format!(
             "<form method=\"post\" action=\"{}\" class=\"refresh\">\
@@ -967,7 +980,8 @@ async fn api_refresh_parcel(
         Ok(None) => return api_not_found(),
         Err(e) => return api_internal_error("loading parcel", &tracking, e),
     };
-    let outcome = match refresh_parcel(&state.store, &state.carriers, &parcel).await {
+    let carriers = state.carriers.load();
+    let outcome = match refresh_parcel(&state.store, &carriers, &parcel).await {
         Ok(outcome) => outcome,
         Err(e) => return api_internal_error("refreshing parcel", &tracking, e),
     };
@@ -1004,11 +1018,266 @@ async fn refresh_form(
         Ok(None) => return not_found(),
         Err(e) => return internal_error("loading parcel", e),
     };
-    if let Err(e) = refresh_parcel(&state.store, &state.carriers, &parcel).await {
+    let carriers = state.carriers.load();
+    if let Err(e) = refresh_parcel(&state.store, &carriers, &parcel).await {
         return internal_error("refreshing parcel", e);
     }
     let target = state.url(&format!("/parcel/{}", parcel.tracking_number));
     (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response()
+}
+
+/// Fields on the settings form. Each carrier surfaces up to three
+/// inputs: an `enabled` checkbox, a `client_id` string, and a
+/// `secret` textarea. The submit handler treats blank strings as "no
+/// change" for existing values, so the displayed placeholder never has
+/// to leak the real secret to distinguish "unchanged" from "cleared".
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SettingsFormFields {
+    #[serde(default)]
+    royal_mail_enabled: Option<String>,
+    #[serde(default)]
+    royal_mail_client_id: String,
+    #[serde(default)]
+    royal_mail_secret: String,
+
+    #[serde(default)]
+    dhl_enabled: Option<String>,
+    #[serde(default)]
+    dhl_secret: String,
+
+    #[serde(default)]
+    ups_enabled: Option<String>,
+    #[serde(default)]
+    ups_client_id: String,
+    #[serde(default)]
+    ups_secret: String,
+
+    #[serde(default)]
+    fedex_enabled: Option<String>,
+    #[serde(default)]
+    fedex_client_id: String,
+    #[serde(default)]
+    fedex_secret: String,
+
+    #[serde(default)]
+    usps_enabled: Option<String>,
+    #[serde(default)]
+    usps_client_id: String,
+    #[serde(default)]
+    usps_secret: String,
+
+    #[serde(default)]
+    dpd_enabled: Option<String>,
+    #[serde(default)]
+    postnl_enabled: Option<String>,
+}
+
+async fn settings_form(State(state): State<AppState>) -> Response {
+    let Some(config_lock) = state.config.as_ref() else {
+        return not_found();
+    };
+    let snap = {
+        let config = config_lock.lock().unwrap();
+        settings::snapshot(&config)
+    };
+    Html(page("Settings", &render_settings(&state, &snap, None))).into_response()
+}
+
+async fn settings_submit(
+    State(state): State<AppState>,
+    Form(form): Form<SettingsFormFields>,
+) -> Response {
+    let Some(config_lock) = state.config.as_ref() else {
+        return not_found();
+    };
+    let settings_form = SettingsForm {
+        royal_mail: field_to_update(
+            &form.royal_mail_enabled,
+            Some(&form.royal_mail_client_id),
+            &form.royal_mail_secret,
+        ),
+        dhl: field_to_update(&form.dhl_enabled, None, &form.dhl_secret),
+        ups: field_to_update(
+            &form.ups_enabled,
+            Some(&form.ups_client_id),
+            &form.ups_secret,
+        ),
+        fedex: field_to_update(
+            &form.fedex_enabled,
+            Some(&form.fedex_client_id),
+            &form.fedex_secret,
+        ),
+        usps: field_to_update(
+            &form.usps_enabled,
+            Some(&form.usps_client_id),
+            &form.usps_secret,
+        ),
+        dpd: field_to_update(&form.dpd_enabled, None, ""),
+        postnl: field_to_update(&form.postnl_enabled, None, ""),
+    };
+
+    let updated = {
+        let current = config_lock.lock().unwrap();
+        match settings::apply(&current, &settings_form) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let snap = settings::snapshot(&current);
+                let body = render_settings(&state, &snap, Some(&format!("{e:#}")));
+                return (StatusCode::BAD_REQUEST, Html(page("Settings", &body))).into_response();
+            }
+        }
+    };
+    let new_registry = match crate::carriers::build_registry(&updated) {
+        Ok(r) => r,
+        Err(e) => {
+            error!(error = %e, "rebuilding carrier registry after settings save");
+            let snap = settings::snapshot(&updated);
+            let body = render_settings(
+                &state,
+                &snap,
+                Some(&format!("saved but failed to rebuild carriers: {e:#}")),
+            );
+            *config_lock.lock().unwrap() = updated;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Html(page("Settings", &body)),
+            )
+                .into_response();
+        }
+    };
+    state.carriers.store(Arc::new(new_registry));
+    *config_lock.lock().unwrap() = updated;
+
+    let target = state.url("/settings");
+    (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response()
+}
+
+/// Turn a set of form fields into a [`CarrierUpdate`].
+///
+/// `enabled` is `Some(_)` when the checkbox was ticked (any value) and
+/// `None` when it was left off. `client_id` is `None` for the DHL / DPD
+/// / PostNL carriers that have no such field; otherwise it always
+/// travels as the (possibly empty) submitted string. A blank secret
+/// means "no change".
+fn field_to_update(
+    enabled: &Option<String>,
+    client_id: Option<&str>,
+    secret: &str,
+) -> CarrierUpdate {
+    CarrierUpdate {
+        enabled: enabled.is_some(),
+        client_id: client_id.map(str::to_string),
+        secret: if secret.is_empty() {
+            None
+        } else {
+            Some(secret.to_string())
+        },
+    }
+}
+
+fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> String {
+    let mut body = format!(
+        "<p><a href=\"{}\">&larr; All parcels</a></p>\n<h1>Settings</h1>\n\
+         <p class=\"meta\">Toggle a carrier and provide credentials. \
+         New secrets are written to <span class=\"mono\">{}</span> \
+         (override with <span class=\"mono\">secrets_dir</span> in \
+         <span class=\"mono\">config.toml</span>). \
+         Existing secrets stay in place if you leave the field blank.</p>\n",
+        escape(&state.url("/")),
+        escape(
+            &snap
+                .secrets_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "(unset)".into()),
+        ),
+    );
+    if let Some(msg) = error {
+        body.push_str(&format!("<p class=\"error\">{}</p>\n", escape(msg)));
+    }
+    body.push_str(&format!(
+        "<form method=\"post\" action=\"{}\">\n",
+        escape(&state.url("/settings")),
+    ));
+    body.push_str(&carrier_credentialed(
+        "royal_mail",
+        "Royal Mail",
+        &snap.royal_mail,
+        true,
+    ));
+    body.push_str(&carrier_credentialed("dhl", "DHL", &snap.dhl, false));
+    body.push_str(&carrier_credentialed("ups", "UPS", &snap.ups, true));
+    body.push_str(&carrier_credentialed("fedex", "FedEx", &snap.fedex, true));
+    body.push_str(&carrier_credentialed("usps", "USPS", &snap.usps, true));
+    body.push_str(&carrier_toggle(
+        "dpd",
+        "DPD UK",
+        snap.dpd.enabled,
+        "Unauthenticated consumer endpoint. Each parcel record needs a \
+         deliveryPostalCode.",
+    ));
+    body.push_str(&carrier_toggle(
+        "postnl",
+        "PostNL",
+        snap.postnl.enabled,
+        "Unauthenticated consumer endpoint. Each parcel record needs a \
+         deliveryPostalCode; the country is assumed to be NL.",
+    ));
+    body.push_str("<p><button type=\"submit\">Save settings</button></p>\n");
+    body.push_str("</form>\n");
+    body
+}
+
+/// Render a fieldset for a credentialed carrier: enable checkbox,
+/// optional client id, and a secret field showing whether one is already
+/// on file (without revealing it).
+fn carrier_credentialed(
+    key: &str,
+    label: &str,
+    state: &crate::settings::CarrierState,
+    has_client_id: bool,
+) -> String {
+    let mut out = format!(
+        "<fieldset>\n<legend>{}</legend>\n\
+         <p><label><input type=\"checkbox\" name=\"{key}_enabled\" value=\"1\"{}> \
+         Enabled</label></p>\n",
+        escape(label),
+        if state.enabled { " checked" } else { "" },
+    );
+    if has_client_id {
+        out.push_str(&format!(
+            "<p><label>Client ID<br>\
+             <input type=\"text\" name=\"{key}_client_id\" value=\"{}\"></label></p>\n",
+            escape(state.client_id.as_deref().unwrap_or("")),
+        ));
+    }
+    let secret_hint = if state.secret_present {
+        "leave blank to keep the current secret"
+    } else {
+        "no secret on file yet"
+    };
+    out.push_str(&format!(
+        "<p><label>Secret <span class=\"meta\">({})</span><br>\
+         <input type=\"password\" name=\"{key}_secret\" value=\"\" autocomplete=\"new-password\">\
+         </label></p>\n",
+        escape(secret_hint),
+    ));
+    out.push_str("</fieldset>\n");
+    out
+}
+
+/// Render a fieldset for a keyless carrier (DPD, PostNL): just a
+/// toggle plus a short note about what enabling it entails.
+fn carrier_toggle(key: &str, label: &str, enabled: bool, note: &str) -> String {
+    format!(
+        "<fieldset>\n<legend>{}</legend>\n\
+         <p><label><input type=\"checkbox\" name=\"{key}_enabled\" value=\"1\"{}> \
+         Enabled</label></p>\n\
+         <p class=\"meta\">{}</p>\n</fieldset>\n",
+        escape(label),
+        if enabled { " checked" } else { "" },
+        escape(note),
+    )
 }
 
 fn refresh_outcome_slug(outcome: RefreshOutcome) -> &'static str {
@@ -1105,8 +1374,10 @@ dd { margin: 0 0 0.6rem 0; }
 .action { margin-left: 0.5rem; }
 .error { color: #c62828; font-weight: 600; }
 form label { display: inline-block; }
-form input[type=\"text\"], form select { min-width: 20rem; padding: 0.2rem 0.3rem; }
+form input[type=\"text\"], form input[type=\"password\"], form select { min-width: 20rem; padding: 0.2rem 0.3rem; }
 button { padding: 0.4rem 0.8rem; }
+fieldset { border: 1px solid #8884; border-radius: 0.4rem; margin: 1rem 0; padding: 0.6rem 1rem; }
+fieldset legend { padding: 0 0.4rem; font-weight: 600; }
 form.refresh { margin: 1rem 0; }
 form.filter { margin: 1rem 0; display: flex; flex-wrap: wrap; gap: 0.6rem;
               align-items: end; }
@@ -1443,11 +1714,12 @@ mod tests {
     fn test_state(dir: &std::path::Path) -> AppState {
         AppState {
             store: Arc::new(Store::new(dir.to_path_buf())),
-            carriers: Arc::new(Registry::new()),
+            carriers: crate::carriers::shared(Registry::new()),
             base_path: String::new(),
             retain_days: 90,
             stale_after_days: 365,
             default_postcode: None,
+            config: None,
         }
     }
 
@@ -2043,11 +2315,12 @@ mod tests {
         registry.insert(Box::new(StubCarrier { id, update }));
         AppState {
             store: Arc::new(Store::new(dir.to_path_buf())),
-            carriers: Arc::new(registry),
+            carriers: crate::carriers::shared(registry),
             base_path: String::new(),
             retain_days: 90,
             stale_after_days: 365,
             default_postcode: None,
+            config: None,
         }
     }
 
@@ -2644,5 +2917,133 @@ mod tests {
         let previous = parsed["previous"].as_array().unwrap();
         assert_eq!(previous.len(), 1);
         assert_eq!(previous[0]["tracking_number"], "AMZ1234");
+    }
+
+    /// Set up an AppState with a real Config on disk, so `/settings`
+    /// has somewhere to write back to.
+    fn settings_state(tmp: &tempfile::TempDir) -> (AppState, std::path::PathBuf) {
+        let parcels = tmp.path().join("parcels");
+        std::fs::create_dir_all(&parcels).unwrap();
+        let secrets = tmp.path().join("secrets");
+        let config_path = tmp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "parcels_dir = \"{}\"\nsecrets_dir = \"{}\"\n",
+                parcels.display(),
+                secrets.display(),
+            ),
+        )
+        .unwrap();
+        let config = Config::load(&config_path).unwrap();
+        let carriers = crate::carriers::shared(Registry::new());
+        let state = AppState {
+            store: Arc::new(Store::new(parcels)),
+            carriers,
+            base_path: String::new(),
+            retain_days: 90,
+            stale_after_days: 365,
+            default_postcode: None,
+            config: Some(Arc::new(std::sync::Mutex::new(config))),
+        };
+        (state, config_path)
+    }
+
+    #[tokio::test]
+    async fn settings_form_renders_current_carrier_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _) = settings_state(&tmp);
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("<h1>Settings</h1>"), "{body}");
+        assert!(body.contains("DHL"), "{body}");
+        assert!(body.contains("PostNL"), "{body}");
+        // No secrets are on file, so the hint reflects that.
+        assert!(body.contains("no secret on file yet"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn settings_submit_writes_config_and_swaps_registry() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, config_path) = settings_state(&tmp);
+
+        let form = "dhl_enabled=1&dhl_secret=fresh-key&postnl_enabled=1";
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/settings")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+        // config.toml gained a [dhl] section pointing at a written secret.
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        assert!(written.contains("[dhl]"), "{written}");
+        assert!(written.contains("api_key_file"), "{written}");
+        assert!(written.contains("postnl = true"), "{written}");
+
+        // And the live registry has both carriers.
+        let live_ids: Vec<String> = state
+            .carriers
+            .load()
+            .ids()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(live_ids.contains(&"dhl".to_string()), "{live_ids:?}");
+        assert!(live_ids.contains(&"postnl".to_string()), "{live_ids:?}");
+    }
+
+    #[tokio::test]
+    async fn settings_submit_reports_validation_error_without_swapping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _) = settings_state(&tmp);
+        // Enable DHL without a secret -- refused, since a section
+        // without credentials wouldn't reload.
+        let form = "dhl_enabled=1";
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/settings")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(form))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_string(response).await;
+        assert!(body.contains("secret"), "{body}");
+        assert!(state.carriers.load().is_empty(), "registry must not change");
+    }
+
+    #[tokio::test]
+    async fn settings_returns_404_when_no_config_backs_the_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }

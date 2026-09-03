@@ -48,6 +48,16 @@ links to the carrier's public tracking page.
 Secrets live in files rather than in the config, matching mailsift's
 convention. See `config.example.toml` for every section.
 
+You can also wire up carriers through the web UI: `/settings` renders
+a form for each carrier's credentials and toggles for DPD and PostNL.
+Saving edits `config.toml` in place with `toml_edit` (so any comments
+you maintain there survive), writes new secrets to `secrets_dir`
+(`$XDG_STATE_HOME/mailroom/secrets` by default), and rebuilds the
+carrier registry in place -- no restart. The panel is unauthenticated;
+it inherits the trust model of the dashboard itself, which assumes
+you're serving on loopback or a unix socket behind a real reverse
+proxy. Don't expose either directly to the internet.
+
 ## Carrier coverage
 
 | Carrier | How | Access |
@@ -120,6 +130,8 @@ delivery is history, not uncertainty.
 | GET | `/add` | HTML form for entering a parcel by hand |
 | POST | `/add` | Handle the form submission and redirect to the new parcel |
 | GET | `/stats` | Aggregate figures over every record on disk |
+| GET | `/settings` | HTML form for wiring up carriers |
+| POST | `/settings` | Persist carrier edits and hot-reload the registry |
 | GET | `/api/parcels` | The same overview as JSON |
 | GET | `/api/stats` | The same statistics as JSON |
 | GET | `/api/parcel/<tracking>` | The raw on-disk record |

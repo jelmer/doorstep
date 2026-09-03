@@ -39,6 +39,13 @@ stale_after_days = 365
 # URL prefix when served behind a reverse proxy under a sub-path.
 # base_path = "/mailroom"
 
+# Where the settings panel writes new carrier secrets when you enter
+# them through the web UI. Defaults to
+# $XDG_STATE_HOME/mailroom/secrets (or ~/.local/state/mailroom/secrets).
+# Any *_file already referenced from a carrier section is used in
+# place; this only controls the destination for newly saved secrets.
+# secrets_dir = "/etc/mailroom/secrets"
+
 # Your own defaults, used to prefill the Add-a-parcel form. Currently
 # just a postcode: carriers like DPD key their lookups on parcel
 # number plus postcode, and typing it every time is tedious.
