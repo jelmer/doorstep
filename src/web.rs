@@ -11,13 +11,13 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::extract::{Path as UrlPath, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Form, Json, Router};
 use chrono::{DateTime, Duration, Utc};
-use serde::Serialize;
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
 use tracing::error;
 
 use crate::parcel::{DeliveryStatus, Parcel};
@@ -43,6 +43,7 @@ impl AppState {
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/add", get(add_form).post(add_submit))
         .route("/parcel/:tracking", get(parcel_detail))
         .route("/api/parcels", get(api_parcels))
         .route(
@@ -100,9 +101,11 @@ async fn index(State(state): State<AppState>) -> Response {
 
     let mut body = String::new();
     body.push_str(&format!(
-        "<h1>Parcels</h1>\n<p class=\"meta\">{} in transit, {} delivered</p>\n",
+        "<h1>Parcels</h1>\n<p class=\"meta\">{} in transit, {} delivered \
+         <a class=\"action\" href=\"{}\">Add a parcel</a></p>\n",
         current.len(),
-        previous.len()
+        previous.len(),
+        escape(&state.url("/add")),
     ));
 
     body.push_str("<h2>In transit</h2>\n");
@@ -281,6 +284,203 @@ async fn parcel_detail(
 
 fn definition(term: &str, value: &str) -> String {
     format!("<dt>{}</dt><dd>{}</dd>\n", escape(term), escape(value))
+}
+
+/// Fields on the add-parcel form. Only `tracking_number` is required;
+/// everything else is left off the record when blank.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(default)]
+pub struct AddParcelForm {
+    pub tracking_number: String,
+    pub description: String,
+    pub carrier: String,
+    pub delivery_status: String,
+}
+
+async fn add_form(State(state): State<AppState>) -> Response {
+    Html(page("Add parcel", &render_add_form(&state, None, None))).into_response()
+}
+
+async fn add_submit(State(state): State<AppState>, Form(form): Form<AddParcelForm>) -> Response {
+    let tracking = form.tracking_number.trim().to_string();
+    if !Store::is_valid_tracking_number(&tracking) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(page(
+                "Add parcel",
+                &render_add_form(
+                    &state,
+                    Some(&form),
+                    Some(
+                        "Tracking number is required and may only contain letters, digits, \
+                         '-' and '_'.",
+                    ),
+                ),
+            )),
+        )
+            .into_response();
+    }
+    if state.store.load(&tracking).ok().flatten().is_some() {
+        return (
+            StatusCode::CONFLICT,
+            Html(page(
+                "Add parcel",
+                &render_add_form(
+                    &state,
+                    Some(&form),
+                    Some("A parcel with that tracking number already exists."),
+                ),
+            )),
+        )
+            .into_response();
+    }
+
+    let document = build_parcel_document(&tracking, &form, Utc::now());
+    match state.store.save(&tracking, &document) {
+        Ok(_) => {
+            let location = state.url(&format!("/parcel/{tracking}"));
+            (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response()
+        }
+        Err(e) => api_internal_error("saving parcel", &tracking, e),
+    }
+}
+
+/// Assemble a mailsift-shaped ParcelDelivery JSON object from the form.
+/// Empty fields are skipped so the resulting record only carries what
+/// was actually entered.
+fn build_parcel_document(tracking: &str, form: &AddParcelForm, now: DateTime<Utc>) -> Value {
+    let mut obj = Map::new();
+    obj.insert("@type".into(), Value::String("ParcelDelivery".into()));
+    obj.insert("trackingNumber".into(), Value::String(tracking.to_string()));
+    let description = form.description.trim();
+    if !description.is_empty() {
+        obj.insert("description".into(), Value::String(description.to_string()));
+    }
+    obj.insert("receivedAt".into(), Value::String(now.to_rfc3339()));
+
+    let carrier_id = form.carrier.trim();
+    if !carrier_id.is_empty() {
+        let mut provider = Map::new();
+        provider.insert("@id".into(), Value::String(carrier_id.to_string()));
+        if let Some(name) = carrier_label(carrier_id) {
+            provider.insert("name".into(), Value::String(name.to_string()));
+        }
+        obj.insert("provider".into(), Value::Object(provider));
+    }
+
+    let status = form.delivery_status.trim();
+    let parsed = if status.is_empty() {
+        DeliveryStatus::OnItsWay
+    } else {
+        DeliveryStatus::parse(status)
+    };
+    obj.insert(
+        "deliveryStatus".into(),
+        Value::String(parsed.as_str().to_string()),
+    );
+    let mut entry = Map::new();
+    entry.insert("seen_at".into(), Value::String(now.to_rfc3339()));
+    entry.insert("source".into(), Value::String("manual".into()));
+    entry.insert(
+        "deliveryStatus".into(),
+        Value::String(parsed.as_str().to_string()),
+    );
+    obj.insert("history".into(), Value::Array(vec![Value::Object(entry)]));
+
+    Value::Object(obj)
+}
+
+fn carrier_label(carrier_id: &str) -> Option<&'static str> {
+    crate::tracking_url::KNOWN_CARRIERS
+        .iter()
+        .find(|(id, _)| *id == carrier_id)
+        .map(|(_, label)| *label)
+}
+
+/// Render the add-parcel form. `values` prefills fields after a failed
+/// submit; `error` surfaces the reason it failed.
+fn render_add_form(
+    state: &AppState,
+    values: Option<&AddParcelForm>,
+    error: Option<&str>,
+) -> String {
+    let v = values.cloned().unwrap_or_default();
+    let mut body = format!(
+        "<p><a href=\"{}\">&larr; All parcels</a></p>\n<h1>Add a parcel</h1>\n",
+        escape(&state.url("/")),
+    );
+    if let Some(msg) = error {
+        body.push_str(&format!("<p class=\"error\">{}</p>\n", escape(msg)));
+    }
+    body.push_str(&format!(
+        "<form method=\"post\" action=\"{}\">\n",
+        escape(&state.url("/add")),
+    ));
+    body.push_str(&format!(
+        "<p><label>Tracking number<br>\
+         <input type=\"text\" name=\"tracking_number\" value=\"{}\" required autofocus>\
+         </label></p>\n",
+        escape(&v.tracking_number),
+    ));
+    body.push_str(&carrier_field(&v.carrier));
+    body.push_str(&format!(
+        "<p><label>Description <span class=\"meta\">(optional)</span><br>\
+         <input type=\"text\" name=\"description\" value=\"{}\"></label></p>\n",
+        escape(&v.description),
+    ));
+    body.push_str(&status_field(&v.delivery_status));
+    body.push_str("<p><button type=\"submit\">Add parcel</button></p>\n");
+    body.push_str("</form>\n");
+    body
+}
+
+fn carrier_field(selected: &str) -> String {
+    let mut out = String::from(
+        "<p><label>Carrier <span class=\"meta\">(optional)</span><br>\n\
+         <select name=\"carrier\">\n\
+         <option value=\"\">-</option>\n",
+    );
+    for (id, label) in crate::tracking_url::KNOWN_CARRIERS {
+        let sel = if *id == selected { " selected" } else { "" };
+        out.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>\n",
+            escape(id),
+            sel,
+            escape(label),
+        ));
+    }
+    out.push_str("</select></label></p>\n");
+    out
+}
+
+fn status_field(selected: &str) -> String {
+    let options = [
+        ("OnItsWay", "On its way"),
+        ("Scheduled", "Scheduled"),
+        ("OutForDelivery", "Out for delivery"),
+        ("Delivered", "Delivered"),
+        ("Returned", "Returned"),
+        ("Problem", "Problem"),
+    ];
+    // Blank submit defaults to OnItsWay, so treat that as the initially
+    // selected option too.
+    let effective = if selected.is_empty() {
+        "OnItsWay"
+    } else {
+        selected
+    };
+    let mut out = String::from("<p><label>Initial status<br>\n<select name=\"delivery_status\">\n");
+    for (value, label) in options {
+        let sel = if value == effective { " selected" } else { "" };
+        out.push_str(&format!(
+            "<option value=\"{}\"{}>{}</option>\n",
+            escape(value),
+            sel,
+            escape(label),
+        ));
+    }
+    out.push_str("</select></label></p>\n");
+    out
 }
 
 /// The JSON summary of a parcel, for the API views.
@@ -470,6 +670,11 @@ th { font-weight: 600; font-size: 0.85rem; text-transform: uppercase; opacity: 0
 .badge.pending { background: #8884; }
 dt { font-weight: 600; font-size: 0.85rem; opacity: 0.7; }
 dd { margin: 0 0 0.6rem 0; }
+.action { margin-left: 0.5rem; }
+.error { color: #c62828; font-weight: 600; }
+form label { display: inline-block; }
+form input[type=\"text\"], form select { min-width: 20rem; padding: 0.2rem 0.3rem; }
+button { padding: 0.4rem 0.8rem; }
 ";
 
 fn escape(raw: &str) -> String {
@@ -1001,6 +1206,158 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn form_request(uri: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn add_form_renders_with_carrier_dropdown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(Request::builder().uri("/add").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("name=\"tracking_number\""), "{body}");
+        assert!(body.contains("name=\"carrier\""), "{body}");
+        assert!(body.contains("Royal Mail"), "{body}");
+        // Tracking URL is derived, not entered.
+        assert!(!body.contains("name=\"tracking_url\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_links_to_the_add_form() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("href=\"/add\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn add_submit_creates_a_parcel_and_redirects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(form_request(
+                "/add",
+                "tracking_number=MAN1&carrier=royal-mail&description=Book",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION].to_str().unwrap(),
+            "/parcel/MAN1"
+        );
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("MAN1.json")).unwrap()).unwrap();
+        assert_eq!(on_disk["trackingNumber"], "MAN1");
+        assert_eq!(on_disk["description"], "Book");
+        assert_eq!(on_disk["provider"]["@id"], "royal-mail");
+        assert_eq!(on_disk["provider"]["name"], "Royal Mail");
+        // Default status when the field is empty.
+        assert_eq!(on_disk["deliveryStatus"], "OnItsWay");
+        let history = on_disk["history"].as_array().unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0]["source"], "manual");
+    }
+
+    #[tokio::test]
+    async fn add_submit_with_only_a_tracking_number_works() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(form_request("/add", "tracking_number=BARE1"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("BARE1.json")).unwrap()).unwrap();
+        assert_eq!(on_disk["trackingNumber"], "BARE1");
+        // No carrier or description entered, so nothing to write.
+        assert!(on_disk.get("provider").is_none(), "{on_disk}");
+        assert!(on_disk.get("description").is_none(), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn add_submit_chosen_status_wins_over_the_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(form_request(
+                "/add",
+                "tracking_number=DEL1&delivery_status=Delivered",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("DEL1.json")).unwrap()).unwrap();
+        assert_eq!(on_disk["deliveryStatus"], "Delivered");
+    }
+
+    #[tokio::test]
+    async fn add_submit_rejects_a_missing_tracking_number() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(form_request("/add", "tracking_number=&description=X"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_string(response).await;
+        assert!(body.contains("Tracking number is required"), "{body}");
+        // The description they typed is preserved in the re-rendered form.
+        assert!(body.contains("value=\"X\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn add_submit_rejects_an_invalid_tracking_number() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(form_request("/add", "tracking_number=bad.name"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!tmp.path().join("bad.name.json").exists());
+    }
+
+    #[tokio::test]
+    async fn add_submit_refuses_to_overwrite_an_existing_parcel() {
+        let tmp = populated_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(form_request("/add", "tracking_number=TQ123GB"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        // The original record is untouched.
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("TQ123GB.json")).unwrap())
+                .unwrap();
+        assert_eq!(on_disk["description"], "Paperback");
+    }
+
+    #[tokio::test]
+    async fn add_submit_redirect_honours_base_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = test_state(tmp.path());
+        state.base_path = "/mailroom".into();
+        let response = router(state)
+            .oneshot(form_request("/add", "tracking_number=BP1"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers()[header::LOCATION].to_str().unwrap(),
+            "/mailroom/parcel/BP1"
+        );
     }
 
     #[tokio::test]
