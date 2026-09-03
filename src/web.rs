@@ -1026,50 +1026,40 @@ async fn refresh_form(
     (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response()
 }
 
-/// Fields on the settings form. Each carrier surfaces up to three
-/// inputs: an `enabled` checkbox, a `client_id` string, and a
-/// `secret` textarea. The submit handler treats blank strings as "no
-/// change" for existing values, so the displayed placeholder never has
-/// to leak the real secret to distinguish "unchanged" from "cleared".
+/// Fields on the settings form. Each credentialed carrier surfaces a
+/// `client_id` string and a `secret` password field; a blank secret
+/// means "keep the one on file". The single `remove` field carries the
+/// value of whichever Remove button was clicked, so per-carrier removal
+/// works without a separate route.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SettingsFormFields {
-    #[serde(default)]
-    royal_mail_enabled: Option<String>,
     #[serde(default)]
     royal_mail_client_id: String,
     #[serde(default)]
     royal_mail_secret: String,
 
     #[serde(default)]
-    dhl_enabled: Option<String>,
-    #[serde(default)]
     dhl_secret: String,
 
-    #[serde(default)]
-    ups_enabled: Option<String>,
     #[serde(default)]
     ups_client_id: String,
     #[serde(default)]
     ups_secret: String,
 
     #[serde(default)]
-    fedex_enabled: Option<String>,
-    #[serde(default)]
     fedex_client_id: String,
     #[serde(default)]
     fedex_secret: String,
 
     #[serde(default)]
-    usps_enabled: Option<String>,
-    #[serde(default)]
     usps_client_id: String,
     #[serde(default)]
     usps_secret: String,
 
+    /// Set to the carrier's key (e.g. `"dhl"`) by the button the user
+    /// clicked. Empty when they clicked the main Save button.
     #[serde(default)]
-    dpd_enabled: Option<String>,
-    #[serde(default)]
-    postnl_enabled: Option<String>,
+    remove: String,
 }
 
 async fn settings_form(State(state): State<AppState>) -> Response {
@@ -1090,30 +1080,21 @@ async fn settings_submit(
     let Some(config_lock) = state.config.as_ref() else {
         return not_found();
     };
+    let remove = form.remove.as_str();
+    // If a Remove button was clicked, the update for that carrier is
+    // the remove-only one and every other carrier is a no-op. Otherwise
+    // Save was clicked, so every carrier gets its fields merged in.
     let settings_form = SettingsForm {
         royal_mail: field_to_update(
-            &form.royal_mail_enabled,
-            Some(&form.royal_mail_client_id),
+            "royal_mail",
+            remove,
+            &form.royal_mail_client_id,
             &form.royal_mail_secret,
         ),
-        dhl: field_to_update(&form.dhl_enabled, None, &form.dhl_secret),
-        ups: field_to_update(
-            &form.ups_enabled,
-            Some(&form.ups_client_id),
-            &form.ups_secret,
-        ),
-        fedex: field_to_update(
-            &form.fedex_enabled,
-            Some(&form.fedex_client_id),
-            &form.fedex_secret,
-        ),
-        usps: field_to_update(
-            &form.usps_enabled,
-            Some(&form.usps_client_id),
-            &form.usps_secret,
-        ),
-        dpd: field_to_update(&form.dpd_enabled, None, ""),
-        postnl: field_to_update(&form.postnl_enabled, None, ""),
+        dhl: field_to_update("dhl", remove, "", &form.dhl_secret),
+        ups: field_to_update("ups", remove, &form.ups_client_id, &form.ups_secret),
+        fedex: field_to_update("fedex", remove, &form.fedex_client_id, &form.fedex_secret),
+        usps: field_to_update("usps", remove, &form.usps_client_id, &form.usps_secret),
     };
 
     let updated = {
@@ -1152,37 +1133,35 @@ async fn settings_submit(
     (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response()
 }
 
-/// Turn a set of form fields into a [`CarrierUpdate`].
-///
-/// `enabled` is `Some(_)` when the checkbox was ticked (any value) and
-/// `None` when it was left off. `client_id` is `None` for the DHL / DPD
-/// / PostNL carriers that have no such field; otherwise it always
-/// travels as the (possibly empty) submitted string. A blank secret
-/// means "no change".
-fn field_to_update(
-    enabled: &Option<String>,
-    client_id: Option<&str>,
-    secret: &str,
-) -> CarrierUpdate {
+/// Turn a carrier's form fields into a [`CarrierUpdate`], honouring the
+/// per-carrier Remove button. When `remove` names this carrier, all
+/// other fields are ignored and the section is deleted. Otherwise the
+/// non-empty client_id / secret win, and blanks mean "no change".
+fn field_to_update(this: &str, remove: &str, client_id: &str, secret: &str) -> CarrierUpdate {
+    if remove == this {
+        return CarrierUpdate {
+            remove: true,
+            ..Default::default()
+        };
+    }
     CarrierUpdate {
-        enabled: enabled.is_some(),
-        client_id: client_id.map(str::to_string),
-        secret: if secret.is_empty() {
-            None
-        } else {
-            Some(secret.to_string())
-        },
+        client_id: client_id.to_string(),
+        secret: secret.to_string(),
+        remove: false,
     }
 }
 
 fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> String {
     let mut body = format!(
         "<p><a href=\"{}\">&larr; All parcels</a></p>\n<h1>Settings</h1>\n\
-         <p class=\"meta\">Toggle a carrier and provide credentials. \
+         <p class=\"meta\">Fill in a carrier's credentials to enable it. \
          New secrets are written to <span class=\"mono\">{}</span> \
          (override with <span class=\"mono\">secrets_dir</span> in \
          <span class=\"mono\">config.toml</span>). \
-         Existing secrets stay in place if you leave the field blank.</p>\n",
+         Leave the secret field blank to keep the one on file; use \
+         Remove to clear a carrier entirely. \
+         DPD and PostNL need no credentials -- they run automatically \
+         when a parcel record points at them.</p>\n",
         escape(&state.url("/")),
         escape(
             &snap
@@ -1209,40 +1188,29 @@ fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> St
     body.push_str(&carrier_credentialed("ups", "UPS", &snap.ups, true));
     body.push_str(&carrier_credentialed("fedex", "FedEx", &snap.fedex, true));
     body.push_str(&carrier_credentialed("usps", "USPS", &snap.usps, true));
-    body.push_str(&carrier_toggle(
-        "dpd",
-        "DPD UK",
-        snap.dpd.enabled,
-        "Unauthenticated consumer endpoint. Each parcel record needs a \
-         deliveryPostalCode.",
-    ));
-    body.push_str(&carrier_toggle(
-        "postnl",
-        "PostNL",
-        snap.postnl.enabled,
-        "Unauthenticated consumer endpoint. Each parcel record needs a \
-         deliveryPostalCode; the country is assumed to be NL.",
-    ));
     body.push_str("<p><button type=\"submit\">Save settings</button></p>\n");
     body.push_str("</form>\n");
     body
 }
 
-/// Render a fieldset for a credentialed carrier: enable checkbox,
-/// optional client id, and a secret field showing whether one is already
-/// on file (without revealing it).
+/// Render a fieldset for a credentialed carrier: optional client id,
+/// a secret field showing whether one is already on file (without
+/// revealing it), and a Remove button that turns the carrier off.
 fn carrier_credentialed(
     key: &str,
     label: &str,
     state: &crate::settings::CarrierState,
     has_client_id: bool,
 ) -> String {
+    let status = if state.configured {
+        "configured"
+    } else {
+        "not configured"
+    };
     let mut out = format!(
-        "<fieldset>\n<legend>{}</legend>\n\
-         <p><label><input type=\"checkbox\" name=\"{key}_enabled\" value=\"1\"{}> \
-         Enabled</label></p>\n",
+        "<fieldset>\n<legend>{} <span class=\"meta\">({})</span></legend>\n",
         escape(label),
-        if state.enabled { " checked" } else { "" },
+        escape(status),
     );
     if has_client_id {
         out.push_str(&format!(
@@ -1254,7 +1222,7 @@ fn carrier_credentialed(
     let secret_hint = if state.secret_present {
         "leave blank to keep the current secret"
     } else {
-        "no secret on file yet"
+        "required to enable this carrier"
     };
     out.push_str(&format!(
         "<p><label>Secret <span class=\"meta\">({})</span><br>\
@@ -1262,22 +1230,14 @@ fn carrier_credentialed(
          </label></p>\n",
         escape(secret_hint),
     ));
+    if state.configured {
+        out.push_str(&format!(
+            "<p><button type=\"submit\" name=\"remove\" value=\"{key}\" \
+             formnovalidate>Remove credentials</button></p>\n"
+        ));
+    }
     out.push_str("</fieldset>\n");
     out
-}
-
-/// Render a fieldset for a keyless carrier (DPD, PostNL): just a
-/// toggle plus a short note about what enabling it entails.
-fn carrier_toggle(key: &str, label: &str, enabled: bool, note: &str) -> String {
-    format!(
-        "<fieldset>\n<legend>{}</legend>\n\
-         <p><label><input type=\"checkbox\" name=\"{key}_enabled\" value=\"1\"{}> \
-         Enabled</label></p>\n\
-         <p class=\"meta\">{}</p>\n</fieldset>\n",
-        escape(label),
-        if enabled { " checked" } else { "" },
-        escape(note),
-    )
 }
 
 fn refresh_outcome_slug(outcome: RefreshOutcome) -> &'static str {
@@ -2966,9 +2926,14 @@ mod tests {
         let body = body_string(response).await;
         assert!(body.contains("<h1>Settings</h1>"), "{body}");
         assert!(body.contains("DHL"), "{body}");
-        assert!(body.contains("PostNL"), "{body}");
-        // No secrets are on file, so the hint reflects that.
-        assert!(body.contains("no secret on file yet"), "{body}");
+        // No secrets are on file, so DHL is marked not configured.
+        assert!(body.contains("(not configured)"), "{body}");
+        // And the credentials hint asks for a secret to enable it.
+        assert!(body.contains("required to enable"), "{body}");
+        // Keyless carriers are no longer form-toggled -- the panel
+        // says so and doesn't render them as fieldsets.
+        assert!(body.contains("DPD and PostNL"), "{body}");
+        assert!(!body.contains("dpd_enabled"), "{body}");
     }
 
     #[tokio::test]
@@ -2976,7 +2941,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (state, config_path) = settings_state(&tmp);
 
-        let form = "dhl_enabled=1&dhl_secret=fresh-key&postnl_enabled=1";
+        let form = "dhl_secret=fresh-key";
         let response = router(state.clone())
             .oneshot(
                 Request::builder()
@@ -2994,9 +2959,8 @@ mod tests {
         let written = std::fs::read_to_string(&config_path).unwrap();
         assert!(written.contains("[dhl]"), "{written}");
         assert!(written.contains("api_key_file"), "{written}");
-        assert!(written.contains("postnl = true"), "{written}");
 
-        // And the live registry has both carriers.
+        // The live registry has dhl, plus the always-on keyless carriers.
         let live_ids: Vec<String> = state
             .carriers
             .load()
@@ -3005,6 +2969,7 @@ mod tests {
             .map(|s| s.to_string())
             .collect();
         assert!(live_ids.contains(&"dhl".to_string()), "{live_ids:?}");
+        assert!(live_ids.contains(&"dpd".to_string()), "{live_ids:?}");
         assert!(live_ids.contains(&"postnl".to_string()), "{live_ids:?}");
     }
 
@@ -3012,9 +2977,16 @@ mod tests {
     async fn settings_submit_reports_validation_error_without_swapping() {
         let tmp = tempfile::tempdir().unwrap();
         let (state, _) = settings_state(&tmp);
-        // Enable DHL without a secret -- refused, since a section
-        // without credentials wouldn't reload.
-        let form = "dhl_enabled=1";
+        // Give a client id for Royal Mail without any secret -- the
+        // section can't be saved because it wouldn't reload.
+        let form = "royal_mail_client_id=some-id";
+        let before: Vec<String> = state
+            .carriers
+            .load()
+            .ids()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         let response = router(state.clone())
             .oneshot(
                 Request::builder()
@@ -3029,7 +3001,62 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = body_string(response).await;
         assert!(body.contains("secret"), "{body}");
-        assert!(state.carriers.load().is_empty(), "registry must not change");
+        let after: Vec<String> = state
+            .carriers
+            .load()
+            .ids()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(before, after, "registry must not change on error");
+    }
+
+    #[tokio::test]
+    async fn remove_button_deletes_only_the_named_carrier() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, config_path) = settings_state(&tmp);
+
+        // First, save a DHL secret so there is something to remove.
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/settings")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("dhl_secret=k"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert!(
+            std::fs::read_to_string(&config_path)
+                .unwrap()
+                .contains("[dhl]")
+        );
+
+        // Now click Remove on DHL. Every other carrier's fields on the
+        // submitted form (empty by default) must be treated as
+        // no-change, not "please save an empty section".
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/settings")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("remove=dhl"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        let written = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!written.contains("[dhl]"), "{written}");
+        assert!(!written.contains("[ups]"), "{written}");
+        assert!(
+            !state.carriers.load().ids().contains(&"dhl"),
+            "dhl must be gone from the registry"
+        );
     }
 
     #[tokio::test]

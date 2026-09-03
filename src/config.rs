@@ -142,21 +142,6 @@ pub struct Config {
     #[serde(default)]
     pub usps: Option<UspsConfig>,
 
-    /// Poll DPD UK through the unauthenticated endpoint behind their
-    /// consumer tracking site. Off by default: it is undocumented,
-    /// unversioned and may break or change shape without notice, so
-    /// enabling it is a deliberate choice. Needs no credentials, but
-    /// does need `deliveryPostalCode` on each parcel record.
-    #[serde(default)]
-    pub dpd: bool,
-
-    /// Poll PostNL through the unauthenticated endpoint behind their
-    /// consumer tracking site. Off by default, on the same terms as
-    /// `dpd`: undocumented, unversioned, and needs a
-    /// `deliveryPostalCode` on each parcel record.
-    #[serde(default)]
-    pub postnl: bool,
-
     #[serde(default)]
     pub user: UserConfig,
 
@@ -375,7 +360,6 @@ mod tests {
         assert_eq!(config.poll_interval, 3600);
         assert_eq!(config.retain_days, 90);
         assert_eq!(config.base_path, "");
-        assert!(!config.dpd);
         assert!(config.dhl.is_none());
         assert_eq!(config.poll_interval(), Duration::from_secs(3600));
     }
@@ -389,7 +373,6 @@ mod tests {
             base_path = "/mailroom"
             poll_interval = 900
             retain_days = 30
-            dpd = true
 
             [dhl]
             api_key_file = "/etc/mailroom/dhl.key"
@@ -416,7 +399,6 @@ mod tests {
         assert_eq!(config.base_path, "/mailroom");
         assert_eq!(config.poll_interval, 900);
         assert_eq!(config.retain_days, 30);
-        assert!(config.dpd);
         assert_eq!(config.parcels_dir, tmp.path().join("parcels"));
         assert_eq!(config.royal_mail.unwrap().client_id, "rm-id".to_string());
         assert_eq!(

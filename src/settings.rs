@@ -1,11 +1,18 @@
 //! Persisting carrier credentials edited through the settings panel.
 //!
-//! The settings panel lets a user wire up (or disable) carriers without
+//! The settings panel lets a user wire up (or clear) carriers without
 //! hand-editing `config.toml`. Persistence goes to the same file the
 //! app was started with, via `toml_edit` so comments and formatting the
 //! user maintains survive the round-trip. Secrets themselves live in
 //! separate files -- the same `*_file` pattern the config uses when it
 //! was written by hand -- so the TOML never carries plaintext credentials.
+//!
+//! A credentialed carrier is "on" iff its config section is present.
+//! There is no separate enable flag: the presence of credentials is
+//! the enable signal. To turn one off, use [`CarrierUpdate::remove`],
+//! which deletes both the section and the referenced secret file.
+//! DPD and PostNL are always on: they hit unauthenticated consumer
+//! endpoints, so an idle client costs nothing.
 //!
 //! Only carrier-credential fields are writeable here. Operational knobs
 //! (`parcels_dir`, `listen`, `poll_interval`, ...) stay in the file for
@@ -23,17 +30,25 @@ use crate::config::Config;
 
 /// A user's edit to one carrier's settings, as submitted by the form.
 ///
-/// `secret` is `None` when the form left the field blank: the existing
-/// secret file (if any) is kept in place. An empty string clears it.
+/// `remove` is the explicit "turn this off" signal: when set, the
+/// section is removed and its secret file deleted. Otherwise, non-empty
+/// values overwrite what was there and blank ones mean "no change".
 #[derive(Debug, Clone, Default)]
 pub struct CarrierUpdate {
-    pub enabled: bool,
-    /// The credentialed carriers each carry a client id / api key
-    /// identifier. `None` means "no change"; `Some("")` clears it.
-    pub client_id: Option<String>,
-    /// Secret material. `None` means "no change"; `Some("")` clears the
-    /// referenced file.
-    pub secret: Option<String>,
+    /// Non-empty replaces the stored `client_id`. Ignored on carriers
+    /// that don't have one (DHL).
+    pub client_id: String,
+    /// Non-empty writes a new secret file and points the config at it.
+    pub secret: String,
+    /// Remove the carrier: drop its config section and delete the
+    /// referenced secret file. Wins over `client_id` / `secret`.
+    pub remove: bool,
+}
+
+impl CarrierUpdate {
+    fn is_noop(&self) -> bool {
+        !self.remove && self.client_id.is_empty() && self.secret.is_empty()
+    }
 }
 
 /// The full set of carrier edits from one settings-form submission.
@@ -44,17 +59,15 @@ pub struct SettingsForm {
     pub ups: CarrierUpdate,
     pub fedex: CarrierUpdate,
     pub usps: CarrierUpdate,
-    pub dpd: CarrierUpdate,
-    pub postnl: CarrierUpdate,
 }
 
 /// Apply a settings-form submission to the on-disk config and return
 /// the reloaded [`Config`].
 ///
-/// This is the whole persistence surface: read the current file,
-/// mutate the parsed document, write new secret files as needed, and
-/// atomically replace `config.toml`. On the way out, reload from disk
-/// so the caller works with the same struct the app started with.
+/// Reads the current file, mutates the parsed document, writes new
+/// secret files as needed, and atomically replaces `config.toml`. On
+/// the way out, reload from disk so the caller works with the same
+/// struct the app started with.
 pub fn apply(config: &Config, form: &SettingsForm) -> Result<Config> {
     let path = &config.source;
     if path.as_os_str().is_empty() {
@@ -112,9 +125,6 @@ pub fn apply(config: &Config, form: &SettingsForm) -> Result<Config> {
         SecretField::ClientSecretFile,
     )?;
 
-    apply_toggle(&mut doc, "dpd", form.dpd.enabled);
-    apply_toggle(&mut doc, "postnl", form.postnl.enabled);
-
     write_atomic(path, doc.to_string().as_bytes())
         .with_context(|| format!("writing config {}", path.display()))?;
 
@@ -139,9 +149,6 @@ impl SecretField {
     }
 }
 
-/// Apply a form update for a carrier that needs credentials. Enabling
-/// with no credentials on file is refused: an incomplete section would
-/// fail `Config::load`, leaving the panel useless until fixed by hand.
 fn apply_credentialed(
     doc: &mut DocumentMut,
     section: &str,
@@ -150,12 +157,6 @@ fn apply_credentialed(
     secret_stem: &str,
     field: SecretField,
 ) -> Result<()> {
-    let existing_client_id = doc
-        .get(section)
-        .and_then(Item::as_table)
-        .and_then(|t| t.get("client_id"))
-        .and_then(|i| i.as_str())
-        .map(str::to_string);
     let existing_secret_path = doc
         .get(section)
         .and_then(Item::as_table)
@@ -163,38 +164,54 @@ fn apply_credentialed(
         .and_then(|i| i.as_str())
         .map(PathBuf::from);
 
-    if !update.enabled {
+    if update.remove {
         doc.remove(section);
+        if let Some(path) = existing_secret_path {
+            // Missing is fine -- may have been deleted by hand.
+            if let Err(e) = fs::remove_file(&path)
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(e).with_context(|| format!("deleting secret {}", path.display()));
+            }
+        }
         return Ok(());
     }
 
-    let client_id = match (update.client_id.as_deref(), existing_client_id.as_deref()) {
-        (Some(id), _) if !id.trim().is_empty() => Some(id.trim().to_string()),
-        (Some(_), _) => None,
-        (None, Some(existing)) => Some(existing.to_string()),
-        (None, None) => None,
-    };
+    if update.is_noop() {
+        return Ok(());
+    }
 
-    let secret_path = match (update.secret.as_deref(), existing_secret_path.as_deref()) {
-        (Some(s), _) if !s.is_empty() => {
-            fs::create_dir_all(secrets_dir)
-                .with_context(|| format!("creating secrets dir {}", secrets_dir.display()))?;
-            let path = secrets_dir.join(format!("{secret_stem}.secret"));
-            write_secret(&path, s)?;
-            Some(path)
-        }
-        (Some(_), _) => None,
-        (None, Some(existing)) => Some(existing.to_path_buf()),
-        (None, None) => None,
-    };
+    let existing_client_id = doc
+        .get(section)
+        .and_then(Item::as_table)
+        .and_then(|t| t.get("client_id"))
+        .and_then(|i| i.as_str())
+        .map(str::to_string);
 
-    // DHL only needs api_key_file; the others also need client_id.
     let needs_client_id = matches!(field, SecretField::ClientSecretFile);
+    let client_id = if update.client_id.trim().is_empty() {
+        existing_client_id
+    } else {
+        Some(update.client_id.trim().to_string())
+    };
+
+    let secret_path = if !update.secret.is_empty() {
+        fs::create_dir_all(secrets_dir)
+            .with_context(|| format!("creating secrets dir {}", secrets_dir.display()))?;
+        let path = secrets_dir.join(format!("{secret_stem}.secret"));
+        write_secret(&path, &update.secret)?;
+        Some(path)
+    } else {
+        existing_secret_path
+    };
+
     if secret_path.is_none() {
-        bail!("cannot enable {section} without a secret; upload one before enabling");
+        bail!(
+            "cannot save {section}: no secret provided and none on file (use Remove to clear the carrier)"
+        );
     }
     if needs_client_id && client_id.is_none() {
-        bail!("cannot enable {section} without a client id");
+        bail!("cannot save {section} without a client id");
     }
 
     let table = doc
@@ -212,16 +229,6 @@ fn apply_credentialed(
         table.insert(field.key(), value(path.to_string_lossy().into_owned()));
     }
     Ok(())
-}
-
-/// Set or clear a boolean toggle (DPD / PostNL). Written at the top
-/// level, matching the shape `Config` deserialises.
-fn apply_toggle(doc: &mut DocumentMut, key: &str, enabled: bool) {
-    if enabled {
-        doc.insert(key, value(true));
-    } else {
-        doc.remove(key);
-    }
 }
 
 /// Write a secret to disk with `0600` perms, replacing any existing
@@ -282,11 +289,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Snapshot the current state of each carrier's config, for the form to
 /// render. `secret_present` is true when a secret file exists on disk;
-/// the form uses it to show `••• (set)` vs `not set` without ever
+/// the form uses it to show whether one is already saved without ever
 /// exposing the material.
 #[derive(Debug, Clone, Default)]
 pub struct CarrierState {
-    pub enabled: bool,
+    pub configured: bool,
     pub client_id: Option<String>,
     pub secret_present: bool,
 }
@@ -318,14 +325,6 @@ pub fn snapshot(config: &Config) -> Snapshot {
                 .as_ref()
                 .map(|c| (&c.client_id, &c.client_secret_file)),
         ),
-        dpd: CarrierState {
-            enabled: config.dpd,
-            ..Default::default()
-        },
-        postnl: CarrierState {
-            enabled: config.postnl,
-            ..Default::default()
-        },
         secrets_dir: config.secrets_dir(),
     }
 }
@@ -337,15 +336,13 @@ pub struct Snapshot {
     pub ups: CarrierState,
     pub fedex: CarrierState,
     pub usps: CarrierState,
-    pub dpd: CarrierState,
-    pub postnl: CarrierState,
     pub secrets_dir: Option<PathBuf>,
 }
 
 fn snapshot_credentialed(section: Option<(&String, &PathBuf)>) -> CarrierState {
     match section {
         Some((client_id, secret_file)) => CarrierState {
-            enabled: true,
+            configured: true,
             client_id: Some(client_id.clone()),
             secret_present: secret_file.is_file(),
         },
@@ -356,7 +353,7 @@ fn snapshot_credentialed(section: Option<(&String, &PathBuf)>) -> CarrierState {
 fn snapshot_key_only(secret_file: Option<&PathBuf>) -> CarrierState {
     match secret_file {
         Some(path) => CarrierState {
-            enabled: true,
+            configured: true,
             client_id: None,
             secret_present: path.is_file(),
         },
@@ -383,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn enabling_dhl_writes_a_secret_file_and_adds_the_section() {
+    fn saving_a_dhl_secret_writes_the_file_and_adds_the_section() {
         let tmp = tempfile::tempdir().unwrap();
         let secrets = tmp.path().join("secrets");
         let config = config_from(
@@ -396,9 +393,8 @@ mod tests {
 
         let form = SettingsForm {
             dhl: CarrierUpdate {
-                enabled: true,
-                client_id: None,
-                secret: Some("new-key".into()),
+                secret: "new-key".into(),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -439,8 +435,7 @@ mod tests {
         let config = Config::load(&path).unwrap();
         let form = SettingsForm {
             dhl: CarrierUpdate {
-                enabled: true,
-                secret: Some("k".into()),
+                secret: "k".into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -453,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn disabling_a_carrier_removes_its_section() {
+    fn removing_a_carrier_drops_its_section_and_secret() {
         let tmp = tempfile::tempdir().unwrap();
         let secret = tmp.path().join("dhl.key");
         fs::write(&secret, "k\n").unwrap();
@@ -467,37 +462,41 @@ mod tests {
         let config = Config::load(&path).unwrap();
         assert!(config.dhl.is_some());
 
-        let form = SettingsForm::default();
-        let updated = apply(&config, &form).unwrap();
-        assert!(updated.dhl.is_none());
-        assert!(!fs::read_to_string(&path).unwrap().contains("[dhl]"));
-    }
-
-    #[test]
-    fn dpd_toggle_flips_the_top_level_boolean() {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = write_config(tmp.path(), "parcels_dir = \"PARCELS_DIR\"\n");
-        let config = Config::load(&path).unwrap();
-        assert!(!config.dpd);
-
         let form = SettingsForm {
-            dpd: CarrierUpdate {
-                enabled: true,
+            dhl: CarrierUpdate {
+                remove: true,
                 ..Default::default()
             },
             ..Default::default()
         };
         let updated = apply(&config, &form).unwrap();
-        assert!(updated.dpd);
-
-        // And a subsequent turn-off removes the key entirely.
-        let off = apply(&updated, &SettingsForm::default()).unwrap();
-        assert!(!off.dpd);
-        assert!(!fs::read_to_string(&path).unwrap().contains("dpd"));
+        assert!(updated.dhl.is_none());
+        assert!(!fs::read_to_string(&path).unwrap().contains("[dhl]"));
+        assert!(!secret.exists(), "secret file must be deleted");
     }
 
     #[test]
-    fn empty_client_id_is_kept_at_existing_when_no_change() {
+    fn removing_a_carrier_missing_a_secret_file_is_fine() {
+        // A secret that was deleted by hand shouldn't stop the remove.
+        let tmp = tempfile::tempdir().unwrap();
+        let path = write_config(
+            tmp.path(),
+            "parcels_dir = \"PARCELS_DIR\"\n[dhl]\napi_key_file = \"/nonexistent/gone\"\n",
+        );
+        let config = Config::load(&path).unwrap();
+        let form = SettingsForm {
+            dhl: CarrierUpdate {
+                remove: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let updated = apply(&config, &form).unwrap();
+        assert!(updated.dhl.is_none());
+    }
+
+    #[test]
+    fn a_noop_update_leaves_an_existing_carrier_untouched() {
         let tmp = tempfile::tempdir().unwrap();
         let secrets = tmp.path().join("secrets");
         let secret = tmp.path().join("rm.secret");
@@ -512,28 +511,22 @@ mod tests {
         );
         let config = Config::load(&path).unwrap();
 
-        // Enabled with no client_id or secret change: existing values
-        // must survive.
-        let form = SettingsForm {
-            royal_mail: CarrierUpdate {
-                enabled: true,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+        let form = SettingsForm::default();
         let updated = apply(&config, &form).unwrap();
         assert_eq!(updated.royal_mail.as_ref().unwrap().client_id, "rm-id");
         assert_eq!(updated.royal_mail.unwrap().client_secret_file, secret);
     }
 
     #[test]
-    fn enabling_a_credentialed_carrier_without_credentials_is_refused() {
+    fn saving_a_credentialed_carrier_without_credentials_is_refused() {
+        // Neither a secret on file nor one being submitted -- the panel
+        // can't invent one.
         let tmp = tempfile::tempdir().unwrap();
         let path = write_config(tmp.path(), "parcels_dir = \"PARCELS_DIR\"\n");
         let config = Config::load(&path).unwrap();
         let form = SettingsForm {
             dhl: CarrierUpdate {
-                enabled: true,
+                client_id: "some-id".into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -556,8 +549,8 @@ mod tests {
         );
         let config = Config::load(&path).unwrap();
         let snap = snapshot(&config);
-        assert!(snap.dhl.enabled);
+        assert!(snap.dhl.configured);
         assert!(snap.dhl.secret_present);
-        assert!(!snap.royal_mail.enabled);
+        assert!(!snap.royal_mail.configured);
     }
 }

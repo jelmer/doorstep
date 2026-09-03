@@ -58,16 +58,12 @@ pub fn build_registry(config: &crate::config::Config) -> Result<Registry> {
     if let Some(cfg) = &config.usps {
         registry.insert(Box::new(usps::Usps::new(cfg)?));
     }
-    // DPD needs no credentials: its consumer endpoint is
-    // unauthenticated. Opt in explicitly, since it is undocumented.
-    if config.dpd {
-        registry.insert(Box::new(dpd::Dpd::new()?));
-    }
-    // Same story for PostNL: the consumer tracking backend answers
-    // without a key.
-    if config.postnl {
-        registry.insert(Box::new(postnl::PostNl::new()?));
-    }
+    // DPD and PostNL need no credentials -- their consumer-site
+    // endpoints answer unauthenticated. Register them unconditionally;
+    // parcels for a carrier that isn't in the record are ignored, so
+    // an idle client here costs nothing.
+    registry.insert(Box::new(dpd::Dpd::new()?));
+    registry.insert(Box::new(postnl::PostNl::new()?));
     Ok(registry)
 }
 

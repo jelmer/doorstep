@@ -87,16 +87,10 @@ stale_after_days = 365
 # client_id = "..."
 # client_secret_file = "/etc/mailroom/usps.secret"
 
-# DPD UK. No credentials needed: this uses the unauthenticated endpoint
-# behind DPD's consumer tracking site. It is undocumented and
-# unversioned, so it may break or change shape without notice --
-# enabling it is a deliberate choice. Each parcel record also needs a
-# `deliveryPostalCode`, since DPD keys lookups on parcel number plus
-# postcode.
-# dpd = true
-
-# PostNL, on the same terms as DPD: the consumer tracking backend
-# answers unauthenticated, but it is undocumented and may break without
-# notice. Each parcel record needs a `deliveryPostalCode` (Dutch
-# postcode), which PostNL keys the lookup on together with the barcode.
-# postnl = true
+# DPD UK and PostNL need no credentials: they use unauthenticated
+# consumer-site endpoints, and mailroom always polls them for parcels
+# whose provider matches. Both are undocumented and may break without
+# notice. DPD keys lookups on parcel number plus postcode; PostNL on
+# barcode plus postcode with the country assumed to be NL. Either way,
+# the parcel record must carry a `deliveryPostalCode` for the lookup
+# to work.
