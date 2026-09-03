@@ -19,6 +19,90 @@ use crate::store::Store;
 /// backlog of parcels doesn't arrive at the carrier as a burst.
 const REQUEST_SPACING: Duration = Duration::from_millis(500);
 
+/// What a refresh did to a parcel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RefreshOutcome {
+    /// The record changed and was written back.
+    Updated,
+    /// The carrier answered but had nothing new to say.
+    Unchanged,
+    /// The carrier has no record for this tracking number yet.
+    NoRecord,
+    /// The parcel has no carrier id, so we don't know who to ask.
+    NoCarrier,
+    /// A carrier client for this id isn't configured.
+    CarrierNotConfigured,
+    /// The carrier needs a delivery postcode and the record has none.
+    PostcodeRequired,
+}
+
+/// Poll one parcel now, writing any change back to the store.
+///
+/// Shared between the periodic poller and the manual refresh in the
+/// web UI, so the two follow identical rules for skipping, retrying and
+/// history-appending.
+pub async fn refresh_parcel(
+    store: &Store,
+    carriers: &Registry,
+    parcel: &Parcel,
+) -> anyhow::Result<RefreshOutcome> {
+    let Some(carrier_id) = parcel.carrier_id.as_deref() else {
+        debug!(tracking = %parcel.tracking_number, "no carrier id; skipping");
+        return Ok(RefreshOutcome::NoCarrier);
+    };
+    let Some(carrier) = carriers.get(carrier_id) else {
+        debug!(
+            tracking = %parcel.tracking_number,
+            carrier = carrier_id,
+            "no client configured for carrier; skipping"
+        );
+        return Ok(RefreshOutcome::CarrierNotConfigured);
+    };
+
+    // Carriers like DPD key their lookup on the delivery postcode
+    // as well as the tracking number. Without one we can't ask.
+    let lookup = if carrier.needs_postcode() {
+        let Some(postcode) = parcel.postcode.as_deref() else {
+            debug!(
+                tracking = %parcel.tracking_number,
+                carrier = carrier_id,
+                "carrier needs a delivery postcode; record has none"
+            );
+            return Ok(RefreshOutcome::PostcodeRequired);
+        };
+        carrier
+            .track_with_postcode(&parcel.tracking_number, postcode)
+            .await?
+    } else {
+        carrier.track(&parcel.tracking_number).await?
+    };
+
+    let Some(update) = lookup else {
+        debug!(
+            tracking = %parcel.tracking_number,
+            carrier = carrier_id,
+            "carrier has no record yet"
+        );
+        return Ok(RefreshOutcome::NoRecord);
+    };
+
+    if !update.is_novel(parcel) {
+        debug!(tracking = %parcel.tracking_number, "no change since last poll");
+        return Ok(RefreshOutcome::Unchanged);
+    }
+
+    let document = apply_update(parcel, &update, Utc::now());
+    store.write(&parcel.path, &document)?;
+
+    info!(
+        tracking = %parcel.tracking_number,
+        carrier = carrier_id,
+        status = update.status.as_str(),
+        "parcel status updated"
+    );
+    Ok(RefreshOutcome::Updated)
+}
+
 pub struct Poller {
     store: Arc<Store>,
     carriers: Arc<Registry>,
@@ -74,90 +158,18 @@ impl Poller {
 
         let mut updated = 0usize;
         for parcel in &active {
-            if self.poll_parcel(parcel).await {
-                updated += 1;
+            match refresh_parcel(&self.store, &self.carriers, parcel).await {
+                Ok(RefreshOutcome::Updated) => updated += 1,
+                Ok(_) => {}
+                Err(e) => warn!(
+                    tracking = %parcel.tracking_number,
+                    error = %e,
+                    "refresh failed"
+                ),
             }
             tokio::time::sleep(REQUEST_SPACING).await;
         }
         info!(polled = active.len(), updated, "poll round complete");
-    }
-
-    /// Poll one parcel; returns whether its record changed.
-    async fn poll_parcel(&self, parcel: &Parcel) -> bool {
-        let Some(carrier_id) = parcel.carrier_id.as_deref() else {
-            debug!(tracking = %parcel.tracking_number, "no carrier id; skipping");
-            return false;
-        };
-        let Some(carrier) = self.carriers.get(carrier_id) else {
-            debug!(
-                tracking = %parcel.tracking_number,
-                carrier = carrier_id,
-                "no client configured for carrier; skipping"
-            );
-            return false;
-        };
-
-        // Carriers like DPD key their lookup on the delivery postcode
-        // as well as the tracking number. Without one we can't ask.
-        let lookup = if carrier.needs_postcode() {
-            let Some(postcode) = parcel.postcode.as_deref() else {
-                debug!(
-                    tracking = %parcel.tracking_number,
-                    carrier = carrier_id,
-                    "carrier needs a delivery postcode; record has none"
-                );
-                return false;
-            };
-            carrier
-                .track_with_postcode(&parcel.tracking_number, postcode)
-                .await
-        } else {
-            carrier.track(&parcel.tracking_number).await
-        };
-
-        let update = match lookup {
-            Ok(Some(update)) => update,
-            Ok(None) => {
-                debug!(
-                    tracking = %parcel.tracking_number,
-                    carrier = carrier_id,
-                    "carrier has no record yet"
-                );
-                return false;
-            }
-            Err(e) => {
-                warn!(
-                    tracking = %parcel.tracking_number,
-                    carrier = carrier_id,
-                    error = %e,
-                    "tracking lookup failed"
-                );
-                return false;
-            }
-        };
-
-        if !update.is_novel(parcel) {
-            debug!(tracking = %parcel.tracking_number, "no change since last poll");
-            return false;
-        }
-
-        let document = apply_update(parcel, &update, Utc::now());
-        if let Err(e) = self.store.write(&parcel.path, &document) {
-            warn!(
-                tracking = %parcel.tracking_number,
-                error = %e,
-                "failed to write updated parcel"
-            );
-            return false;
-        }
-
-        info!(
-            tracking = %parcel.tracking_number,
-            carrier = carrier_id,
-            status = update.status.as_str(),
-            "parcel status updated"
-        );
-        true
     }
 }
 
