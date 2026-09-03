@@ -6,7 +6,7 @@ use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use mailroom::carriers::{Registry, dhl, dpd, fedex, royal_mail, ups, usps};
+use mailroom::carriers::{Registry, dhl, dpd, fedex, postnl, royal_mail, ups, usps};
 use mailroom::config::Config;
 use mailroom::poller::Poller;
 use mailroom::store::Store;
@@ -124,6 +124,11 @@ fn build_registry(config: &Config) -> Result<Registry> {
     // unauthenticated. Opt in explicitly, since it is undocumented.
     if config.dpd {
         registry.insert(Box::new(dpd::Dpd::new()?));
+    }
+    // Same story for PostNL: the consumer tracking backend answers
+    // without a key.
+    if config.postnl {
+        registry.insert(Box::new(postnl::PostNl::new()?));
     }
     Ok(registry)
 }

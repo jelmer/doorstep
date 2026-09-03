@@ -58,6 +58,7 @@ convention. See `config.example.toml` for every section.
 | USPS | Tracking API v3 | Business Customer Gateway account |
 | Royal Mail | Tracking API V2 | Contract, via an account manager |
 | DPD UK | Consumer-site endpoint, opt-in | None needed |
+| PostNL | Consumer-site endpoint, opt-in | None needed |
 
 DPD is a special case worth understanding before you enable it. DPD
 publish no tracking API, but the backend behind their consumer
@@ -73,6 +74,13 @@ Because DPD's status vocabulary is unpublished, unrecognised event
 wording maps to an unknown status, which leaves the record's
 mail-derived status untouched. A stale status beats a confidently
 wrong one.
+
+PostNL is the same shape of trade-off. Their documented tracking API
+sits behind a contract-gated developer portal, but the consumer
+tracking backend answers unauthenticated. Off by default; set
+`postnl = true` to opt in. It also needs a `deliveryPostalCode` --
+PostNL keys the lookup on barcode plus postcode -- and treats the
+country as NL, which covers the common case of a Dutch mailbox.
 
 Evri, Parcelforce and Yodel have no usable route: their tracking pages
 render client-side behind bot protection, and their internal APIs

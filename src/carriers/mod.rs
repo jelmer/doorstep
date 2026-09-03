@@ -25,6 +25,7 @@ pub mod dhl;
 pub mod dpd;
 pub mod fedex;
 pub mod oauth;
+pub mod postnl;
 pub mod royal_mail;
 pub mod ups;
 pub mod usps;

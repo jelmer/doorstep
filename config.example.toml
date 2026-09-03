@@ -87,3 +87,9 @@ stale_after_days = 365
 # `deliveryPostalCode`, since DPD keys lookups on parcel number plus
 # postcode.
 # dpd = true
+
+# PostNL, on the same terms as DPD: the consumer tracking backend
+# answers unauthenticated, but it is undocumented and may break without
+# notice. Each parcel record needs a `deliveryPostalCode` (Dutch
+# postcode), which PostNL keys the lookup on together with the barcode.
+# postnl = true

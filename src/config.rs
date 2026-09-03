@@ -143,6 +143,13 @@ pub struct Config {
     #[serde(default)]
     pub dpd: bool,
 
+    /// Poll PostNL through the unauthenticated endpoint behind their
+    /// consumer tracking site. Off by default, on the same terms as
+    /// `dpd`: undocumented, unversioned, and needs a
+    /// `deliveryPostalCode` on each parcel record.
+    #[serde(default)]
+    pub postnl: bool,
+
     #[serde(default)]
     pub user: UserConfig,
 }
