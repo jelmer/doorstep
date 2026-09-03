@@ -48,6 +48,19 @@ links to the carrier's public tracking page.
 Secrets live in files rather than in the config, matching mailsift's
 convention. See `config.example.toml` for every section.
 
+You can also wire up carriers through the web UI: `/settings` renders
+a form for each credentialed carrier, with a Remove button per row.
+A carrier is on iff its credentials are on file, so there is no
+separate enable flag. Saving edits `config.toml` in place with
+`toml_edit` (so any comments you maintain there survive), writes new
+secrets to `secrets_dir` (`$XDG_STATE_HOME/mailroom/secrets` by
+default), and rebuilds the carrier registry in place -- no restart.
+DPD and PostNL are always on -- they need no credentials, so there is
+nothing to save. The panel is unauthenticated; it inherits the trust
+model of the dashboard itself, which assumes you're serving on
+loopback or a unix socket behind a real reverse proxy. Don't expose
+either directly to the internet.
+
 ## Carrier coverage
 
 | Carrier | How | Access |
@@ -57,22 +70,29 @@ convention. See `config.example.toml` for every section.
 | UPS | Tracking API | Self-signup; needs a linked account number |
 | USPS | Tracking API v3 | Business Customer Gateway account |
 | Royal Mail | Tracking API V2 | Contract, via an account manager |
-| DPD UK | Consumer-site endpoint, opt-in | None needed |
+| DPD UK | Consumer-site endpoint | None needed |
+| PostNL | Consumer-site endpoint | None needed |
 
-DPD is a special case worth understanding before you enable it. DPD
-publish no tracking API, but the backend behind their consumer
-tracking site answers unauthenticated. mailroom can use it, and the
-field names were recovered from their site's JavaScript rather than
-from any specification. There is no contract, no versioning promise
-and no SLA, so it may break or change shape without notice. It is off
-by default; set `dpd = true` to opt in. It also needs a
-`deliveryPostalCode` on the parcel record, because DPD keys lookups on
-parcel number plus postcode.
+DPD is a special case worth understanding. DPD publish no tracking
+API, but the backend behind their consumer tracking site answers
+unauthenticated. mailroom uses it, and the field names were
+recovered from their site's JavaScript rather than from any
+specification. There is no contract, no versioning promise and no
+SLA, so it may break or change shape without notice. It also needs a
+`deliveryPostalCode` on the parcel record, because DPD keys lookups
+on parcel number plus postcode.
 
 Because DPD's status vocabulary is unpublished, unrecognised event
 wording maps to an unknown status, which leaves the record's
 mail-derived status untouched. A stale status beats a confidently
 wrong one.
+
+PostNL is the same shape of trade-off. Their documented tracking API
+sits behind a contract-gated developer portal, but the consumer
+tracking backend answers unauthenticated. It also needs a
+`deliveryPostalCode` -- PostNL keys the lookup on barcode plus
+postcode -- and treats the country as NL, which covers the common
+case of a Dutch mailbox.
 
 Evri, Parcelforce and Yodel have no usable route: their tracking pages
 render client-side behind bot protection, and their internal APIs
@@ -112,6 +132,8 @@ delivery is history, not uncertainty.
 | GET | `/add` | HTML form for entering a parcel by hand |
 | POST | `/add` | Handle the form submission and redirect to the new parcel |
 | GET | `/stats` | Aggregate figures over every record on disk |
+| GET | `/settings` | HTML form for wiring up carriers |
+| POST | `/settings` | Persist carrier edits and hot-reload the registry |
 | GET | `/api/parcels` | The same overview as JSON |
 | GET | `/api/stats` | The same statistics as JSON |
 | GET | `/api/parcel/<tracking>` | The raw on-disk record |

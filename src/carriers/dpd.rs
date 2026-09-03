@@ -162,6 +162,9 @@ fn update_from_events(events: &[ParcelEvent]) -> Option<StatusUpdate> {
             .then_some(timestamp)
             .flatten(),
         source: "dpd".to_string(),
+        pickup_code: None,
+        pickup_available_from: None,
+        pickup_available_through: None,
     })
 }
 

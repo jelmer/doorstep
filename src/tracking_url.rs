@@ -40,11 +40,18 @@ pub const KNOWN_CARRIERS: &[(&str, &str)] = &[
     ("yodel", "Yodel"),
 ];
 
-/// Build a public tracking URL for a carrier and tracking number.
+/// Build a public tracking URL for a carrier, tracking number, and
+/// optional delivery postcode.
 ///
-/// Returns `None` for carriers we have no template for, and for
-/// tracking numbers that aren't ones a carrier would recognise.
-pub fn tracking_url_for(carrier_id: &str, tracking_number: &str) -> Option<String> {
+/// Returns `None` for carriers we have no template for, for empty
+/// tracking numbers, and for templates that need a postcode when none
+/// was given. Callers can check [`carrier_needs_postcode`] beforehand
+/// if they want to prompt the user rather than just drop the link.
+pub fn tracking_url_for(
+    carrier_id: &str,
+    tracking_number: &str,
+    postcode: Option<&str>,
+) -> Option<String> {
     let tracking = tracking_number.trim();
     if tracking.is_empty() {
         return None;
@@ -71,7 +78,17 @@ pub fn tracking_url_for(carrier_id: &str, tracking_number: &str) -> Option<Strin
             format!("https://www.royalmail.com/track-your-item#/tracking-results/{enc}")
         }
         "dpd" => format!("https://www.dpd.co.uk/service/tracking?parcel={enc}"),
-        "postnl" => format!("https://jouw.postnl.nl/track-and-trace/{enc}-NL-NL"),
+        "postnl" => {
+            // PostNL's tracker keys on `<barcode>-<country>-<postcode>`
+            // and shows a "packet not found" page without it. Better to
+            // return no link and let the UI prompt for one than to send
+            // the user to a dead page.
+            let pc = normalise_postcode(postcode?);
+            if pc.is_empty() {
+                return None;
+            }
+            format!("https://jouw.postnl.nl/track-and-trace/{enc}-NL-{pc}")
+        }
         "evri" | "hermes" => format!("https://www.evri.com/track/parcel/{enc}"),
         "parcelforce" => format!("https://www.parcelforce.com/track-trace?trackNumber={enc}"),
         "yodel" => format!("https://www.yodel.co.uk/tracking/{enc}"),
@@ -90,6 +107,24 @@ pub fn tracking_url_for(carrier_id: &str, tracking_number: &str) -> Option<Strin
         _ => return None,
     };
     Some(url)
+}
+
+/// Whether this carrier's public tracking URL needs a delivery
+/// postcode. Callers can use this to prompt the user for one when the
+/// parcel record has none, rather than silently dropping the link.
+///
+/// Mirrors the `Carrier::needs_postcode` split on the poller side.
+pub fn carrier_needs_postcode(carrier_id: &str) -> bool {
+    matches!(carrier_id, "postnl")
+}
+
+/// Alphanumerics uppercased, spacing removed. Matches the shape the
+/// PostNL and DPD endpoints expect.
+fn normalise_postcode(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_ascii_uppercase()
 }
 
 /// Map an Amazon carrier id to its marketplace domain. mailsift's
@@ -119,20 +154,20 @@ mod tests {
 
     #[test]
     fn known_carriers_get_a_url_containing_the_number() {
-        for (carrier, number) in [
-            ("royal-mail", "YT123278152GB"),
-            ("dpd", "15976979782045"),
-            ("postnl", "3SOPKZ664212625"),
-            ("evri", "T03IZA0005407734"),
-            ("parcelforce", "JD6120457"),
-            ("yodel", "JD0002231362139224"),
-            ("dhl", "00340434292135100186"),
-            ("ups", "1ZW1677X6800407139"),
-            ("fedex", "888919724694"),
-            ("usps", "9400100000000000000000"),
+        for (carrier, number, postcode) in [
+            ("royal-mail", "YT123278152GB", None),
+            ("dpd", "15976979782045", None),
+            ("postnl", "3SOPKZ664212625", Some("3533TK")),
+            ("evri", "T03IZA0005407734", None),
+            ("parcelforce", "JD6120457", None),
+            ("yodel", "JD0002231362139224", None),
+            ("dhl", "00340434292135100186", None),
+            ("ups", "1ZW1677X6800407139", None),
+            ("fedex", "888919724694", None),
+            ("usps", "9400100000000000000000", None),
         ] {
-            let url =
-                tracking_url_for(carrier, number).unwrap_or_else(|| panic!("no url for {carrier}"));
+            let url = tracking_url_for(carrier, number, postcode)
+                .unwrap_or_else(|| panic!("no url for {carrier}"));
             assert!(url.contains(number), "{carrier}: {url}");
             assert!(url.starts_with("https://"), "{carrier}: {url}");
         }
@@ -143,28 +178,62 @@ mod tests {
         // These must stay identical to mailsift's tracking_url_for, so
         // a record shows the same link whichever program wrote it.
         assert_eq!(
-            tracking_url_for("royal-mail", "TQ123GB").unwrap(),
+            tracking_url_for("royal-mail", "TQ123GB", None).unwrap(),
             "https://www.royalmail.com/track-your-item#/tracking-results/TQ123GB"
         );
         assert_eq!(
-            tracking_url_for("dpd", "15500806388448").unwrap(),
+            tracking_url_for("dpd", "15500806388448", None).unwrap(),
             "https://www.dpd.co.uk/service/tracking?parcel=15500806388448"
         );
         assert_eq!(
-            tracking_url_for("evri", "T03IZA0005407734").unwrap(),
+            tracking_url_for("evri", "T03IZA0005407734", None).unwrap(),
             "https://www.evri.com/track/parcel/T03IZA0005407734"
         );
         assert_eq!(
-            tracking_url_for("ups", "1ZW1677X6800407139").unwrap(),
+            tracking_url_for("ups", "1ZW1677X6800407139", None).unwrap(),
             "https://www.ups.com/track?tracknum=1ZW1677X6800407139"
         );
     }
 
     #[test]
+    fn postnl_embeds_the_normalised_postcode() {
+        // The URL is `<barcode>-NL-<postcode>` uppercased and unspaced.
+        assert_eq!(
+            tracking_url_for("postnl", "3SCCVZ035489981", Some("3533 tk")).unwrap(),
+            "https://jouw.postnl.nl/track-and-trace/3SCCVZ035489981-NL-3533TK"
+        );
+    }
+
+    #[test]
+    fn postnl_without_a_postcode_returns_nothing() {
+        // The tracker shows a not-found page without a postcode. The
+        // detail view uses this signal to prompt for one.
+        assert_eq!(tracking_url_for("postnl", "3SCCVZ035489981", None), None);
+        assert_eq!(
+            tracking_url_for("postnl", "3SCCVZ035489981", Some("")),
+            None
+        );
+        // A postcode with no alphanumerics doesn't count either.
+        assert_eq!(
+            tracking_url_for("postnl", "3SCCVZ035489981", Some("   ")),
+            None
+        );
+    }
+
+    #[test]
+    fn carrier_needs_postcode_matches_the_template() {
+        assert!(carrier_needs_postcode("postnl"));
+        assert!(!carrier_needs_postcode("dpd"));
+        assert!(!carrier_needs_postcode("royal-mail"));
+        assert!(!carrier_needs_postcode("amazon-uk"));
+        assert!(!carrier_needs_postcode("moon-post"));
+    }
+
+    #[test]
     fn hermes_is_evri() {
         assert_eq!(
-            tracking_url_for("hermes", "T03IZA0005407734"),
-            tracking_url_for("evri", "T03IZA0005407734")
+            tracking_url_for("hermes", "T03IZA0005407734", None),
+            tracking_url_for("evri", "T03IZA0005407734", None)
         );
     }
 
@@ -172,7 +241,7 @@ mod tests {
     fn amazon_puts_the_order_in_a_query_parameter() {
         // The path-segment form resolves to the general orders page.
         assert_eq!(
-            tracking_url_for("amazon-uk", "026-1728891-1719529").unwrap(),
+            tracking_url_for("amazon-uk", "026-1728891-1719529", None).unwrap(),
             "https://www.amazon.co.uk/progress-tracker/package/?orderId=026%2D1728891%2D1719529"
         );
     }
@@ -180,28 +249,28 @@ mod tests {
     #[test]
     fn amazon_marketplaces_get_their_own_domain() {
         assert!(
-            tracking_url_for("amazon-uk", "026-1728891-1719529")
+            tracking_url_for("amazon-uk", "026-1728891-1719529", None)
                 .unwrap()
                 .starts_with("https://www.amazon.co.uk/progress-tracker/package/")
         );
         assert!(
-            tracking_url_for("amazon-de", "303-1511725-5379520")
+            tracking_url_for("amazon-de", "303-1511725-5379520", None)
                 .unwrap()
                 .starts_with("https://www.amazon.de/")
         );
         assert!(
-            tracking_url_for("amazon-nl", "403-9232924-2690708")
+            tracking_url_for("amazon-nl", "403-9232924-2690708", None)
                 .unwrap()
                 .starts_with("https://www.amazon.nl/")
         );
         assert!(
-            tracking_url_for("amazon-us", "103-8453756-1273017")
+            tracking_url_for("amazon-us", "103-8453756-1273017", None)
                 .unwrap()
                 .starts_with("https://www.amazon.com/")
         );
         // Bare `amazon` is the UK store, as in mailsift.
         assert!(
-            tracking_url_for("amazon", "026-1728891-1719529")
+            tracking_url_for("amazon", "026-1728891-1719529", None)
                 .unwrap()
                 .starts_with("https://www.amazon.co.uk/")
         );
@@ -212,30 +281,30 @@ mod tests {
         // Per-order pages sit behind bol's login and 404 when guessed,
         // so this is deliberately the list page.
         assert_eq!(
-            tracking_url_for("bol", "bol-C000C2C9RW").unwrap(),
+            tracking_url_for("bol", "bol-C000C2C9RW", None).unwrap(),
             "https://www.bol.com/nl/nl/rnwy/account/bestellingen"
         );
     }
 
     #[test]
     fn unknown_carrier_yields_nothing() {
-        assert_eq!(tracking_url_for("moon-post", "X123"), None);
-        assert_eq!(tracking_url_for("", "X123"), None);
+        assert_eq!(tracking_url_for("moon-post", "X123", None), None);
+        assert_eq!(tracking_url_for("", "X123", None), None);
     }
 
     #[test]
     fn empty_tracking_number_yields_nothing() {
-        assert_eq!(tracking_url_for("royal-mail", ""), None);
-        assert_eq!(tracking_url_for("royal-mail", "   "), None);
-        assert_eq!(tracking_url_for("amazon-uk", ""), None);
+        assert_eq!(tracking_url_for("royal-mail", "", None), None);
+        assert_eq!(tracking_url_for("royal-mail", "   ", None), None);
+        assert_eq!(tracking_url_for("amazon-uk", "", None), None);
     }
 
     #[test]
     fn special_characters_are_percent_encoded() {
-        let url = tracking_url_for("royal-mail", "AB 12/34").unwrap();
+        let url = tracking_url_for("royal-mail", "AB 12/34", None).unwrap();
         assert!(url.contains("AB%2012%2F34"), "got: {url}");
         // A number that would otherwise inject a query parameter.
-        let url = tracking_url_for("ups", "X&admin=1").unwrap();
+        let url = tracking_url_for("ups", "X&admin=1", None).unwrap();
         assert!(!url.contains("&admin=1"), "got: {url}");
     }
 }

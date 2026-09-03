@@ -34,6 +34,9 @@ impl Carrier for Fixed {
             expected_arrival: None,
             delivered_at: None,
             source: self.id.to_string(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         }))
     }
 }
@@ -82,11 +85,12 @@ fn parcels_dir() -> tempfile::TempDir {
 fn state(dir: &std::path::Path) -> AppState {
     AppState {
         store: Arc::new(Store::new(dir.to_path_buf())),
-        carriers: Arc::new(Registry::new()),
+        carriers: mailroom::carriers::shared(Registry::new()),
         base_path: String::new(),
         retain_days: 3650,
         stale_after_days: 365,
         default_postcode: None,
+        config: None,
     }
 }
 
@@ -172,7 +176,7 @@ async fn polling_moves_a_parcel_from_current_to_previous() {
 
     Poller::new(
         Arc::clone(&store),
-        Arc::new(registry),
+        mailroom::carriers::shared(registry),
         std::time::Duration::from_secs(3600),
     )
     .poll_round()
@@ -205,7 +209,7 @@ async fn a_second_poll_after_delivery_changes_nothing() {
     }));
     let poller = Poller::new(
         Arc::clone(&store),
-        Arc::new(registry),
+        mailroom::carriers::shared(registry),
         std::time::Duration::from_secs(3600),
     );
 
@@ -228,7 +232,7 @@ async fn detail_page_shows_history_with_provenance() {
     }));
     Poller::new(
         store,
-        Arc::new(registry),
+        mailroom::carriers::shared(registry),
         std::time::Duration::from_secs(3600),
     )
     .poll_round()

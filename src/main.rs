@@ -6,7 +6,7 @@ use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use mailroom::carriers::{Registry, dhl, dpd, fedex, royal_mail, ups, usps};
+use mailroom::carriers;
 use mailroom::config::Config;
 use mailroom::poller::Poller;
 use mailroom::store::Store;
@@ -57,11 +57,14 @@ async fn main() -> Result<()> {
     let config = Config::load(&config_path)?;
 
     let store = Arc::new(Store::new(config.parcels_dir.clone()));
-    let carriers = Arc::new(build_registry(&config)?);
-    if carriers.is_empty() {
-        warn!("no carrier credentials configured; parcels will not be polled");
-    } else {
-        info!(carriers = ?carriers.ids(), "carrier clients ready");
+    let carriers = carriers::shared(carriers::build_registry(&config)?);
+    {
+        let snapshot = carriers.load();
+        if snapshot.is_empty() {
+            warn!("no carrier credentials configured; parcels will not be polled");
+        } else {
+            info!(carriers = ?snapshot.ids(), "carrier clients ready");
+        }
     }
 
     if args.poll_once {
@@ -83,6 +86,7 @@ async fn main() -> Result<()> {
             .as_ref()
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty()),
+        config: Some(Arc::new(std::sync::Mutex::new(config.clone()))),
     };
 
     let listen = args.listen.unwrap_or_else(|| config.listen.clone());
@@ -98,32 +102,4 @@ async fn main() -> Result<()> {
         result = web::serve(&listen, state, socket_mode) => result,
         () = poller.run() => Ok(()),
     }
-}
-
-/// Build the carrier registry from whichever credentials are
-/// configured. A carrier with no config section is simply absent;
-/// parcels for it keep their mail-derived status.
-fn build_registry(config: &Config) -> Result<Registry> {
-    let mut registry = Registry::new();
-    if let Some(cfg) = &config.royal_mail {
-        registry.insert(Box::new(royal_mail::RoyalMail::new(cfg)?));
-    }
-    if let Some(cfg) = &config.dhl {
-        registry.insert(Box::new(dhl::Dhl::new(cfg)?));
-    }
-    if let Some(cfg) = &config.ups {
-        registry.insert(Box::new(ups::Ups::new(cfg)?));
-    }
-    if let Some(cfg) = &config.fedex {
-        registry.insert(Box::new(fedex::Fedex::new(cfg)?));
-    }
-    if let Some(cfg) = &config.usps {
-        registry.insert(Box::new(usps::Usps::new(cfg)?));
-    }
-    // DPD needs no credentials: its consumer endpoint is
-    // unauthenticated. Opt in explicitly, since it is undocumented.
-    if config.dpd {
-        registry.insert(Box::new(dpd::Dpd::new()?));
-    }
-    Ok(registry)
 }

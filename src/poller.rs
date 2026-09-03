@@ -11,7 +11,7 @@ use std::time::Duration;
 use chrono::Utc;
 use tracing::{debug, info, warn};
 
-use crate::carriers::Registry;
+use crate::carriers::{Registry, SharedRegistry};
 use crate::parcel::{Parcel, apply_update};
 use crate::store::Store;
 
@@ -105,12 +105,12 @@ pub async fn refresh_parcel(
 
 pub struct Poller {
     store: Arc<Store>,
-    carriers: Arc<Registry>,
+    carriers: SharedRegistry,
     interval: Duration,
 }
 
 impl Poller {
-    pub fn new(store: Arc<Store>, carriers: Arc<Registry>, interval: Duration) -> Self {
+    pub fn new(store: Arc<Store>, carriers: SharedRegistry, interval: Duration) -> Self {
         Self {
             store,
             carriers,
@@ -156,9 +156,12 @@ impl Poller {
         }
         info!(count = active.len(), "polling active parcels");
 
+        // Snapshot the current registry once per round: a settings-panel
+        // swap mid-round shouldn't split the round across two versions.
+        let carriers = self.carriers.load();
         let mut updated = 0usize;
         for parcel in &active {
-            match refresh_parcel(&self.store, &self.carriers, parcel).await {
+            match refresh_parcel(&self.store, &carriers, parcel).await {
                 Ok(RefreshOutcome::Updated) => updated += 1,
                 Ok(_) => {}
                 Err(e) => warn!(
@@ -273,6 +276,9 @@ mod tests {
             expected_arrival: None,
             delivered_at: None,
             source: source.to_string(),
+            pickup_code: None,
+            pickup_available_from: None,
+            pickup_available_through: None,
         }
     }
 
@@ -302,7 +308,7 @@ mod tests {
         fn poller(&self, carriers: Registry) -> Poller {
             Poller::new(
                 Arc::clone(&self.store),
-                Arc::new(carriers),
+                crate::carriers::shared(carriers),
                 Duration::from_secs(3600),
             )
         }
@@ -593,7 +599,11 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_parcels_dir_does_not_panic() {
         let store = Arc::new(Store::new(std::path::PathBuf::from("/nonexistent/parcels")));
-        let poller = Poller::new(store, Arc::new(Registry::new()), Duration::from_secs(60));
+        let poller = Poller::new(
+            store,
+            crate::carriers::shared(Registry::new()),
+            Duration::from_secs(60),
+        );
         poller.poll_round().await;
     }
 
