@@ -1259,11 +1259,37 @@ fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> St
         "Royal Mail",
         &snap.royal_mail,
         true,
+        // Contract-gated: the portal explains how to request access.
+        "https://developer.royalmail.net/",
     ));
-    body.push_str(&carrier_credentialed("dhl", "DHL", &snap.dhl, false));
-    body.push_str(&carrier_credentialed("ups", "UPS", &snap.ups, true));
-    body.push_str(&carrier_credentialed("fedex", "FedEx", &snap.fedex, true));
-    body.push_str(&carrier_credentialed("usps", "USPS", &snap.usps, true));
+    body.push_str(&carrier_credentialed(
+        "dhl",
+        "DHL",
+        &snap.dhl,
+        false,
+        "https://developer.dhl.com/api-catalog",
+    ));
+    body.push_str(&carrier_credentialed(
+        "ups",
+        "UPS",
+        &snap.ups,
+        true,
+        "https://developer.ups.com/",
+    ));
+    body.push_str(&carrier_credentialed(
+        "fedex",
+        "FedEx",
+        &snap.fedex,
+        true,
+        "https://developer.fedex.com/api/en-us/get-started.html",
+    ));
+    body.push_str(&carrier_credentialed(
+        "usps",
+        "USPS",
+        &snap.usps,
+        true,
+        "https://developer.usps.com/",
+    ));
     body.push_str("<p><button type=\"submit\">Save settings</button></p>\n");
     body.push_str("</form>\n");
     body
@@ -1271,12 +1297,14 @@ fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> St
 
 /// Render a fieldset for a credentialed carrier: optional client id,
 /// a secret field showing whether one is already on file (without
-/// revealing it), and a Remove button that turns the carrier off.
+/// revealing it), a link to where the carrier issues credentials, and
+/// a Remove button that turns the carrier off.
 fn carrier_credentialed(
     key: &str,
     label: &str,
     state: &crate::settings::CarrierState,
     has_client_id: bool,
+    docs_url: &str,
 ) -> String {
     let status = if state.configured {
         "configured"
@@ -1284,9 +1312,13 @@ fn carrier_credentialed(
         "not configured"
     };
     let mut out = format!(
-        "<fieldset>\n<legend>{} <span class=\"meta\">({})</span></legend>\n",
+        "<fieldset>\n<legend>{} <span class=\"meta\">({})</span></legend>\n\
+         <p class=\"meta\">Credentials: \
+         <a href=\"{}\" rel=\"noopener noreferrer\" target=\"_blank\">{}</a></p>\n",
         escape(label),
         escape(status),
+        escape(docs_url),
+        escape(docs_url),
     );
     if has_client_id {
         out.push_str(&format!(
@@ -3147,6 +3179,17 @@ mod tests {
         // says so and doesn't render them as fieldsets.
         assert!(body.contains("DPD and PostNL"), "{body}");
         assert!(!body.contains("dpd_enabled"), "{body}");
+        // Every credentialed carrier links to where its credentials
+        // are issued, so the operator can go get them from the form.
+        for url in [
+            "https://developer.royalmail.net/",
+            "https://developer.dhl.com/api-catalog",
+            "https://developer.ups.com/",
+            "https://developer.fedex.com/api/en-us/get-started.html",
+            "https://developer.usps.com/",
+        ] {
+            assert!(body.contains(url), "missing docs link {url}: {body}");
+        }
     }
 
     #[tokio::test]
