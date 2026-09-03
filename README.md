@@ -117,6 +117,11 @@ delivery is history, not uncertainty.
 | DELETE | `/api/parcel/<tracking>` | Remove the record |
 | POST | `/api/parcel/<tracking>/refresh` | Poll the carrier now instead of waiting for the next round |
 
+Both `/` and `/api/parcels` accept `?q=<text>` for a case-insensitive
+substring match against the tracking number, description, carrier and
+merchant, and `?status=<value>` (any `DeliveryStatus` name) to restrict
+to a single status. They combine, and either may be used alone.
+
 The add-parcel form covers the common case: a tracking number, and
 optionally a carrier from the dropdown, a description, and an initial
 status. Anything more elaborate (a delivery postcode for a DPD parcel,
