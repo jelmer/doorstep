@@ -109,10 +109,17 @@ delivery is history, not uncertainty.
 | --- | --- | --- |
 | GET | `/` | Overview: parcels in transit, then recent deliveries |
 | GET | `/parcel/<tracking>` | One parcel with its full history |
+| GET | `/add` | HTML form for entering a parcel by hand |
+| POST | `/add` | Handle the form submission and redirect to the new parcel |
 | GET | `/api/parcels` | The same overview as JSON |
 | GET | `/api/parcel/<tracking>` | The raw on-disk record |
 | PUT | `/api/parcel/<tracking>` | Create or replace the record; body is the parcel JSON |
 | DELETE | `/api/parcel/<tracking>` | Remove the record |
+
+The add-parcel form covers the common case: a tracking number, and
+optionally a carrier from the dropdown, a description, and an initial
+status. Anything more elaborate (a delivery postcode for a DPD parcel,
+a seller, a custom tracking URL) is set via `PUT /api/parcel/<tracking>`.
 
 ## Licence
 

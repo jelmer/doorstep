@@ -14,6 +14,32 @@
 
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
+/// Carriers offered in the manual-add form, ordered alphabetically by
+/// label.
+///
+/// `id` matches `provider.@id` in the parcel record; `label` is what
+/// the dropdown shows.
+pub const KNOWN_CARRIERS: &[(&str, &str)] = &[
+    ("amazon-de", "Amazon DE"),
+    ("amazon-es", "Amazon ES"),
+    ("amazon-fr", "Amazon FR"),
+    ("amazon-it", "Amazon IT"),
+    ("amazon-nl", "Amazon NL"),
+    ("amazon-uk", "Amazon UK"),
+    ("amazon-us", "Amazon US"),
+    ("bol", "bol.com"),
+    ("dhl", "DHL"),
+    ("dpd", "DPD"),
+    ("evri", "Evri"),
+    ("fedex", "FedEx"),
+    ("parcelforce", "Parcelforce"),
+    ("postnl", "PostNL"),
+    ("royal-mail", "Royal Mail"),
+    ("ups", "UPS"),
+    ("usps", "USPS"),
+    ("yodel", "Yodel"),
+];
+
 /// Build a public tracking URL for a carrier and tracking number.
 ///
 /// Returns `None` for carriers we have no template for, and for

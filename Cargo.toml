@@ -8,7 +8,7 @@ license = "GPL-3.0-or-later"
 [dependencies]
 anyhow = "1"
 async-trait = "0.1"
-axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "query", "json"] }
+axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "query", "json", "form"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 clap = { version = "4", features = ["derive"] }
 hyper = { version = "1", features = ["server", "http1"] }
