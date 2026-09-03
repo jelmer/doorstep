@@ -313,7 +313,11 @@ impl Parcel {
             return Some(url.clone());
         }
         let carrier = self.carrier_id.as_deref()?;
-        crate::tracking_url::tracking_url_for(carrier, &self.tracking_number)
+        crate::tracking_url::tracking_url_for(
+            carrier,
+            &self.tracking_number,
+            self.postcode.as_deref(),
+        )
     }
 
     /// What to call the carrier in the UI.

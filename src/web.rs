@@ -70,6 +70,10 @@ pub fn router(state: AppState) -> Router {
             "/parcel/:tracking/refresh",
             axum::routing::post(refresh_form),
         )
+        .route(
+            "/parcel/:tracking/postcode",
+            axum::routing::post(postcode_form),
+        )
         .route("/settings", get(settings_form).post(settings_submit))
         .route("/api/parcels", get(api_parcels))
         .route("/api/stats", get(api_stats))
@@ -486,6 +490,26 @@ async fn parcel_detail(
         body.push_str(&format!(
             "<dt>Track</dt><dd><a href=\"{u}\" rel=\"noopener noreferrer\">{u}</a></dd>\n",
             u = escape(&url)
+        ));
+    } else if parcel
+        .carrier_id
+        .as_deref()
+        .is_some_and(crate::tracking_url::carrier_needs_postcode)
+        && parcel.postcode.is_none()
+    {
+        // The tracking template needs a postcode we don't have. Prompt
+        // for one inline rather than link to a "not found" page.
+        let default = state.default_postcode.as_deref().unwrap_or("");
+        body.push_str(&format!(
+            "<dt>Track</dt><dd>\
+             <form method=\"post\" action=\"{action}\" class=\"postcode\">\
+             <label>Postcode needed for a tracking link:<br>\
+             <input type=\"text\" name=\"postcode\" value=\"{default}\" required autofocus>\
+             </label> \
+             <button type=\"submit\">Save</button>\
+             </form></dd>\n",
+            action = escape(&state.url(&format!("/parcel/{}/postcode", parcel.tracking_number))),
+            default = escape(default),
         ));
     }
     body.push_str("</dl>\n");
@@ -1021,6 +1045,58 @@ async fn refresh_form(
     let carriers = state.carriers.load();
     if let Err(e) = refresh_parcel(&state.store, &carriers, &parcel).await {
         return internal_error("refreshing parcel", e);
+    }
+    let target = state.url(&format!("/parcel/{}", parcel.tracking_number));
+    (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response()
+}
+
+/// Body of the "add postcode" form on the parcel detail page. Kept
+/// tiny on purpose: it only ever writes `deliveryPostalCode`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PostcodeForm {
+    postcode: String,
+}
+
+/// Save a delivery postcode against an existing parcel record so the
+/// tracking link can be built. Rendered inline on the detail page for
+/// carriers whose public tracker keys on postcode plus tracking number
+/// (currently PostNL).
+async fn postcode_form(
+    State(state): State<AppState>,
+    UrlPath(tracking): UrlPath<String>,
+    Form(form): Form<PostcodeForm>,
+) -> Response {
+    if !Store::is_valid_tracking_number(&tracking) {
+        return not_found();
+    }
+    let trimmed = form.postcode.trim();
+    if trimmed.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Html(page(
+                "Error",
+                "<h1>Error</h1>\n<p>Postcode must not be empty.</p>\n",
+            )),
+        )
+            .into_response();
+    }
+    let parcel = match state.store.load(&tracking) {
+        Ok(Some(parcel)) => parcel,
+        Ok(None) => return not_found(),
+        Err(e) => return internal_error("loading parcel", e),
+    };
+    let mut document = parcel.raw.clone();
+    match document.as_object_mut() {
+        Some(obj) => {
+            obj.insert(
+                "deliveryPostalCode".into(),
+                Value::String(trimmed.to_string()),
+            );
+        }
+        None => return internal_error("parcel record", anyhow::anyhow!("not a JSON object")),
+    }
+    if let Err(e) = state.store.write(&parcel.path, &document) {
+        return internal_error("saving parcel", e);
     }
     let target = state.url(&format!("/parcel/{}", parcel.tracking_number));
     (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response()
@@ -1833,6 +1909,143 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_string(response).await;
         assert!(body.contains("Paperback"), "{body}");
+    }
+
+    /// A parcels dir with one PostNL record, so we can exercise the
+    /// "carrier needs a postcode" flow.
+    fn postnl_dir(with_postcode: bool) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut record = json!({
+            "trackingNumber": "3SCCVZ035489981",
+            "deliveryStatus": "OnItsWay",
+            "description": "Boekje",
+            "provider": {"@id": "postnl", "name": "PostNL"},
+            "receivedAt": "2026-08-29T09:00:00Z"
+        });
+        if with_postcode && let Some(obj) = record.as_object_mut() {
+            obj.insert("deliveryPostalCode".into(), Value::String("3533TK".into()));
+        }
+        std::fs::write(
+            tmp.path().join("3SCCVZ035489981.json"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        tmp
+    }
+
+    #[tokio::test]
+    async fn postnl_detail_shows_postcode_form_when_missing() {
+        let tmp = postnl_dir(false);
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/parcel/3SCCVZ035489981")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        // No tracking link, but a form to add the missing postcode.
+        assert!(
+            !body.contains("jouw.postnl.nl/track-and-trace"),
+            "should not render a broken tracking url: {body}"
+        );
+        assert!(body.contains("Postcode needed"), "{body}");
+        assert!(
+            body.contains("action=\"/parcel/3SCCVZ035489981/postcode\""),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn postnl_detail_shows_tracking_link_when_postcode_is_present() {
+        let tmp = postnl_dir(true);
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/parcel/3SCCVZ035489981")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(
+            body.contains("jouw.postnl.nl/track-and-trace/3SCCVZ035489981-NL-3533TK"),
+            "{body}"
+        );
+        assert!(!body.contains("Postcode needed"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn postcode_post_saves_the_postcode_and_redirects_back() {
+        let tmp = postnl_dir(false);
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/parcel/3SCCVZ035489981/postcode")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("postcode=3533+tk"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "/parcel/3SCCVZ035489981"
+        );
+
+        // The postcode is now on the record, verbatim (the URL builder
+        // normalises separately).
+        let record: Value = serde_json::from_slice(
+            &std::fs::read(tmp.path().join("3SCCVZ035489981.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["deliveryPostalCode"], "3533 tk");
+
+        // The detail page now renders a proper link (with the URL
+        // builder's uppercasing/space-stripping applied).
+        let (_, body) = get(tmp.path(), "/parcel/3SCCVZ035489981").await;
+        assert!(body.contains("3SCCVZ035489981-NL-3533TK"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn postcode_post_rejects_a_blank_value() {
+        let tmp = postnl_dir(false);
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/parcel/3SCCVZ035489981/postcode")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("postcode=+++"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // Record is untouched.
+        let record: Value = serde_json::from_slice(
+            &std::fs::read(tmp.path().join("3SCCVZ035489981.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(record.get("deliveryPostalCode").is_none());
+    }
+
+    /// Fetch a URL and return (status, body) -- test helper mirroring
+    /// the one in end_to_end.rs but scoped to this module.
+    async fn get(dir: &std::path::Path, uri: &str) -> (StatusCode, String) {
+        let response = router(test_state(dir))
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = body_string(response).await;
+        (status, body)
     }
 
     #[tokio::test]
