@@ -106,7 +106,8 @@ async fn dashboard_separates_in_transit_from_delivered() {
     let tmp = parcels_dir();
     let (status, body) = get(tmp.path(), "/").await;
     assert_eq!(status, StatusCode::OK);
-    assert!(body.contains("1 in transit, 1 delivered"), "{body}");
+    assert!(body.contains(">1</span> in transit"), "{body}");
+    assert!(body.contains(">1</span> delivered"), "{body}");
 
     // Both appear, under their respective headings.
     let in_transit = body.find("In transit").unwrap();

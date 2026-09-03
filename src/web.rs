@@ -184,7 +184,9 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
 
     let mut body = String::new();
     body.push_str(&format!(
-        "<h1>Parcels</h1>\n<p class=\"meta\">{} in transit, {} delivered \
+        "<h1>Parcels</h1>\n<p class=\"meta\">\
+         <span data-count=\"transit\">{}</span> in transit, \
+         <span data-count=\"delivered\">{}</span> delivered \
          <a class=\"action\" href=\"{}\">Add a parcel</a></p>\n",
         current.len(),
         previous.len(),
@@ -193,34 +195,32 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
 
     body.push_str(&search_form(&state, &query));
 
-    body.push_str("<h2>In transit</h2>\n");
-    if current.is_empty() {
-        body.push_str(&format!(
-            "<p class=\"empty\">{}</p>\n",
-            if query.is_empty() {
-                "Nothing on its way."
-            } else {
-                "No matches in transit."
-            }
-        ));
-    } else {
-        body.push_str(&parcel_table(&state, &current, now));
-    }
+    body.push_str(&parcel_section(
+        &state,
+        Section {
+            id: "transit",
+            heading: "In transit",
+            empty_text: "Nothing on its way.",
+            no_match_text: "No matches in transit.",
+        },
+        &current,
+        now,
+        query.is_empty(),
+    ));
+    body.push_str(&parcel_section(
+        &state,
+        Section {
+            id: "delivered",
+            heading: "Previously delivered",
+            empty_text: "No recent deliveries.",
+            no_match_text: "No matches in previous deliveries.",
+        },
+        &previous,
+        now,
+        query.is_empty(),
+    ));
 
-    body.push_str("<h2>Previously delivered</h2>\n");
-    if previous.is_empty() {
-        body.push_str(&format!(
-            "<p class=\"empty\">{}</p>\n",
-            if query.is_empty() {
-                "No recent deliveries."
-            } else {
-                "No matches in previous deliveries."
-            }
-        ));
-    } else {
-        body.push_str(&parcel_table(&state, &previous, now));
-    }
-
+    body.push_str(FILTER_SCRIPT);
     Html(page("Parcels", &body)).into_response()
 }
 
@@ -256,12 +256,14 @@ fn search_form(state: &AppState, query: &IndexQuery) -> String {
         ));
     }
     out.push_str("</select></label>\n<button type=\"submit\">Filter</button>\n");
-    if !query.is_empty() {
-        out.push_str(&format!(
-            "<a class=\"action\" href=\"{}\">Clear</a>\n",
-            escape(&state.url("/")),
-        ));
-    }
+    // The Clear link is always rendered so the client-side filter can
+    // toggle its visibility; when no filter is active it stays hidden.
+    let hidden = if query.is_empty() { " hidden" } else { "" };
+    out.push_str(&format!(
+        "<a class=\"action\" href=\"{}\"{}>Clear</a>\n",
+        escape(&state.url("/")),
+        hidden,
+    ));
     out.push_str("</form>\n");
     out
 }
@@ -300,11 +302,18 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
             None => String::new(),
         };
         let row_class = if overdue { " class=\"overdue\"" } else { "" };
+        // Data attributes let the client-side filter narrow rows without
+        // a round trip; kept in sync with what apply_filter checks server-side.
+        let display_status = parcel.display_status(now, state.stale_after_days);
+        let search_haystack = row_search_haystack(parcel);
         out.push_str(&format!(
-            "<tr{row_class}><td>{status}</td><td><a href=\"{detail}\">{name}</a></td>\
+            "<tr{row_class} data-status=\"{status_value}\" data-search=\"{search}\">\
+             <td>{status}</td><td><a href=\"{detail}\">{name}</a></td>\
              <td>{carrier}</td><td class=\"mono\">{tracking}</td>\
              {expected_cell}<td>{last}</td><td>{track}</td></tr>\n",
-            status = status_badge(parcel.display_status(now, state.stale_after_days)),
+            status_value = display_status.as_str(),
+            search = escape(&search_haystack),
+            status = status_badge(display_status),
             detail = escape(&detail),
             name = escape(parcel.description.as_deref().unwrap_or("Parcel")),
             carrier = escape(parcel.carrier_label()),
@@ -314,6 +323,70 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
     }
     out.push_str("</tbody>\n</table>\n");
     out
+}
+
+struct Section {
+    id: &'static str,
+    heading: &'static str,
+    empty_text: &'static str,
+    no_match_text: &'static str,
+}
+
+/// Render one of the two parcel sections on the index. Both the table
+/// (when non-empty) and the "no matches" placeholder are emitted so
+/// the client-side filter can flip between them without a reload; the
+/// placeholder is hidden initially unless the server-side filter also
+/// found nothing.
+fn parcel_section(
+    state: &AppState,
+    section: Section,
+    parcels: &[Parcel],
+    now: DateTime<Utc>,
+    unfiltered: bool,
+) -> String {
+    let mut out = format!(
+        "<section data-section=\"{}\">\n<h2>{}</h2>\n",
+        section.id,
+        escape(section.heading),
+    );
+    let table_hidden = if parcels.is_empty() { " hidden" } else { "" };
+    out.push_str(&format!("<div data-role=\"table\"{table_hidden}>\n"));
+    if !parcels.is_empty() {
+        out.push_str(&parcel_table(state, parcels, now));
+    }
+    out.push_str("</div>\n");
+    let placeholder_hidden = if parcels.is_empty() { "" } else { " hidden" };
+    let initial_text = if unfiltered {
+        section.empty_text
+    } else {
+        section.no_match_text
+    };
+    out.push_str(&format!(
+        "<p class=\"empty\" data-role=\"empty\" \
+         data-empty=\"{}\" data-no-match=\"{}\"{}>{}</p>\n",
+        escape(section.empty_text),
+        escape(section.no_match_text),
+        placeholder_hidden,
+        escape(initial_text),
+    ));
+    out.push_str("</section>\n");
+    out
+}
+
+/// Lowercased haystack for the client-side search filter, matching the
+/// fields apply_filter checks server-side.
+fn row_search_haystack(parcel: &Parcel) -> String {
+    let mut parts: Vec<&str> = vec![&parcel.tracking_number, parcel.carrier_label()];
+    if let Some(d) = parcel.description.as_deref() {
+        parts.push(d);
+    }
+    if let Some(c) = parcel.carrier_id.as_deref() {
+        parts.push(c);
+    }
+    if let Some(m) = parcel.merchant.as_deref() {
+        parts.push(m);
+    }
+    parts.join(" ").to_lowercase()
 }
 
 fn status_badge(status: DeliveryStatus) -> String {
@@ -929,6 +1002,61 @@ form.filter input[type=\"search\"] { min-width: 18rem; padding: 0.2rem 0.3rem; }
 form.filter select { min-width: 10rem; padding: 0.2rem 0.3rem; }
 ";
 
+/// Client-side incremental filter for the index. Mirrors what
+/// apply_filter does server-side: substring match on the row's
+/// data-search haystack, and exact match on data-status. The submit
+/// button and no-JS full-reload path still work as a fallback.
+const FILTER_SCRIPT: &str = "<script>\n\
+(function () {\n\
+  var form = document.querySelector('form.filter');\n\
+  if (!form) return;\n\
+  var qInput = form.querySelector('input[name=\"q\"]');\n\
+  var statusSel = form.querySelector('select[name=\"status\"]');\n\
+  var submit = form.querySelector('button[type=\"submit\"]');\n\
+  if (submit) submit.hidden = true;\n\
+  var sections = document.querySelectorAll('section[data-section]');\n\
+  function apply() {\n\
+    var needle = (qInput.value || '').trim().toLowerCase();\n\
+    var status = (statusSel.value || '').trim();\n\
+    var filtered = needle !== '' || status !== '';\n\
+    sections.forEach(function (section) {\n\
+      var rows = section.querySelectorAll('tbody tr');\n\
+      var shown = 0;\n\
+      rows.forEach(function (row) {\n\
+        var matches = true;\n\
+        if (status && row.getAttribute('data-status') !== status) matches = false;\n\
+        if (matches && needle) {\n\
+          var hay = row.getAttribute('data-search') || '';\n\
+          if (hay.indexOf(needle) === -1) matches = false;\n\
+        }\n\
+        row.hidden = !matches;\n\
+        if (matches) shown++;\n\
+      });\n\
+      var table = section.querySelector('[data-role=\"table\"]');\n\
+      var empty = section.querySelector('[data-role=\"empty\"]');\n\
+      if (table) table.hidden = shown === 0;\n\
+      if (empty) {\n\
+        empty.hidden = shown !== 0;\n\
+        var text = filtered ? empty.getAttribute('data-no-match')\n\
+                            : empty.getAttribute('data-empty');\n\
+        if (text) empty.textContent = text;\n\
+      }\n\
+      var counter = document.querySelector('[data-count=\"' + section.getAttribute('data-section') + '\"]');\n\
+      if (counter) counter.textContent = shown;\n\
+    });\n\
+    updateClear(filtered);\n\
+  }\n\
+  function updateClear(filtered) {\n\
+    var clear = form.querySelector('a.action');\n\
+    if (!clear) return;\n\
+    clear.hidden = !filtered;\n\
+  }\n\
+  qInput.addEventListener('input', apply);\n\
+  statusSel.addEventListener('change', apply);\n\
+  apply();\n\
+})();\n\
+</script>\n";
+
 fn escape(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
@@ -1262,7 +1390,10 @@ mod tests {
             .await
             .unwrap();
         let body = body_string(response).await;
-        assert!(body.contains("<tr class=\"overdue\">"), "{body}");
+        assert!(
+            body.contains("<tr class=\"overdue\" data-status="),
+            "{body}"
+        );
         assert!(
             body.contains("class=\"overdue\" title=\"Overdue\""),
             "{body}"
@@ -2274,14 +2405,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_without_a_filter_has_no_clear_link() {
+    async fn index_without_a_filter_hides_the_clear_link() {
         let tmp = mixed_dir();
         let response = router(test_state(tmp.path()))
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
         let body = body_string(response).await;
-        assert!(!body.contains(">Clear</a>"), "{body}");
+        // The link is always in the DOM so the client-side filter can
+        // toggle its visibility, but starts hidden when no filter is set.
+        assert!(body.contains("hidden>Clear</a>"), "{body}");
     }
 
     #[tokio::test]
