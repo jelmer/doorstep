@@ -147,10 +147,19 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
     );
     for parcel in parcels {
         let detail = state.url(&format!("/parcel/{}", parcel.tracking_number));
+        let overdue = parcel.is_overdue(now);
         let expected = parcel
             .expected_arrival
             .map(|d| d.format("%a %-d %b").to_string())
             .unwrap_or_else(|| "-".into());
+        let expected_cell = if overdue {
+            format!(
+                "<td class=\"overdue\" title=\"Overdue\">{}</td>",
+                escape(&expected)
+            )
+        } else {
+            format!("<td>{}</td>", escape(&expected))
+        };
         let last = parcel
             .last_activity()
             .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
@@ -164,16 +173,16 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
             ),
             None => String::new(),
         };
+        let row_class = if overdue { " class=\"overdue\"" } else { "" };
         out.push_str(&format!(
-            "<tr><td>{status}</td><td><a href=\"{detail}\">{name}</a></td>\
+            "<tr{row_class}><td>{status}</td><td><a href=\"{detail}\">{name}</a></td>\
              <td>{carrier}</td><td class=\"mono\">{tracking}</td>\
-             <td>{expected}</td><td>{last}</td><td>{track}</td></tr>\n",
+             {expected_cell}<td>{last}</td><td>{track}</td></tr>\n",
             status = status_badge(parcel.display_status(now, state.stale_after_days)),
             detail = escape(&detail),
             name = escape(parcel.description.as_deref().unwrap_or("Parcel")),
             carrier = escape(parcel.carrier_label()),
             tracking = escape(&parcel.tracking_number),
-            expected = escape(&expected),
             last = escape(&last),
         ));
     }
@@ -232,10 +241,15 @@ async fn parcel_detail(
         body.push_str(&definition("From", merchant));
     }
     if let Some(expected) = parcel.expected_arrival {
-        body.push_str(&definition(
-            "Expected",
-            &expected.format("%A %-d %B %Y").to_string(),
-        ));
+        let formatted = expected.format("%A %-d %B %Y").to_string();
+        if parcel.is_overdue(now) {
+            body.push_str(&format!(
+                "<dt>Expected</dt><dd class=\"overdue\">{} <span class=\"badge overdue\">Overdue</span></dd>\n",
+                escape(&formatted),
+            ));
+        } else {
+            body.push_str(&definition("Expected", &formatted));
+        }
     }
     if let Some(delivered) = parcel.delivered_at {
         body.push_str(&definition(
@@ -525,6 +539,7 @@ struct ParcelSummary {
     merchant: Option<String>,
     tracking_url: Option<String>,
     expected_arrival: Option<String>,
+    overdue: bool,
     delivered_at: Option<String>,
     last_polled: Option<String>,
 }
@@ -539,6 +554,7 @@ impl ParcelSummary {
             merchant: parcel.merchant.clone(),
             tracking_url: parcel.tracking_url(),
             expected_arrival: parcel.expected_arrival.map(|d| d.to_string()),
+            overdue: parcel.is_overdue(now),
             delivered_at: parcel.delivered_at.map(|t| t.to_rfc3339()),
             last_polled: parcel.last_polled.map(|t| t.to_rfc3339()),
         }
@@ -769,6 +785,9 @@ th { font-weight: 600; font-size: 0.85rem; text-transform: uppercase; opacity: 0
 .badge.transit { background: #1565c022; color: #1565c0; }
 .badge.problem { background: #c6282822; color: #c62828; }
 .badge.pending { background: #8884; }
+.badge.overdue { background: #c6282822; color: #c62828; }
+tr.overdue { background: #c6282811; }
+td.overdue, dd.overdue { color: #c62828; font-weight: 600; }
 dt { font-weight: 600; font-size: 0.85rem; opacity: 0.7; }
 dd { margin: 0 0 0.6rem 0; }
 .action { margin-left: 0.5rem; }
@@ -1090,6 +1109,88 @@ mod tests {
         assert!(body.contains("TQ123GB"), "{body}");
         assert!(body.contains("Out for delivery"), "{body}");
         assert!(body.contains("Royal Mail"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_highlights_an_overdue_parcel() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("LATE1.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "LATE1",
+                "deliveryStatus": "OnItsWay",
+                "description": "Late book",
+                "receivedAt": "2020-01-01T09:00:00Z",
+                "expectedArrivalUntil": "2020-06-01"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("<tr class=\"overdue\">"), "{body}");
+        assert!(
+            body.contains("class=\"overdue\" title=\"Overdue\""),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detail_marks_an_overdue_expected_date() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("LATE2.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "LATE2",
+                "deliveryStatus": "OnItsWay",
+                "receivedAt": "2020-01-01T09:00:00Z",
+                "expectedArrivalUntil": "2020-06-01"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/parcel/LATE2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("<dd class=\"overdue\">"), "{body}");
+        assert!(body.contains("Overdue</span>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn api_parcels_flags_overdue() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("LATE3.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "LATE3",
+                "deliveryStatus": "OnItsWay",
+                "receivedAt": "2020-01-01T09:00:00Z",
+                "expectedArrivalUntil": "2020-06-01"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/parcels")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(parsed["current"][0]["overdue"], true);
     }
 
     #[tokio::test]
