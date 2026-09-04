@@ -26,6 +26,7 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 use crate::carriers::{CARRIERS, CarrierInfo, PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
 use crate::geocode::Geocoder;
+use crate::notify::Notifier;
 use crate::parcel::{DeliveryStatus, ExpectedArrival, Item, Parcel, PickupUrgency};
 use crate::poller::{RefreshOutcome, refresh_parcel};
 use crate::receipts::Receipts;
@@ -41,6 +42,10 @@ pub struct AppState {
     /// refresh handlers report that back to the caller rather than
     /// silently doing nothing.
     pub carriers: SharedRegistry,
+    /// Push-notification sink, when configured. Manual refreshes go
+    /// through the same path as the periodic poller, so a status change
+    /// from clicking the button notifies just like an automatic one.
+    pub notifier: Option<Arc<Notifier>>,
     /// URL prefix the app is mounted under, without a trailing slash.
     pub base_path: String,
     /// How long a delivered parcel stays listed.
@@ -2273,6 +2278,7 @@ async fn api_refresh_parcel(
     let outcome = match refresh_parcel(
         &state.store,
         &carriers,
+        state.notifier.as_deref(),
         &parcel,
         state.default_postcode.as_deref(),
         &state.call_stats,
@@ -2322,6 +2328,7 @@ async fn refresh_form(
     if let Err(e) = refresh_parcel(
         &state.store,
         &carriers,
+        state.notifier.as_deref(),
         &parcel,
         state.default_postcode.as_deref(),
         &state.call_stats,
@@ -3427,6 +3434,7 @@ mod tests {
         AppState {
             store: Arc::new(Store::new(dir.to_path_buf())),
             carriers: crate::carriers::shared(Registry::new()),
+            notifier: None,
             base_path: String::new(),
             retain_days: 90,
             stale_after_days: 365,
@@ -5100,6 +5108,7 @@ mod tests {
         AppState {
             store: Arc::new(Store::new(dir.to_path_buf())),
             carriers: crate::carriers::shared(registry),
+            notifier: None,
             base_path: String::new(),
             retain_days: 90,
             stale_after_days: 365,
@@ -5308,6 +5317,7 @@ mod tests {
         AppState {
             store: Arc::new(Store::new(dir.to_path_buf())),
             carriers: crate::carriers::shared(registry),
+            notifier: None,
             base_path: String::new(),
             retain_days: 90,
             stale_after_days: 365,
@@ -6390,6 +6400,7 @@ mod tests {
         let state = AppState {
             store: Arc::new(Store::new(parcels)),
             carriers,
+            notifier: None,
             base_path: String::new(),
             retain_days: 90,
             stale_after_days: 365,

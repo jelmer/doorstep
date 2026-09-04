@@ -218,6 +218,12 @@ pub struct Config {
     /// file. Skipped when serialising so it doesn't round-trip.
     #[serde(default, skip)]
     pub source: PathBuf,
+
+    /// Push notifications through an ntfy topic when a poll detects a
+    /// status change. Absent means notifications are off; a parcel that
+    /// changes status is only visible on the dashboard.
+    #[serde(default)]
+    pub ntfy: Option<NtfyConfig>,
 }
 
 /// User-scoped defaults. Currently just the default delivery postcode,
@@ -344,6 +350,20 @@ pub struct Track17Config {
     pub api_key_file: PathBuf,
 }
 
+/// ntfy push notifications. `topic_url` is the full URL to publish to,
+/// e.g. `https://ntfy.sh/my-parcels-topic` or a self-hosted server. An
+/// optional `token_file` supplies a Bearer token for protected topics.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NtfyConfig {
+    pub topic_url: String,
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// ntfy priority (1-5); defaults to 3 (default).
+    #[serde(default)]
+    pub priority: Option<u8>,
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let body = fs::read_to_string(path)
@@ -375,6 +395,20 @@ impl Config {
         }
         if self.map.enabled {
             self.map.nominatim_url()?;
+        }
+        if let Some(ntfy) = &self.ntfy {
+            let url = ntfy.topic_url.trim();
+            if url.is_empty() {
+                bail!("ntfy.topic_url must not be empty");
+            }
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                bail!("ntfy.topic_url must be an http(s) URL, got {url:?}");
+            }
+            if let Some(p) = ntfy.priority
+                && !(1..=5).contains(&p)
+            {
+                bail!("ntfy.priority must be between 1 and 5, got {p}");
+            }
         }
         Ok(())
     }
@@ -709,6 +743,72 @@ mod tests {
             system_timezone_from(None, || Err("no /etc/localtime")),
             Tz::UTC
         );
+    }
+
+    #[test]
+    fn ntfy_section_parses() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            [ntfy]
+            topic_url = "https://ntfy.sh/my-topic"
+            token_file = "/etc/doorstep/ntfy.token"
+            priority = 4
+            "#,
+        );
+        let ntfy = config.unwrap().ntfy.unwrap();
+        assert_eq!(ntfy.topic_url, "https://ntfy.sh/my-topic");
+        assert_eq!(
+            ntfy.token_file,
+            Some(PathBuf::from("/etc/doorstep/ntfy.token"))
+        );
+        assert_eq!(ntfy.priority, Some(4));
+    }
+
+    #[test]
+    fn ntfy_topic_url_is_required_to_be_http() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            [ntfy]
+            topic_url = "ntfy.sh/foo"
+            "#,
+        );
+        let err = format!("{:#}", config.unwrap_err());
+        assert!(err.contains("http(s) URL"), "got: {err}");
+    }
+
+    #[test]
+    fn empty_ntfy_topic_url_is_rejected() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            [ntfy]
+            topic_url = ""
+            "#,
+        );
+        let err = format!("{:#}", config.unwrap_err());
+        assert!(err.contains("must not be empty"), "got: {err}");
+    }
+
+    #[test]
+    fn ntfy_priority_out_of_range_is_rejected() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            [ntfy]
+            topic_url = "https://ntfy.sh/x"
+            priority = 9
+            "#,
+        );
+        let err = format!("{:#}", config.unwrap_err());
+        assert!(err.contains("between 1 and 5"), "got: {err}");
+    }
+
+    #[test]
+    fn ntfy_section_is_optional() {
+        let (_tmp, config) = config_from(r#"parcels_dir = "PARCELS_DIR""#);
+        assert!(config.unwrap().ntfy.is_none());
     }
 
     #[test]
