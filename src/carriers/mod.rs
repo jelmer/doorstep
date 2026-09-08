@@ -195,7 +195,46 @@ pub const CARRIERS: &[CarrierInfo] = &[
             reason: "no public tracking API, and the consumer site is behind bot protection",
         },
     },
+    // Amazon files a parcel per marketplace, and every one of them is
+    // keyed on an order number rather than a tracking number. Amazon's
+    // own tracker does answer unauthenticated -- `track.amazon.co.uk`
+    // and Swiship both serve JSON to a bare GET -- but only for the
+    // `TBA...` carrier numbers it assigns internally, which no order
+    // confirmation or dispatch mail ever quotes. The order number and
+    // the `shipmentId` from the mail are both rejected with
+    // `TRACKING_ID_NOT_FOUND`, and the consumer order page needs a
+    // signed-in session, so there is nothing to poll with.
+    AMAZON_UK,
+    amazon("amazon-de", "Amazon DE"),
+    amazon("amazon-es", "Amazon ES"),
+    amazon("amazon-fr", "Amazon FR"),
+    amazon("amazon-it", "Amazon IT"),
+    amazon("amazon-nl", "Amazon NL"),
+    amazon("amazon-us", "Amazon US"),
+    CarrierInfo {
+        id: "bol",
+        label: "bol.com",
+        method: PollMethod::NotPolled {
+            reason: "order pages sit behind a login, and there is no public tracking API",
+        },
+    },
 ];
+
+/// Amazon's marketplaces differ only in label, so build their entries
+/// from one place rather than restating the reason seven times.
+const fn amazon(id: &'static str, label: &'static str) -> CarrierInfo {
+    CarrierInfo {
+        id,
+        label,
+        method: PollMethod::NotPolled {
+            reason: "parcels are keyed on an order number, which only Amazon's \
+                     signed-in order page will resolve",
+        },
+    }
+}
+
+/// Bare `amazon` is the UK store, matching `tracking_url`.
+const AMAZON_UK: CarrierInfo = amazon("amazon-uk", "Amazon UK");
 
 /// Look up a carrier by id, resolving `hermes` to `evri` the same way
 /// the registry does.
@@ -204,10 +243,12 @@ pub fn info_for(carrier_id: &str) -> Option<&'static CarrierInfo> {
     CARRIERS.iter().find(|c| c.id == key)
 }
 
-/// `hermes` is Evri's former name; extractors emit either.
+/// `hermes` is Evri's former name; extractors emit either. A bare
+/// `amazon` means the UK store, as it does in `tracking_url`.
 fn canonical_id(carrier_id: &str) -> &str {
     match carrier_id {
         "hermes" => "evri",
+        "amazon" => "amazon-uk",
         other => other,
     }
 }
@@ -383,6 +424,20 @@ mod tests {
     }
 
     #[test]
+    fn every_offered_carrier_is_described() {
+        // The add-parcel dropdown and this table are separate lists,
+        // and drifted: Amazon and bol.com were offered in the form but
+        // absent here, so their detail pages claimed mailroom had
+        // never heard of them.
+        for (id, _) in crate::tracking_url::KNOWN_CARRIERS {
+            assert!(
+                info_for(id).is_some(),
+                "{id} is offered in the add form but missing from CARRIERS"
+            );
+        }
+    }
+
+    #[test]
     fn table_ids_are_unique_and_canonical() {
         let mut seen = std::collections::HashSet::new();
         for c in CARRIERS {
@@ -407,6 +462,41 @@ mod tests {
                 assert!(!reason.is_empty(), "{} has no reason", c.id);
             }
         }
+    }
+
+    #[test]
+    fn amazon_marketplaces_are_known_but_not_polled() {
+        // Amazon is the bulk of a typical parcels directory, so a
+        // missing entry showed on most detail pages as "not a carrier
+        // mailroom knows about" rather than saying why it isn't polled.
+        for id in [
+            "amazon-uk",
+            "amazon-de",
+            "amazon-es",
+            "amazon-fr",
+            "amazon-it",
+            "amazon-nl",
+            "amazon-us",
+        ] {
+            let info = info_for(id).unwrap_or_else(|| panic!("{id} is missing from CARRIERS"));
+            assert_eq!(info.id, id);
+            assert!(!info.method.is_polled(), "{id} claims to be polled");
+        }
+        assert_eq!(info_for("amazon-uk").unwrap().label, "Amazon UK");
+    }
+
+    #[test]
+    fn info_for_resolves_bare_amazon_to_the_uk_store() {
+        // mailsift falls back to a bare `amazon` for locales it has no
+        // mapping for; tracking_url treats that as the UK store too.
+        assert_eq!(info_for("amazon").unwrap().id, "amazon-uk");
+    }
+
+    #[test]
+    fn bol_is_known_but_not_polled() {
+        let bol = info_for("bol").unwrap();
+        assert_eq!(bol.label, "bol.com");
+        assert!(!bol.method.is_polled());
     }
 
     #[test]

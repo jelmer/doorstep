@@ -100,6 +100,16 @@ refuse unauthenticated requests. Parcels from those keep their
 mail-derived status. Yodel has additionally migrated to InPost, so
 even the consumer URL now redirects.
 
+Amazon and bol.com are a different shape of dead end: both key a
+parcel on an order number, and both resolve one only for a signed-in
+session. Amazon's own tracker does answer unauthenticated, but only
+for the `TBA...` numbers it assigns internally, and those appear in
+neither the order confirmation nor the dispatch mail -- the order
+number and the mail's `shipmentId` are both refused. So there is
+nothing to poll with, and Amazon parcels stay as good as the mail that
+filed them. That makes the extractor, not the poller, the place where
+Amazon status accuracy is won.
+
 Each parcel's detail page says which of these applies to its carrier:
 how often it is polled and by what route, or why it is not polled at
 all. A carrier with an API but no credentials configured is called out
