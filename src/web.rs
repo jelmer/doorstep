@@ -1386,7 +1386,7 @@ fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> St
         body.push_str(&format!("<p class=\"error\">{}</p>\n", escape(msg)));
     }
     body.push_str(&format!(
-        "<form method=\"post\" action=\"{}\">\n",
+        "<form method=\"post\" action=\"{}\" autocomplete=\"off\">\n",
         escape(&state.url("/settings")),
     ));
     // Form field prefix paired with the carrier id the table knows it
@@ -1444,7 +1444,8 @@ fn carrier_credentialed(
     if has_client_id {
         out.push_str(&format!(
             "<p><label>Client ID<br>\
-             <input type=\"text\" name=\"{key}_client_id\" value=\"{}\"></label></p>\n",
+             <input type=\"text\" name=\"{key}_client_id\" value=\"{}\" \
+             autocomplete=\"off\"></label></p>\n",
             escape(state.client_id.as_deref().unwrap_or("")),
         ));
     }
@@ -3507,6 +3508,38 @@ mod tests {
         // Credentials link.
         let credential_links = body.matches("Credentials: <a href=").count();
         assert_eq!(credential_links, 5, "{body}");
+    }
+
+    #[tokio::test]
+    async fn settings_form_opts_out_of_browser_autofill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (state, _) = settings_state(&tmp);
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/settings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("autocomplete=\"off\">\n"), "{body}");
+        // Firefox ignores autocomplete=off on password fields, so each
+        // secret needs new-password to stay out of the password manager.
+        assert_eq!(
+            body.matches("autocomplete=\"new-password\"").count(),
+            5,
+            "{body}"
+        );
+        // Client IDs sit next to a password field; without an opt-out
+        // Firefox reads them as the username half of a login form.
+        assert_eq!(
+            body.matches("_client_id\" value=\"\" autocomplete=\"off\"")
+                .count(),
+            4,
+            "{body}"
+        );
     }
 
     #[tokio::test]
