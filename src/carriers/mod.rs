@@ -6,14 +6,13 @@
 //! `ups`, ...), so a parcel record routes to a client without any
 //! translation table.
 //!
-//! Coverage is uneven, because carrier APIs are. Royal Mail, DHL, UPS,
-//! FedEx and USPS have real APIs and get real clients. DPD has no
-//! published API but does have an unauthenticated endpoint behind its
-//! consumer site, which `dpd` uses on an opt-in basis. Evri,
-//! Parcelforce and Yodel have neither: their tracking pages are
-//! JavaScript shells behind bot protection, so parcels from those
-//! keep whatever status their emails gave them and the dashboard
-//! links to the carrier's own tracking page.
+//! Coverage is uneven, because carrier APIs are. [`CARRIERS`] records
+//! how each one is reached -- a credentialed API, an unauthenticated
+//! consumer endpoint, or not at all -- and is the single source for
+//! that: the registry, the settings panel and the detail view all read
+//! it rather than each keeping their own copy. Carriers we cannot poll
+//! still have an entry, so the UI can say why instead of silently
+//! offering no refresh.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -76,12 +75,158 @@ pub mod royal_mail;
 pub mod ups;
 pub mod usps;
 
+/// How a carrier's status gets refreshed, and what that needs.
+///
+/// This is static knowledge about the carrier, not user
+/// configuration: whether a credentialed API exists, where its
+/// credentials come from, or whether there is any usable route at
+/// all. The registry, the settings panel and the detail view all read
+/// it from here rather than each keeping their own copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollMethod {
+    /// The carrier's own API. `docs_url` is where credentials are
+    /// issued; `client_id` says whether the secret is paired with a
+    /// client id or stands alone.
+    DirectApi {
+        docs_url: &'static str,
+        client_id: bool,
+    },
+    /// An unauthenticated endpoint behind the carrier's consumer
+    /// site. No credentials, so it is always on -- and no contract
+    /// either, so it can break without warning.
+    ConsumerEndpoint,
+    /// No usable route. Parcels keep whatever status their emails
+    /// gave them and the dashboard links out to the carrier's page.
+    NotPolled { reason: &'static str },
+}
+
+impl PollMethod {
+    /// Whether a poll round will ask this carrier anything.
+    pub fn is_polled(&self) -> bool {
+        !matches!(self, PollMethod::NotPolled { .. })
+    }
+}
+
+/// A carrier we know about, whether or not we can poll it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CarrierInfo {
+    /// Matches `provider.@id` in the parcel record.
+    pub id: &'static str,
+    pub label: &'static str,
+    pub method: PollMethod,
+}
+
+/// Every carrier the dashboard recognises.
+///
+/// Entries exist for carriers we cannot poll, because "we do not poll
+/// this, and here is why" is exactly what the detail view needs to
+/// say. Only carriers with a `Carrier` implementation are ever in the
+/// registry; `registry_carriers_are_described` keeps the two in step.
+pub const CARRIERS: &[CarrierInfo] = &[
+    CarrierInfo {
+        id: "royal-mail",
+        label: "Royal Mail",
+        // Contract-gated: the portal explains how to request access.
+        method: PollMethod::DirectApi {
+            docs_url: "https://developer.royalmail.net/",
+            client_id: true,
+        },
+    },
+    CarrierInfo {
+        id: "dhl",
+        label: "DHL",
+        method: PollMethod::DirectApi {
+            docs_url: "https://developer.dhl.com/api-catalog",
+            client_id: false,
+        },
+    },
+    CarrierInfo {
+        id: "ups",
+        label: "UPS",
+        method: PollMethod::DirectApi {
+            docs_url: "https://developer.ups.com/",
+            client_id: true,
+        },
+    },
+    CarrierInfo {
+        id: "fedex",
+        label: "FedEx",
+        method: PollMethod::DirectApi {
+            docs_url: "https://developer.fedex.com/api/en-us/get-started.html",
+            client_id: true,
+        },
+    },
+    CarrierInfo {
+        id: "usps",
+        label: "USPS",
+        method: PollMethod::DirectApi {
+            docs_url: "https://developer.usps.com/",
+            client_id: true,
+        },
+    },
+    CarrierInfo {
+        id: "dpd",
+        label: "DPD",
+        method: PollMethod::ConsumerEndpoint,
+    },
+    CarrierInfo {
+        id: "postnl",
+        label: "PostNL",
+        method: PollMethod::ConsumerEndpoint,
+    },
+    CarrierInfo {
+        id: "evri",
+        label: "Evri",
+        method: PollMethod::NotPolled {
+            reason: "no public tracking API; the consumer site is behind bot protection",
+        },
+    },
+    CarrierInfo {
+        id: "yodel",
+        label: "Yodel",
+        method: PollMethod::NotPolled {
+            reason: "no public tracking API; the consumer site is behind bot protection",
+        },
+    },
+    CarrierInfo {
+        id: "parcelforce",
+        label: "Parcelforce",
+        method: PollMethod::NotPolled {
+            reason: "no public tracking API; the consumer site is behind bot protection",
+        },
+    },
+];
+
+/// Look up a carrier by id, resolving `hermes` to `evri` the same way
+/// the registry does.
+pub fn info_for(carrier_id: &str) -> Option<&'static CarrierInfo> {
+    let key = canonical_id(carrier_id);
+    CARRIERS.iter().find(|c| c.id == key)
+}
+
+/// `hermes` is Evri's former name; extractors emit either.
+fn canonical_id(carrier_id: &str) -> &str {
+    match carrier_id {
+        "hermes" => "evri",
+        other => other,
+    }
+}
+
 /// A carrier we can ask about a tracking number.
 #[async_trait::async_trait]
 pub trait Carrier: Send + Sync {
     /// The canonical carrier id, matching `provider.@id` in the parcel
     /// record.
     fn id(&self) -> &str;
+
+    /// Static facts about this carrier, from [`CARRIERS`].
+    ///
+    /// Deliberately not overridable: a carrier's polling method and
+    /// credential requirements are described in one place, and every
+    /// registered carrier has an entry there.
+    fn info(&self) -> &'static CarrierInfo {
+        info_for(self.id()).expect("registered carrier is missing from CARRIERS")
+    }
 
     /// Fetch the current state of a tracking number.
     ///
@@ -125,12 +270,9 @@ impl Registry {
     }
 
     pub fn get(&self, carrier_id: &str) -> Option<&dyn Carrier> {
-        // `hermes` is Evri's former name; extractors emit either.
-        let key = match carrier_id {
-            "hermes" => "evri",
-            other => other,
-        };
-        self.carriers.get(key).map(|c| c.as_ref())
+        self.carriers
+            .get(canonical_id(carrier_id))
+            .map(|c| c.as_ref())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -170,6 +312,45 @@ pub fn truncate(s: &str, max: usize) -> String {
 mod tests {
     use super::*;
 
+    /// A config with every credentialed carrier filled in, so
+    /// `build_registry` yields the full set. Secrets have to exist on
+    /// disk: the clients read them at construction.
+    fn config_with_all_carriers() -> (tempfile::TempDir, crate::config::Config) {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("secret");
+        std::fs::write(&secret, "s3cret").unwrap();
+        let toml = format!(
+            r#"
+            parcels_dir = "{dir}"
+
+            [royal_mail]
+            client_id = "rm"
+            client_secret_file = "{s}"
+
+            [dhl]
+            api_key_file = "{s}"
+
+            [ups]
+            client_id = "ups"
+            client_secret_file = "{s}"
+
+            [fedex]
+            client_id = "fx"
+            client_secret_file = "{s}"
+
+            [usps]
+            client_id = "us"
+            client_secret_file = "{s}"
+            "#,
+            dir = tmp.path().display(),
+            s = secret.display(),
+        );
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, toml).unwrap();
+        let config = crate::config::Config::load(&path).unwrap();
+        (tmp, config)
+    }
+
     struct Stub(&'static str);
 
     #[async_trait::async_trait]
@@ -180,6 +361,59 @@ mod tests {
         async fn track(&self, _: &str) -> Result<Option<StatusUpdate>> {
             Ok(None)
         }
+    }
+
+    #[test]
+    fn registry_carriers_are_described() {
+        // Carrier::info() looks each registered carrier up in
+        // CARRIERS and panics if it is absent. Build the real
+        // registry with every credentialed carrier configured, so a
+        // new carrier added without a table entry fails here rather
+        // than when someone opens its detail page.
+        let (_tmp, config) = config_with_all_carriers();
+        let registry = build_registry(&config).unwrap();
+        for id in registry.ids() {
+            let info = info_for(id).unwrap_or_else(|| panic!("{id} is missing from CARRIERS"));
+            assert_eq!(info.id, id);
+            assert!(
+                info.method.is_polled(),
+                "{id} is registered but described as not polled"
+            );
+        }
+    }
+
+    #[test]
+    fn table_ids_are_unique_and_canonical() {
+        let mut seen = std::collections::HashSet::new();
+        for c in CARRIERS {
+            assert!(seen.insert(c.id), "duplicate entry for {}", c.id);
+            assert_eq!(c.id, canonical_id(c.id), "{} is an alias, not an id", c.id);
+            assert!(!c.label.is_empty());
+        }
+    }
+
+    #[test]
+    fn info_for_resolves_hermes_to_evri() {
+        assert_eq!(info_for("hermes").unwrap().id, "evri");
+        assert_eq!(info_for("moon-post"), None);
+    }
+
+    #[test]
+    fn unpolled_carriers_carry_a_reason() {
+        // The detail view shows this text verbatim, so an empty one
+        // would render as a bare "Not polled:".
+        for c in CARRIERS {
+            if let PollMethod::NotPolled { reason } = c.method {
+                assert!(!reason.is_empty(), "{} has no reason", c.id);
+            }
+        }
+    }
+
+    #[test]
+    fn evri_is_known_but_not_polled() {
+        let evri = info_for("evri").unwrap();
+        assert_eq!(evri.label, "Evri");
+        assert!(!evri.method.is_polled());
     }
 
     #[test]

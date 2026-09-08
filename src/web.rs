@@ -20,9 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tracing::error;
 
-#[cfg(test)]
-use crate::carriers::Registry;
-use crate::carriers::SharedRegistry;
+use crate::carriers::{PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
 use crate::parcel::{DeliveryStatus, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
@@ -47,6 +45,9 @@ pub struct AppState {
     /// Default postcode used to prefill the add-parcel form. Comes from
     /// `[user] postcode` in the config; None when unset.
     pub default_postcode: Option<String>,
+    /// Gap between poll rounds, shown on the detail view so a parcel's
+    /// staleness is legible. One global interval covers every carrier.
+    pub poll_interval: std::time::Duration,
     /// The live config, held for the settings panel. `None` in test
     /// setups that don't need settings; the panel refuses to save when
     /// unset. The settings handler rebuilds the carrier registry on
@@ -603,23 +604,8 @@ async fn parcel_detail(
         body.push_str("</tbody>\n</table>\n");
     }
 
-    // Only offer to refresh parcels the poller would actually ask
-    // about: terminal parcels stay put, and one with no configured
-    // carrier client has nothing to refresh from.
     let carriers = state.carriers.load();
-    if parcel.is_active()
-        && parcel
-            .carrier_id
-            .as_deref()
-            .is_some_and(|id| carriers.get(id).is_some())
-    {
-        body.push_str(&format!(
-            "<form method=\"post\" action=\"{}\" class=\"refresh\">\
-             <button type=\"submit\">Refresh from carrier</button>\
-             </form>\n",
-            escape(&state.url(&format!("/parcel/{}/refresh", parcel.tracking_number)))
-        ));
-    }
+    body.push_str(&polling_panel(&state, &carriers, &parcel));
 
     body.push_str(&format!(
         "<p><a href=\"{}\">Raw JSON</a></p>\n",
@@ -627,6 +613,98 @@ async fn parcel_detail(
     ));
 
     Html(page(&parcel.tracking_number, &body)).into_response()
+}
+
+/// Describe how this parcel's carrier is polled, and offer a refresh
+/// when one would actually do something.
+///
+/// The three cases a user needs told apart: a carrier we poll, a
+/// carrier we could poll but which has no credentials configured, and
+/// a carrier we cannot poll at all. Previously the button simply
+/// vanished for the latter two, which made a missing API key look
+/// identical to a carrier with no API.
+fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> String {
+    let Some(carrier_id) = parcel.carrier_id.as_deref() else {
+        return String::new();
+    };
+    let Some(info) = info_for(carrier_id) else {
+        // A carrier the record names but the table has never heard of.
+        return format!(
+            "<h2>Polling</h2>\n<p class=\"meta\">{} is not a carrier mailroom knows about, \
+             so its status comes from email only.</p>\n",
+            escape(carrier_id),
+        );
+    };
+
+    let mut out = String::from("<h2>Polling</h2>\n<dl>\n");
+    out.push_str(&definition("Carrier", info.label));
+
+    let registered = carriers.get(carrier_id).is_some();
+    let how = match info.method {
+        PollMethod::DirectApi { .. } if registered => {
+            format!(
+                "{}, direct from the carrier's API",
+                every(state.poll_interval)
+            )
+        }
+        PollMethod::DirectApi { .. } => "Not polled: no credentials configured".to_string(),
+        PollMethod::ConsumerEndpoint if registered => format!(
+            "{}, via the carrier's consumer-site endpoint",
+            every(state.poll_interval)
+        ),
+        PollMethod::ConsumerEndpoint => {
+            "Not polled: the carrier client failed to start".to_string()
+        }
+        PollMethod::NotPolled { reason } => format!("Not polled: {reason}"),
+    };
+    out.push_str(&definition("Polling", &how));
+
+    // Say where the status did come from when we are not the ones
+    // keeping it current.
+    if !registered {
+        out.push_str(&definition("Status from", "email only"));
+    }
+    out.push_str("</dl>\n");
+
+    if let PollMethod::DirectApi { docs_url, .. } = info.method
+        && !registered
+    {
+        out.push_str(&format!(
+            "<p class=\"meta\">Add credentials in <a href=\"{}\">settings</a> to poll this \
+             carrier. Credentials: <a href=\"{u}\" rel=\"noopener noreferrer\" \
+             target=\"_blank\">{u}</a></p>\n",
+            escape(&state.url("/settings")),
+            u = escape(docs_url),
+        ));
+    }
+
+    // Terminal parcels stay put: their state will not change again.
+    if registered && parcel.is_active() {
+        out.push_str(&format!(
+            "<form method=\"post\" action=\"{}\" class=\"refresh\">\
+             <button type=\"submit\">Refresh from carrier</button>\
+             </form>\n",
+            escape(&state.url(&format!("/parcel/{}/refresh", parcel.tracking_number)))
+        ));
+    }
+    out
+}
+
+/// Render a poll interval as "Every 30 minutes" and the like.
+fn every(interval: std::time::Duration) -> String {
+    let secs = interval.as_secs();
+    let (n, unit) = if secs.is_multiple_of(3600) {
+        (secs / 3600, "hour")
+    } else if secs.is_multiple_of(60) {
+        (secs / 60, "minute")
+    } else {
+        (secs, "second")
+    };
+    if n == 1 {
+        format!("Every {unit}")
+    } else {
+        format!("Every {n} {unit}s")
+    }
 }
 
 fn definition(term: &str, value: &str) -> String {
@@ -1311,42 +1389,18 @@ fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> St
         "<form method=\"post\" action=\"{}\">\n",
         escape(&state.url("/settings")),
     ));
-    body.push_str(&carrier_credentialed(
-        "royal_mail",
-        "Royal Mail",
-        &snap.royal_mail,
-        true,
-        // Contract-gated: the portal explains how to request access.
-        "https://developer.royalmail.net/",
-    ));
-    body.push_str(&carrier_credentialed(
-        "dhl",
-        "DHL",
-        &snap.dhl,
-        false,
-        "https://developer.dhl.com/api-catalog",
-    ));
-    body.push_str(&carrier_credentialed(
-        "ups",
-        "UPS",
-        &snap.ups,
-        true,
-        "https://developer.ups.com/",
-    ));
-    body.push_str(&carrier_credentialed(
-        "fedex",
-        "FedEx",
-        &snap.fedex,
-        true,
-        "https://developer.fedex.com/api/en-us/get-started.html",
-    ));
-    body.push_str(&carrier_credentialed(
-        "usps",
-        "USPS",
-        &snap.usps,
-        true,
-        "https://developer.usps.com/",
-    ));
+    // Form field prefix paired with the carrier id the table knows it
+    // by; the docs URL and whether there is a client id come from
+    // CARRIERS rather than being repeated here.
+    for (key, carrier_id, state) in [
+        ("royal_mail", "royal-mail", &snap.royal_mail),
+        ("dhl", "dhl", &snap.dhl),
+        ("ups", "ups", &snap.ups),
+        ("fedex", "fedex", &snap.fedex),
+        ("usps", "usps", &snap.usps),
+    ] {
+        body.push_str(&carrier_credentialed(key, carrier_id, state));
+    }
     body.push_str("<p><button type=\"submit\">Save settings</button></p>\n");
     body.push_str("</form>\n");
     body
@@ -1358,11 +1412,21 @@ fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> St
 /// a Remove button that turns the carrier off.
 fn carrier_credentialed(
     key: &str,
-    label: &str,
+    carrier_id: &str,
     state: &crate::settings::CarrierState,
-    has_client_id: bool,
-    docs_url: &str,
 ) -> String {
+    let info =
+        crate::carriers::info_for(carrier_id).expect("settings carrier is missing from CARRIERS");
+    let PollMethod::DirectApi {
+        docs_url,
+        client_id: has_client_id,
+    } = info.method
+    else {
+        // The panel only renders credentialed carriers; anything else
+        // reaching here is a table/panel mismatch, not user input.
+        panic!("{carrier_id} has no credentials to configure");
+    };
+    let label = info.label;
     let status = if state.configured {
         "configured"
     } else {
@@ -1844,6 +1908,7 @@ mod tests {
             retain_days: 90,
             stale_after_days: 365,
             default_postcode: None,
+            poll_interval: std::time::Duration::from_secs(3600),
             config: None,
         }
     }
@@ -2620,6 +2685,123 @@ mod tests {
         );
     }
 
+    #[test]
+    fn interval_wording() {
+        use std::time::Duration;
+        assert_eq!(every(Duration::from_secs(3600)), "Every hour");
+        assert_eq!(every(Duration::from_secs(7200)), "Every 2 hours");
+        assert_eq!(every(Duration::from_secs(60)), "Every minute");
+        assert_eq!(every(Duration::from_secs(900)), "Every 15 minutes");
+        assert_eq!(every(Duration::from_secs(30)), "Every 30 seconds");
+        assert_eq!(every(Duration::from_secs(1)), "Every second");
+    }
+
+    #[tokio::test]
+    async fn detail_shows_how_a_polled_carrier_is_reached() {
+        let tmp = populated_dir();
+        let response = router(state_with_carrier(tmp.path(), "royal-mail", None))
+            .oneshot(
+                Request::builder()
+                    .uri("/parcel/TQ123GB")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(
+            body.contains("Every hour, direct from the carrier"),
+            "{body}"
+        );
+        assert!(body.contains("Refresh from carrier"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_explains_an_unpolled_carrier_instead_of_hiding_refresh() {
+        // The point of the panel: Evri has no API, and the page has to
+        // say so rather than just omitting the button.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("H04QIA0087232593.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "H04QIA0087232593",
+                "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "evri", "name": "Evri"},
+                "receivedAt": "2026-08-29T09:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/parcel/H04QIA0087232593")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("Not polled:"), "{body}");
+        assert!(body.contains("no public tracking API"), "{body}");
+        assert!(body.contains("email only"), "{body}");
+        assert!(!body.contains("Refresh from carrier"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_distinguishes_missing_credentials_from_no_api() {
+        // Royal Mail has an API but no credentials in this state, so
+        // the page points at settings rather than saying "no API".
+        let tmp = populated_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/parcel/TQ123GB")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("no credentials configured"), "{body}");
+        assert!(body.contains("developer.royalmail.net"), "{body}");
+        assert!(!body.contains("Refresh from carrier"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_names_an_unrecognised_carrier() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("MP1.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "MP1",
+                "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "moon-post", "name": "Moon Post"},
+                "receivedAt": "2026-08-29T09:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/parcel/MP1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(
+            body.contains("not a carrier mailroom knows about"),
+            "{body}"
+        );
+    }
+
     /// A carrier that returns a canned answer, for the refresh tests.
     struct StubCarrier {
         id: &'static str,
@@ -2653,6 +2835,7 @@ mod tests {
             retain_days: 90,
             stale_after_days: 365,
             default_postcode: None,
+            poll_interval: std::time::Duration::from_secs(3600),
             config: None,
         }
     }
@@ -3286,6 +3469,7 @@ mod tests {
             retain_days: 90,
             stale_after_days: 365,
             default_postcode: None,
+            poll_interval: std::time::Duration::from_secs(3600),
             config: Some(Arc::new(std::sync::Mutex::new(config))),
         };
         (state, config_path)

@@ -100,6 +100,12 @@ refuse unauthenticated requests. Parcels from those keep their
 mail-derived status. Yodel has additionally migrated to InPost, so
 even the consumer URL now redirects.
 
+Each parcel's detail page says which of these applies to its carrier:
+how often it is polled and by what route, or why it is not polled at
+all. A carrier with an API but no credentials configured is called out
+as such, separately from one with no API to configure, and links to
+where its credentials come from.
+
 USPS v3 retires on 31 July 2027, replaced by an incompatible
 batch-oriented v3r2. That will be a rewrite of `carriers/usps.rs`
 rather than a tweak.

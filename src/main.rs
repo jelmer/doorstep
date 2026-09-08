@@ -86,6 +86,7 @@ async fn main() -> Result<()> {
             .as_ref()
             .map(|p| p.trim().to_string())
             .filter(|p| !p.is_empty()),
+        poll_interval: config.poll_interval(),
         config: Some(Arc::new(std::sync::Mutex::new(config.clone()))),
     };
 
