@@ -615,68 +615,64 @@ async fn parcel_detail(
     Html(page(&parcel.tracking_number, &body)).into_response()
 }
 
-/// Describe how this parcel's carrier is polled, and offer a refresh
-/// when one would actually do something.
+/// A small line saying where this parcel's status comes from, plus a
+/// refresh when one would do something.
 ///
 /// The three cases a user needs told apart: a carrier we poll, a
 /// carrier we could poll but which has no credentials configured, and
-/// a carrier we cannot poll at all. Previously the button simply
-/// vanished for the latter two, which made a missing API key look
-/// identical to a carrier with no API.
+/// a carrier we cannot poll at all. Previously the refresh button
+/// simply vanished for the latter two, which made a missing API key
+/// look identical to a carrier with no API.
+///
+/// Everything stays on the page and readable -- this is reference
+/// detail, not a headline, so it is set small rather than trimmed or
+/// tucked into a tooltip.
 fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> String {
     let Some(carrier_id) = parcel.carrier_id.as_deref() else {
         return String::new();
     };
     let Some(info) = info_for(carrier_id) else {
-        // A carrier the record names but the table has never heard of.
         return format!(
-            "<h2>Polling</h2>\n<p class=\"meta\">{} is not a carrier mailroom knows about, \
-             so its status comes from email only.</p>\n",
+            "<p class=\"polling\">Status from email only: {} is not a carrier mailroom \
+             knows about.</p>\n",
             escape(carrier_id),
         );
     };
 
-    let mut out = String::from("<h2>Polling</h2>\n<dl>\n");
-    out.push_str(&definition("Carrier", info.label));
-
     let registered = carriers.get(carrier_id).is_some();
-    let how = match info.method {
-        PollMethod::DirectApi { .. } if registered => {
-            format!(
-                "{}, direct from the carrier's API",
-                every(state.poll_interval)
-            )
-        }
-        PollMethod::DirectApi { .. } => "Not polled: no credentials configured".to_string(),
-        PollMethod::ConsumerEndpoint if registered => format!(
-            "{}, via the carrier's consumer-site endpoint",
-            every(state.poll_interval)
+    let mut out = String::new();
+
+    let note = match info.method {
+        PollMethod::DirectApi { .. } if registered => format!(
+            "<p class=\"polling\">Polled {} direct from the {} API.</p>\n",
+            escape(&every(state.poll_interval).to_lowercase()),
+            escape(info.label),
         ),
-        PollMethod::ConsumerEndpoint => {
-            "Not polled: the carrier client failed to start".to_string()
-        }
-        PollMethod::NotPolled { reason } => format!("Not polled: {reason}"),
-    };
-    out.push_str(&definition("Polling", &how));
-
-    // Say where the status did come from when we are not the ones
-    // keeping it current.
-    if !registered {
-        out.push_str(&definition("Status from", "email only"));
-    }
-    out.push_str("</dl>\n");
-
-    if let PollMethod::DirectApi { docs_url, .. } = info.method
-        && !registered
-    {
-        out.push_str(&format!(
-            "<p class=\"meta\">Add credentials in <a href=\"{}\">settings</a> to poll this \
-             carrier. Credentials: <a href=\"{u}\" rel=\"noopener noreferrer\" \
-             target=\"_blank\">{u}</a></p>\n",
+        PollMethod::ConsumerEndpoint if registered => format!(
+            "<p class=\"polling\">Polled {} via {}'s consumer-site endpoint.</p>\n",
+            escape(&every(state.poll_interval).to_lowercase()),
+            escape(info.label),
+        ),
+        PollMethod::DirectApi { docs_url, .. } => format!(
+            "<p class=\"polling\">Status from email only. Not polled: no {} credentials \
+             configured. <a href=\"{}\">Add them in settings</a> or see \
+             <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">where to get \
+             them</a>.</p>\n",
+            escape(info.label),
             escape(&state.url("/settings")),
             u = escape(docs_url),
-        ));
-    }
+        ),
+        PollMethod::ConsumerEndpoint => format!(
+            "<p class=\"polling\">Status from email only. Not polled: the {} client failed \
+             to start.</p>\n",
+            escape(info.label),
+        ),
+        PollMethod::NotPolled { reason } => format!(
+            "<p class=\"polling\">Status from email only. Not polled: {}.</p>\n",
+            escape(reason),
+        ),
+    };
+    out.push_str(&note);
 
     // Terminal parcels stay put: their state will not change again.
     if registered && parcel.is_active() {
@@ -1549,6 +1545,8 @@ th, td { text-align: left; padding: 0.4rem 0.6rem; border-bottom: 1px solid #888
 th { font-weight: 600; font-size: 0.85rem; text-transform: uppercase; opacity: 0.7; }
 .mono { font-family: ui-monospace, monospace; font-size: 0.9em; }
 .meta, .empty { opacity: 0.7; }
+.polling { font-size: 0.85rem; opacity: 0.75; margin: 0.75rem 0 0; }
+.polling a { color: inherit; }
 .badge { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 0.7rem;
          font-size: 0.8rem; white-space: nowrap; }
 .badge.delivered { background: #2e7d3222; color: #2e7d32; }
@@ -2711,8 +2709,10 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_string(response).await;
+        // The interval and the route both stay on the page; the
+        // styling makes them small, not absent.
         assert!(
-            body.contains("Every hour, direct from the carrier"),
+            body.contains("Polled every hour direct from the Royal Mail API."),
             "{body}"
         );
         assert!(body.contains("Refresh from carrier"), "{body}");
@@ -2745,9 +2745,12 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_string(response).await;
-        assert!(body.contains("Not polled:"), "{body}");
-        assert!(body.contains("no public tracking API"), "{body}");
-        assert!(body.contains("email only"), "{body}");
+        assert!(
+            body.contains("Not polled: no public tracking API"),
+            "{body}"
+        );
+        assert!(body.contains("behind bot protection"), "{body}");
+        assert!(body.contains("Status from email only"), "{body}");
         assert!(!body.contains("Refresh from carrier"), "{body}");
     }
 
@@ -2767,7 +2770,10 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_string(response).await;
-        assert!(body.contains("no credentials configured"), "{body}");
+        assert!(
+            body.contains("Not polled: no Royal Mail credentials configured."),
+            "{body}"
+        );
         assert!(body.contains("developer.royalmail.net"), "{body}");
         assert!(!body.contains("Refresh from carrier"), "{body}");
     }

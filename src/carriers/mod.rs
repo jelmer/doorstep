@@ -178,21 +178,21 @@ pub const CARRIERS: &[CarrierInfo] = &[
         id: "evri",
         label: "Evri",
         method: PollMethod::NotPolled {
-            reason: "no public tracking API; the consumer site is behind bot protection",
+            reason: "no public tracking API, and the consumer site is behind bot protection",
         },
     },
     CarrierInfo {
         id: "yodel",
         label: "Yodel",
         method: PollMethod::NotPolled {
-            reason: "no public tracking API; the consumer site is behind bot protection",
+            reason: "no public tracking API, and the consumer site is behind bot protection",
         },
     },
     CarrierInfo {
         id: "parcelforce",
         label: "Parcelforce",
         method: PollMethod::NotPolled {
-            reason: "no public tracking API; the consumer site is behind bot protection",
+            reason: "no public tracking API, and the consumer site is behind bot protection",
         },
     },
 ];
