@@ -417,6 +417,19 @@ impl StatusUpdate {
     }
 }
 
+/// Stamp `lastPolledAt` on a parcel's JSON without touching anything
+/// else, returning the new document. Used when a poll succeeded but
+/// had nothing new to say -- so the detail view can still show when
+/// we last checked, rather than leaving the field blank forever.
+pub fn stamp_polled(parcel: &Parcel, now: DateTime<Utc>) -> Value {
+    let mut obj = match parcel.raw.clone() {
+        Value::Object(obj) => obj,
+        _ => Map::new(),
+    };
+    obj.insert("lastPolledAt".into(), Value::String(now.to_rfc3339()));
+    Value::Object(obj)
+}
+
 /// Apply a carrier update to a parcel's JSON, returning the new
 /// document. Follows mailsift's merge semantics: overlay the changed
 /// top-level fields and append one `history` entry. The original

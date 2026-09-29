@@ -12,7 +12,7 @@ use chrono::Utc;
 use tracing::{debug, info, warn};
 
 use crate::carriers::{Registry, SharedRegistry};
-use crate::parcel::{Parcel, apply_update};
+use crate::parcel::{Parcel, apply_update, stamp_polled};
 use crate::store::Store;
 
 /// Pause between individual carrier requests within a round, so a
@@ -77,21 +77,29 @@ pub async fn refresh_parcel(
         carrier.track(&parcel.tracking_number).await?
     };
 
+    let now = Utc::now();
     let Some(update) = lookup else {
         debug!(
             tracking = %parcel.tracking_number,
             carrier = carrier_id,
             "carrier has no record yet"
         );
+        // The carrier answered, so this counts as a poll -- record it
+        // even though nothing changed, or the detail view will keep
+        // showing "never polled" indefinitely.
+        let document = stamp_polled(parcel, now);
+        store.write(&parcel.path, &document)?;
         return Ok(RefreshOutcome::NoRecord);
     };
 
     if !update.is_novel(parcel) {
         debug!(tracking = %parcel.tracking_number, "no change since last poll");
+        let document = stamp_polled(parcel, now);
+        store.write(&parcel.path, &document)?;
         return Ok(RefreshOutcome::Unchanged);
     }
 
-    let document = apply_update(parcel, &update, Utc::now());
+    let document = apply_update(parcel, &update, now);
     store.write(&parcel.path, &document)?;
 
     info!(
@@ -355,7 +363,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unchanged_status_leaves_the_record_untouched() {
+    async fn unchanged_status_only_stamps_last_polled() {
         let original = json!({
             "trackingNumber": "TQ1",
             "deliveryStatus": "OnItsWay",
@@ -372,8 +380,13 @@ mod tests {
             .await;
 
         assert_eq!(carrier.calls(), 1);
-        // No history entry, and no lastPolledAt: nothing was written.
-        assert_eq!(fixture.record("TQ1"), original);
+        let record = fixture.record("TQ1");
+        // No history entry was appended, but the record shows we
+        // checked -- otherwise the detail view can't distinguish a
+        // parcel we've never polled from one that hasn't moved.
+        assert!(record["lastPolledAt"].is_string());
+        assert_eq!(record["history"], original["history"]);
+        assert_eq!(record["deliveryStatus"], "OnItsWay");
     }
 
     #[tokio::test]
@@ -487,7 +500,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn carrier_reporting_no_record_yet_writes_nothing() {
+    async fn carrier_reporting_no_record_yet_stamps_last_polled() {
         let original = json!({
             "trackingNumber": "TQ1", "deliveryStatus": "Scheduled",
             "provider": {"@id": "dhl"}
@@ -501,7 +514,12 @@ mod tests {
             .await;
 
         assert_eq!(carrier.calls(), 1);
-        assert_eq!(fixture.record("TQ1"), original);
+        let record = fixture.record("TQ1");
+        // Status untouched -- the carrier had nothing to say -- but the
+        // fact that we asked is worth recording, otherwise every round
+        // looks the same as never having tried.
+        assert_eq!(record["deliveryStatus"], "Scheduled");
+        assert!(record["lastPolledAt"].is_string());
     }
 
     #[tokio::test]
