@@ -218,10 +218,13 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
         escape(&state.url("/settings")),
     ));
 
-    body.push_str(&search_form(&state, &query));
+    let carriers = state.carriers.load();
+    body.push_str(&unconfigured_carriers_banner(&state, &carriers, &current));
 
+    body.push_str(&search_form(&state, &query));
     body.push_str(&parcel_section(
         &state,
+        &carriers,
         Section {
             id: "transit",
             heading: "In transit",
@@ -234,6 +237,7 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
     ));
     body.push_str(&parcel_section(
         &state,
+        &carriers,
         Section {
             id: "delivered",
             heading: "Previously delivered",
@@ -293,7 +297,12 @@ fn search_form(state: &AppState, query: &IndexQuery) -> String {
     out
 }
 
-fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> String {
+fn parcel_table(
+    state: &AppState,
+    carriers: &Registry,
+    parcels: &[Parcel],
+    now: DateTime<Utc>,
+) -> String {
     let mut out = String::from(
         "<table>\n<thead><tr><th>Status</th><th>Parcel</th><th>Carrier</th>\
          <th>Tracking</th><th>Expected</th><th>Last update</th></tr></thead>\n<tbody>\n",
@@ -333,21 +342,85 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
         // a round trip; kept in sync with what apply_filter checks server-side.
         let display_status = parcel.display_status(now, state.stale_after_days);
         let search_haystack = row_search_haystack(parcel);
+        let carrier_cell = carrier_cell(state, carriers, parcel);
         out.push_str(&format!(
             "<tr{row_class} data-status=\"{status_value}\" data-search=\"{search}\">\
              <td>{status}</td><td><a href=\"{detail}\">{name}</a></td>\
-             <td>{carrier}</td><td class=\"mono\">{tracking_cell}</td>\
+             <td>{carrier_cell}</td><td class=\"mono\">{tracking_cell}</td>\
              {expected_cell}<td>{last}</td></tr>\n",
             status_value = display_status.as_str(),
             search = escape(&search_haystack),
             status = status_badge(display_status),
             detail = escape(&detail),
             name = escape(parcel.description.as_deref().unwrap_or("Parcel")),
-            carrier = escape(parcel.carrier_label()),
         ));
     }
     out.push_str("</tbody>\n</table>\n");
     out
+}
+
+/// A one-line banner above the index when active parcels belong to
+/// credentialed carriers we have no client for. Silent otherwise, so
+/// the case where every carrier is configured leaves the page clean.
+fn unconfigured_carriers_banner(
+    state: &AppState,
+    carriers: &Registry,
+    current: &[Parcel],
+) -> String {
+    let mut missing: Vec<&'static str> = Vec::new();
+    for parcel in current {
+        let Some(carrier_id) = parcel.carrier_id.as_deref() else {
+            continue;
+        };
+        let Some(info) = info_for(carrier_id) else {
+            continue;
+        };
+        if matches!(info.method, PollMethod::DirectApi { .. })
+            && carriers.get(carrier_id).is_none()
+            && !missing.contains(&info.label)
+        {
+            missing.push(info.label);
+        }
+    }
+    if missing.is_empty() {
+        return String::new();
+    }
+    let names = missing.join(", ");
+    format!(
+        "<p class=\"banner\">Not polling {names}: no credentials configured. \
+         <a href=\"{}\">Configure carriers</a> so status updates keep flowing.</p>\n",
+        escape(&state.url("/settings")),
+    )
+}
+
+/// Carrier column for one row: the label, plus a small hint when this
+/// carrier isn't being polled. Keeps the row compact -- the detail
+/// page's polling panel is where the full explanation lives.
+fn carrier_cell(state: &AppState, carriers: &Registry, parcel: &Parcel) -> String {
+    let label = escape(parcel.carrier_label());
+    let Some(carrier_id) = parcel.carrier_id.as_deref() else {
+        return label;
+    };
+    let Some(info) = info_for(carrier_id) else {
+        return label;
+    };
+    let registered = carriers.get(carrier_id).is_some();
+    let hint = match info.method {
+        PollMethod::DirectApi { .. } if !registered => format!(
+            " <a class=\"poll-hint needs-config\" href=\"{}\">Configure</a>",
+            escape(&state.url("/settings")),
+        ),
+        PollMethod::NotPolled { .. } => {
+            " <span class=\"poll-hint\" title=\"Status from email only\">email-only</span>"
+                .to_string()
+        }
+        PollMethod::ConsumerEndpoint if !registered => {
+            " <span class=\"poll-hint\" title=\"Carrier client failed to start\">not polled</span>"
+                .to_string()
+        }
+        _ => String::new(),
+    };
+    format!("{label}{hint}")
 }
 
 struct Section {
@@ -364,6 +437,7 @@ struct Section {
 /// found nothing.
 fn parcel_section(
     state: &AppState,
+    carriers: &Registry,
     section: Section,
     parcels: &[Parcel],
     now: DateTime<Utc>,
@@ -377,7 +451,7 @@ fn parcel_section(
     let table_hidden = if parcels.is_empty() { " hidden" } else { "" };
     out.push_str(&format!("<div data-role=\"table\"{table_hidden}>\n"));
     if !parcels.is_empty() {
-        out.push_str(&parcel_table(state, parcels, now));
+        out.push_str(&parcel_table(state, carriers, parcels, now));
     }
     out.push_str("</div>\n");
     let placeholder_hidden = if parcels.is_empty() { "" } else { " hidden" };
@@ -1547,6 +1621,11 @@ th { font-weight: 600; font-size: 0.85rem; text-transform: uppercase; opacity: 0
 .meta, .empty { opacity: 0.7; }
 .polling { font-size: 0.85rem; opacity: 0.75; margin: 0.75rem 0 0; }
 .polling a { color: inherit; }
+.poll-hint { font-size: 0.75rem; opacity: 0.7; margin-left: 0.35rem; white-space: nowrap; }
+.poll-hint.needs-config { color: #c62828; opacity: 0.9; }
+.banner { background: #ef6c0022; border-left: 3px solid #ef6c00; padding: 0.5rem 0.8rem;
+          border-radius: 0.2rem; margin: 1rem 0; font-size: 0.9rem; }
+.banner a { color: inherit; font-weight: 600; }
 .badge { display: inline-block; padding: 0.1rem 0.5rem; border-radius: 0.7rem;
          font-size: 0.8rem; white-space: nowrap; }
 .badge.delivered { background: #2e7d3222; color: #2e7d32; }
@@ -1948,6 +2027,48 @@ mod tests {
         assert!(body.contains("TQ123GB"), "{body}");
         assert!(body.contains("Out for delivery"), "{body}");
         assert!(body.contains("Royal Mail"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_banners_uncredentialed_direct_api_carriers() {
+        // Royal Mail is a DirectApi carrier; test_state has no client
+        // for it, so the row's carrier deserves a Configure link and
+        // the page a banner steering the user at /settings.
+        let tmp = populated_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("Not polling Royal Mail"), "{body}");
+        assert!(body.contains("class=\"poll-hint needs-config\""), "{body}");
+        assert!(body.contains("href=\"/settings\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_marks_unpollable_carriers_as_email_only() {
+        // Amazon has PollMethod::NotPolled, so the row shows an
+        // "email-only" hint rather than a Configure link -- there is
+        // nothing the user can wire up.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("205-2324055-4997953.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "205-2324055-4997953",
+                "deliveryStatus": "OrderInTransit",
+                "description": "Widget",
+                "provider": {"@id": "amazon-uk", "name": "Amazon"}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(body.contains("email-only"), "{body}");
+        assert!(!body.contains("Not polling Amazon"), "{body}");
     }
 
     #[tokio::test]
