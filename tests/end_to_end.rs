@@ -298,7 +298,7 @@ async fn synthesised_tracking_links_appear_for_records_without_one() {
     // The number is percent-encoded with the same character set
     // mailsift uses, so hyphens arrive as %2D.
     assert!(
-        body.contains("amazon.co.uk/progress-tracker/package/?orderId=026%2D1728891%2D1719529"),
+        body.contains("amazon.co.uk/gp/your-account/order-details?orderID=026%2D1728891%2D1719529"),
         "{body}"
     );
 

@@ -57,18 +57,16 @@ pub fn tracking_url_for(
         return None;
     }
 
-    // Amazon order numbers are the dedup key for Amazon parcels, and
-    // its tracker is per-marketplace. The order number goes in a
-    // query parameter: the path-segment form mailsift uses lands on
-    // the general orders page rather than the parcel.
-    //
-    // Amazon's own links also carry an `itemId` saying which shipment
-    // of the order this is, which we don't have -- so a multi-parcel
-    // order opens on whichever one Amazon picks.
+    // Amazon's `progress-tracker/package/?orderId=` endpoint needs a
+    // signed-in session and a `shipmentId`/`packageIndex` we don't
+    // have; without them it shows "shipment can't be found" for every
+    // order. The order-details page auth-gates cleanly instead: signed
+    // out lands on the sign-in flow, signed in lands on the actual
+    // order with its tracking info.
     if let Some(domain) = amazon_domain(carrier_id) {
         let enc = encode(tracking);
         return Some(format!(
-            "https://www.{domain}/progress-tracker/package/?orderId={enc}"
+            "https://www.{domain}/gp/your-account/order-details?orderID={enc}"
         ));
     }
 
@@ -238,11 +236,13 @@ mod tests {
     }
 
     #[test]
-    fn amazon_puts_the_order_in_a_query_parameter() {
-        // The path-segment form resolves to the general orders page.
+    fn amazon_points_at_the_order_details_page() {
+        // The progress-tracker page shows "shipment can't be found"
+        // without a signed-in session; the order-details page is the
+        // one that redirects through sign-in to the real order.
         assert_eq!(
             tracking_url_for("amazon-uk", "026-1728891-1719529", None).unwrap(),
-            "https://www.amazon.co.uk/progress-tracker/package/?orderId=026%2D1728891%2D1719529"
+            "https://www.amazon.co.uk/gp/your-account/order-details?orderID=026%2D1728891%2D1719529"
         );
     }
 
@@ -251,7 +251,7 @@ mod tests {
         assert!(
             tracking_url_for("amazon-uk", "026-1728891-1719529", None)
                 .unwrap()
-                .starts_with("https://www.amazon.co.uk/progress-tracker/package/")
+                .starts_with("https://www.amazon.co.uk/gp/your-account/order-details")
         );
         assert!(
             tracking_url_for("amazon-de", "303-1511725-5379520", None)

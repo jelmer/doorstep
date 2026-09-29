@@ -842,7 +842,8 @@ mod tests {
 
     #[test]
     fn amazon_records_get_a_synthesised_url() {
-        // No Amazon API exists, so synthesis is the only source.
+        // No Amazon API exists, so synthesis is the only source when
+        // the extractor didn't stamp a trackingUrl on the record.
         let parcel = parcel_from(json!({
             "trackingNumber": "026-1728891-1719529",
             "provider": {"@id": "amazon-uk"}
@@ -851,7 +852,7 @@ mod tests {
             parcel
                 .tracking_url()
                 .unwrap()
-                .contains("amazon.co.uk/progress-tracker")
+                .contains("amazon.co.uk/gp/your-account/order-details")
         );
     }
 
