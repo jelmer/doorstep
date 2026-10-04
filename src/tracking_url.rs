@@ -40,6 +40,14 @@ pub const KNOWN_CARRIERS: &[(&str, &str)] = &[
     ("yodel", "Yodel"),
 ];
 
+/// The label for a carrier id, when it is one we know.
+pub fn carrier_label(carrier_id: &str) -> Option<&'static str> {
+    KNOWN_CARRIERS
+        .iter()
+        .find(|(id, _)| *id == carrier_id)
+        .map(|(_, label)| *label)
+}
+
 /// Build a public tracking URL for a carrier, tracking number, and
 /// optional delivery postcode.
 ///
