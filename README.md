@@ -162,6 +162,10 @@ substring match against the tracking number, description, carrier and
 merchant, and `?status=<value>` (any `DeliveryStatus` name) to restrict
 to a single status. They combine, and either may be used alone.
 
+A `PUT` replaces whatever record is there. Send `If-None-Match: *` to
+only ever create one: if the tracking number already has a record the
+request is refused with `412 Precondition Failed` and nothing is written.
+
 The add-parcel form covers the common case: a tracking number, and
 optionally a carrier from the dropdown, a description, and an initial
 status. Anything more elaborate (a delivery postcode for a DPD parcel,

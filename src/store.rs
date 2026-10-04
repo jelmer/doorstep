@@ -93,6 +93,28 @@ impl Store {
         })
     }
 
+    /// Save a parcel document only if there is no record under that
+    /// tracking number yet, returning whether it was written.
+    ///
+    /// The check and the write are a single step: the new file is
+    /// hard-linked into place, which fails when the name is taken.
+    /// mailsift files into the same directory while we run, so looking
+    /// first and saving second could replace a record it had only just
+    /// created.
+    pub fn create(&self, tracking_number: &str, document: &Value) -> Result<bool> {
+        let path = self.path_for(tracking_number)?;
+        let tmp = self.write_temp(&path, document)?;
+        let linked = fs::hard_link(&tmp, &path);
+        fs::remove_file(&tmp).with_context(|| format!("removing {}", tmp.display()))?;
+        match linked {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => {
+                Err(e).with_context(|| format!("linking {} to {}", tmp.display(), path.display()))
+            }
+        }
+    }
+
     /// Remove a parcel file, returning whether one was actually there.
     pub fn delete(&self, tracking_number: &str) -> Result<bool> {
         let path = self.path_for(tracking_number)?;
@@ -107,6 +129,15 @@ impl Store {
     /// temporary file and rename over the target, so a reader (mailsift
     /// or our own web handlers) never sees a half-written record.
     pub fn write(&self, path: &Path, document: &Value) -> Result<()> {
+        let tmp = self.write_temp(path, document)?;
+        fs::rename(&tmp, path)
+            .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
+        Ok(())
+    }
+
+    /// Write a parcel document to a temporary file next to its target,
+    /// returning where it went.
+    fn write_temp(&self, path: &Path, document: &Value) -> Result<PathBuf> {
         let body = serde_json::to_vec_pretty(document).context("serialising parcel")?;
         let parent = path
             .parent()
@@ -124,11 +155,7 @@ impl Store {
             .with_context(|| format!("writing {}", tmp.display()))?;
         file.sync_all()
             .with_context(|| format!("syncing {}", tmp.display()))?;
-        drop(file);
-
-        fs::rename(&tmp, path)
-            .with_context(|| format!("renaming {} to {}", tmp.display(), path.display()))?;
-        Ok(())
+        Ok(tmp)
     }
 
     /// Whether a tracking number is safe to use as a filename: same
@@ -246,6 +273,51 @@ mod tests {
             .filter(|n| n.ends_with(".tmp"))
             .collect();
         assert_eq!(leftovers, Vec::<String>::new());
+    }
+
+    fn file_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn create_writes_a_new_record() {
+        let (tmp, store) = store_with(&[]);
+        assert!(
+            store
+                .create("NEW1", &json!({"trackingNumber": "NEW1"}))
+                .unwrap()
+        );
+        assert_eq!(store.load("NEW1").unwrap().unwrap().tracking_number, "NEW1");
+        assert_eq!(file_names(tmp.path()), vec!["NEW1.json".to_string()]);
+    }
+
+    #[test]
+    fn create_leaves_an_existing_record_alone() {
+        let (tmp, store) = store_with(&[(
+            "TQ1.json",
+            json!({"trackingNumber": "TQ1", "description": "Paperback"}),
+        )]);
+        assert!(
+            !store
+                .create("TQ1", &json!({"trackingNumber": "TQ1"}))
+                .unwrap()
+        );
+        assert_eq!(
+            store.load("TQ1").unwrap().unwrap().description.as_deref(),
+            Some("Paperback")
+        );
+        assert_eq!(file_names(tmp.path()), vec!["TQ1.json".to_string()]);
+    }
+
+    #[test]
+    fn create_rejects_traversal_attempts() {
+        let (_tmp, store) = store_with(&[]);
+        assert!(store.create("../secret", &json!({})).is_err());
     }
 
     #[test]
