@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Form, Json, Router};
@@ -742,8 +742,13 @@ async fn add_submit(State(state): State<AppState>, Form(form): Form<AddParcelFor
         )
             .into_response();
     }
-    if state.store.load(&tracking).ok().flatten().is_some() {
-        return (
+    let document = build_parcel_document(&tracking, &form, Utc::now());
+    match state.store.create(&tracking, &document) {
+        Ok(true) => {
+            let location = state.url(&format!("/parcel/{tracking}"));
+            (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response()
+        }
+        Ok(false) => (
             StatusCode::CONFLICT,
             Html(page(
                 "Add parcel",
@@ -754,15 +759,7 @@ async fn add_submit(State(state): State<AppState>, Form(form): Form<AddParcelFor
                 ),
             )),
         )
-            .into_response();
-    }
-
-    let document = build_parcel_document(&tracking, &form, Utc::now());
-    match state.store.save(&tracking, &document) {
-        Ok(_) => {
-            let location = state.url(&format!("/parcel/{tracking}"));
-            (StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response()
-        }
+            .into_response(),
         Err(e) => api_internal_error("saving parcel", &tracking, e),
     }
 }
@@ -1074,14 +1071,26 @@ async fn api_parcel(State(state): State<AppState>, UrlPath(tracking): UrlPath<St
 /// Create or replace a parcel record. The URL's tracking number wins:
 /// if the body sets `trackingNumber` to something else it's rejected,
 /// and if it's absent we fill it in.
+///
+/// With `If-None-Match: *` the record is only ever created: a request
+/// for a tracking number that already has one is refused with 412
+/// rather than replacing it.
 async fn api_put_parcel(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,
+    headers: HeaderMap,
     Json(mut document): Json<Value>,
 ) -> Response {
     if !Store::is_valid_tracking_number(&tracking) {
         return api_bad_request(&format!("invalid tracking number {tracking:?}"));
     }
+    let create_only = match headers.get(header::IF_NONE_MATCH).map(|v| v.as_bytes()) {
+        None => false,
+        Some(b"*") => true,
+        // Records carry no entity tags, so there is nothing to compare
+        // any other value against.
+        Some(_) => return api_bad_request("If-None-Match only supports \"*\""),
+    };
     let obj = match document.as_object_mut() {
         Some(obj) => obj,
         None => return api_bad_request("body must be a JSON object"),
@@ -1097,6 +1106,17 @@ async fn api_put_parcel(
         None => {
             obj.insert("trackingNumber".into(), Value::String(tracking.clone()));
         }
+    }
+    if create_only {
+        return match state.store.create(&tracking, &document) {
+            Ok(true) => (StatusCode::CREATED, Json(document)).into_response(),
+            Ok(false) => (
+                StatusCode::PRECONDITION_FAILED,
+                Json(json!({ "error": "parcel already exists" })),
+            )
+                .into_response(),
+            Err(e) => api_internal_error("creating parcel", &tracking, e),
+        };
     }
     match state.store.save(&tracking, &document) {
         Ok(SaveOutcome::Created) => (StatusCode::CREATED, Json(document)).into_response(),
@@ -2368,6 +2388,58 @@ mod tests {
         assert_eq!(on_disk["deliveryStatus"], "Delivered");
         // The previous fields are gone: this is a replace, not a merge.
         assert!(on_disk.get("provider").is_none());
+    }
+
+    fn create_only_put_request(uri: &str, if_none_match: &str) -> Request<Body> {
+        let mut request = put_request(uri, json!({"deliveryStatus": "OnItsWay"}));
+        request
+            .headers_mut()
+            .insert("if-none-match", if_none_match.parse().unwrap());
+        request
+    }
+
+    #[tokio::test]
+    async fn api_put_with_if_none_match_creates_a_new_parcel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(create_only_put_request("/api/parcel/NEW1", "*"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("NEW1.json")).unwrap()).unwrap();
+        assert_eq!(
+            on_disk,
+            json!({"trackingNumber": "NEW1", "deliveryStatus": "OnItsWay"})
+        );
+    }
+
+    #[tokio::test]
+    async fn api_put_with_if_none_match_refuses_to_replace_a_parcel() {
+        let tmp = populated_dir();
+        let before = std::fs::read(tmp.path().join("TQ123GB.json")).unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(create_only_put_request("/api/parcel/TQ123GB", "*"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PRECONDITION_FAILED);
+        let parsed: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(parsed, json!({"error": "parcel already exists"}));
+        assert_eq!(
+            std::fs::read(tmp.path().join("TQ123GB.json")).unwrap(),
+            before
+        );
+    }
+
+    #[tokio::test]
+    async fn api_put_rejects_an_if_none_match_it_cannot_evaluate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(create_only_put_request("/api/parcel/NEW1", "\"abc\""))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!tmp.path().join("NEW1.json").exists());
     }
 
     #[tokio::test]
