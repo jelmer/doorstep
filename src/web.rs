@@ -781,7 +781,7 @@ fn build_parcel_document(tracking: &str, form: &AddParcelForm, now: DateTime<Utc
     if !carrier_id.is_empty() {
         let mut provider = Map::new();
         provider.insert("@id".into(), Value::String(carrier_id.to_string()));
-        if let Some(name) = carrier_label(carrier_id) {
+        if let Some(name) = crate::tracking_url::carrier_label(carrier_id) {
             provider.insert("name".into(), Value::String(name.to_string()));
         }
         obj.insert("provider".into(), Value::Object(provider));
@@ -815,13 +815,6 @@ fn build_parcel_document(tracking: &str, form: &AddParcelForm, now: DateTime<Utc
     obj.insert("history".into(), Value::Array(vec![Value::Object(entry)]));
 
     Value::Object(obj)
-}
-
-fn carrier_label(carrier_id: &str) -> Option<&'static str> {
-    crate::tracking_url::KNOWN_CARRIERS
-        .iter()
-        .find(|(id, _)| *id == carrier_id)
-        .map(|(_, label)| *label)
 }
 
 /// Render the add-parcel form. `values` prefills fields after a failed

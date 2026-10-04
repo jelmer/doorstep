@@ -335,11 +335,18 @@ impl Parcel {
     }
 
     /// What to call the carrier in the UI.
+    ///
+    /// The record's own `provider.name` wins. A record that only has
+    /// an id, as one written through the API may, gets our label for
+    /// that id, so it reads "DPD" like its neighbours and not "dpd".
     pub fn carrier_label(&self) -> &str {
-        self.carrier_name
-            .as_deref()
-            .or(self.carrier_id.as_deref())
-            .unwrap_or("Unknown carrier")
+        if let Some(name) = self.carrier_name.as_deref() {
+            return name;
+        }
+        let Some(id) = self.carrier_id.as_deref() else {
+            return "Unknown carrier";
+        };
+        crate::tracking_url::carrier_label(id).unwrap_or(id)
     }
 
     /// The schema.org `itemShipped` block, when the extractor filled
@@ -869,11 +876,23 @@ mod tests {
     }
 
     #[test]
-    fn carrier_label_falls_back_to_id_then_placeholder() {
-        let with_id = parcel_from(json!({
-            "trackingNumber": "X", "provider": {"@id": "dpd"}
+    fn carrier_label_prefers_the_name_on_the_record() {
+        let named = parcel_from(json!({
+            "trackingNumber": "X", "provider": {"@id": "dpd", "name": "DPD Local"}
         }));
-        assert_eq!(with_id.carrier_label(), "dpd");
+        assert_eq!(named.carrier_label(), "DPD Local");
+    }
+
+    #[test]
+    fn carrier_label_falls_back_to_our_label_then_id_then_placeholder() {
+        let known_id = parcel_from(json!({
+            "trackingNumber": "X", "provider": {"@id": "royal-mail"}
+        }));
+        assert_eq!(known_id.carrier_label(), "Royal Mail");
+        let unknown_id = parcel_from(json!({
+            "trackingNumber": "X", "provider": {"@id": "acme-couriers"}
+        }));
+        assert_eq!(unknown_id.carrier_label(), "acme-couriers");
         let bare = parcel_from(json!({"trackingNumber": "X"}));
         assert_eq!(bare.carrier_label(), "Unknown carrier");
     }
