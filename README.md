@@ -157,6 +157,11 @@ delivery is history, not uncertainty.
 | DELETE | `/api/parcel/<tracking>` | Remove the record |
 | POST | `/api/parcel/<tracking>/refresh` | Poll the carrier now instead of waiting for the next round |
 
+A parcel in `/api/parcels` that is waiting at a locker or parcel shop
+has a `pickup` object with its `location`, collection `code`,
+`available_from` and `available_through`, each of which may be null.
+`pickup` itself is null for a parcel that is not waiting to be collected.
+
 Both `/` and `/api/parcels` accept `?q=<text>` for a case-insensitive
 substring match against the tracking number, description, carrier and
 merchant, and `?status=<value>` (any `DeliveryStatus` name) to restrict

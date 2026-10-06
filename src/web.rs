@@ -897,6 +897,17 @@ struct ParcelSummary {
     overdue: bool,
     delivered_at: Option<String>,
     last_polled: Option<String>,
+    /// Set while the parcel is waiting at a pickup point.
+    pickup: Option<PickupSummary>,
+}
+
+/// Where and until when a parcel can be collected, for the API views.
+#[derive(Serialize)]
+struct PickupSummary {
+    location: Option<String>,
+    code: Option<String>,
+    available_from: Option<String>,
+    available_through: Option<String>,
 }
 
 impl ParcelSummary {
@@ -912,6 +923,12 @@ impl ParcelSummary {
             overdue: parcel.is_overdue(now),
             delivered_at: parcel.delivered_at.map(|t| t.to_rfc3339()),
             last_polled: parcel.last_polled.map(|t| t.to_rfc3339()),
+            pickup: parcel.pickup().map(|event| PickupSummary {
+                location: event.location.clone(),
+                code: event.pickup_code.clone(),
+                available_from: event.pickup_available_from.map(|t| t.to_rfc3339()),
+                available_through: event.pickup_available_through.map(|t| t.to_rfc3339()),
+            }),
         }
     }
 }
@@ -2046,6 +2063,63 @@ mod tests {
             .unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
         assert_eq!(parsed["current"][0]["overdue"], true);
+    }
+
+    #[tokio::test]
+    async fn api_parcels_reports_pickup_info_from_the_latest_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("3SXYZ.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "3SXYZ",
+                "deliveryStatus": "OutForDelivery",
+                "history": [{
+                    "seen_at": "2026-08-04T09:15:00Z",
+                    "deliveryStatus": "OutForDelivery",
+                    "@type": "DeliveryEvent",
+                    "location": "Bruna Amsterdam CS",
+                    "accessCode": "O3SXYZ",
+                    "availableThrough": "2026-08-11T22:00:00Z",
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("PLAIN1.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "PLAIN1",
+                "deliveryStatus": "OnItsWay",
+                "history": [{
+                    "seen_at": "2026-08-03T09:15:00Z",
+                    "deliveryStatus": "OnItsWay",
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/parcels")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(parsed["current"][0]["tracking_number"], "3SXYZ");
+        assert_eq!(
+            parsed["current"][0]["pickup"],
+            json!({
+                "location": "Bruna Amsterdam CS",
+                "code": "O3SXYZ",
+                "available_from": null,
+                "available_through": "2026-08-11T22:00:00+00:00",
+            })
+        );
+        assert_eq!(parsed["current"][1]["tracking_number"], "PLAIN1");
+        assert_eq!(parsed["current"][1]["pickup"], serde_json::Value::Null);
     }
 
     #[tokio::test]
