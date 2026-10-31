@@ -152,9 +152,9 @@ pub struct Config {
     pub source: PathBuf,
 }
 
-/// User-scoped defaults. Currently just the default delivery postcode
-/// used to prefill the add-parcel form; DPD lookups need a postcode
-/// and typing it every time is tedious.
+/// User-scoped defaults. Currently just the default delivery postcode,
+/// which prefills the add-parcel form and is used for carrier lookups
+/// (DPD) on records that don't carry a postcode of their own.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UserConfig {

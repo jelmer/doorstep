@@ -67,8 +67,16 @@ async fn main() -> Result<()> {
         }
     }
 
+    let default_postcode = config
+        .user
+        .postcode
+        .as_ref()
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty());
+
     if args.poll_once {
         Poller::new(store, carriers, config.poll_interval())
+            .with_default_postcode(default_postcode)
             .poll_round()
             .await;
         return Ok(());
@@ -80,12 +88,7 @@ async fn main() -> Result<()> {
         base_path: web::normalise_base_path(&config.base_path),
         retain_days: config.retain_days,
         stale_after_days: config.stale_after_days,
-        default_postcode: config
-            .user
-            .postcode
-            .as_ref()
-            .map(|p| p.trim().to_string())
-            .filter(|p| !p.is_empty()),
+        default_postcode: default_postcode.clone(),
         poll_interval: config.poll_interval(),
         config: Some(Arc::new(std::sync::Mutex::new(config.clone()))),
     };
@@ -96,7 +99,8 @@ async fn main() -> Result<()> {
         return web::serve(&listen, state, socket_mode).await;
     }
 
-    let poller = Poller::new(store, carriers, config.poll_interval());
+    let poller = Poller::new(store, carriers, config.poll_interval())
+        .with_default_postcode(default_postcode);
     // Both tasks stop on ctrl-c; whichever returns first ends the
     // process, and the other is dropped with it.
     tokio::select! {

@@ -79,8 +79,9 @@ unauthenticated. mailroom uses it, and the field names were
 recovered from their site's JavaScript rather than from any
 specification. There is no contract, no versioning promise and no
 SLA, so it may break or change shape without notice. It also needs a
-`deliveryPostalCode` on the parcel record, because DPD keys lookups
-on parcel number plus postcode.
+postcode, because DPD keys lookups on parcel number plus postcode:
+the record's `deliveryPostalCode` if it has one, otherwise
+`[user] postcode` from the config.
 
 Because DPD's status vocabulary is unpublished, unrecognised event
 wording maps to an unknown status, which leaves the record's
