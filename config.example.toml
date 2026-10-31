@@ -46,9 +46,10 @@ stale_after_days = 365
 # place; this only controls the destination for newly saved secrets.
 # secrets_dir = "/etc/mailroom/secrets"
 
-# Your own defaults, used to prefill the Add-a-parcel form. Currently
-# just a postcode: carriers like DPD key their lookups on parcel
-# number plus postcode, and typing it every time is tedious.
+# Your own defaults. Currently just a postcode: carriers like DPD key
+# their lookups on parcel number plus postcode. It prefills the
+# Add-a-parcel form and is used to poll parcels whose record has no
+# postcode of its own.
 # [user]
 # postcode = "CB1 2AB"
 
@@ -92,5 +93,5 @@ stale_after_days = 365
 # whose provider matches. Both are undocumented and may break without
 # notice. DPD keys lookups on parcel number plus postcode; PostNL on
 # barcode plus postcode with the country assumed to be NL. Either way,
-# the parcel record must carry a `deliveryPostalCode` for the lookup
-# to work.
+# the lookup uses the record's `deliveryPostalCode`, falling back on
+# `[user] postcode`.

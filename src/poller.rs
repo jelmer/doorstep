@@ -32,7 +32,8 @@ pub enum RefreshOutcome {
     NoCarrier,
     /// A carrier client for this id isn't configured.
     CarrierNotConfigured,
-    /// The carrier needs a delivery postcode and the record has none.
+    /// The carrier needs a delivery postcode and neither the record nor
+    /// the configuration supplies one.
     PostcodeRequired,
 }
 
@@ -41,10 +42,15 @@ pub enum RefreshOutcome {
 /// Shared between the periodic poller and the manual refresh in the
 /// web UI, so the two follow identical rules for skipping, retrying and
 /// history-appending.
+///
+/// `default_postcode` is used for carriers that need a postcode when the
+/// record doesn't carry one. Most parcels go to the user's own address,
+/// and a wrong guess just gets "no record" back from the carrier.
 pub async fn refresh_parcel(
     store: &Store,
     carriers: &Registry,
     parcel: &Parcel,
+    default_postcode: Option<&str>,
 ) -> anyhow::Result<RefreshOutcome> {
     let Some(carrier_id) = parcel.carrier_id.as_deref() else {
         debug!(tracking = %parcel.tracking_number, "no carrier id; skipping");
@@ -62,11 +68,11 @@ pub async fn refresh_parcel(
     // Carriers like DPD key their lookup on the delivery postcode
     // as well as the tracking number. Without one we can't ask.
     let lookup = if carrier.needs_postcode() {
-        let Some(postcode) = parcel.postcode.as_deref() else {
+        let Some(postcode) = parcel.postcode.as_deref().or(default_postcode) else {
             debug!(
                 tracking = %parcel.tracking_number,
                 carrier = carrier_id,
-                "carrier needs a delivery postcode; record has none"
+                "carrier needs a delivery postcode; record has none and no default is set"
             );
             return Ok(RefreshOutcome::PostcodeRequired);
         };
@@ -107,6 +113,7 @@ pub struct Poller {
     store: Arc<Store>,
     carriers: SharedRegistry,
     interval: Duration,
+    default_postcode: Option<String>,
 }
 
 impl Poller {
@@ -115,7 +122,14 @@ impl Poller {
             store,
             carriers,
             interval,
+            default_postcode: None,
         }
+    }
+
+    /// Postcode to try for records that lack one; see [`refresh_parcel`].
+    pub fn with_default_postcode(mut self, postcode: Option<String>) -> Self {
+        self.default_postcode = postcode;
+        self
     }
 
     /// Poll forever. Returns when the process is asked to stop.
@@ -161,7 +175,14 @@ impl Poller {
         let carriers = self.carriers.load();
         let mut updated = 0usize;
         for parcel in &active {
-            match refresh_parcel(&self.store, &carriers, parcel).await {
+            match refresh_parcel(
+                &self.store,
+                &carriers,
+                parcel,
+                self.default_postcode.as_deref(),
+            )
+            .await
+            {
                 Ok(RefreshOutcome::Updated) => updated += 1,
                 Ok(_) => {}
                 Err(e) => warn!(
@@ -546,6 +567,54 @@ mod tests {
 
         assert_eq!(carrier.calls(), 0, "must not call without a postcode");
         assert_eq!(fixture.record("DPD1")["deliveryStatus"], "OnItsWay");
+    }
+
+    #[tokio::test]
+    async fn the_default_postcode_fills_in_for_records_without_one() {
+        let fixture = Fixture::with(&[(
+            "DPD1",
+            json!({"trackingNumber": "DPD1", "deliveryStatus": "OnItsWay",
+                   "provider": {"@id": "dpd"}}),
+        )]);
+        let carrier =
+            StubCarrier::needing_postcode("dpd", Some(update(DeliveryStatus::Delivered, "dpd")));
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .with_default_postcode(Some("NW1 1AA".to_string()))
+            .poll_round()
+            .await;
+
+        assert_eq!(carrier.calls(), 1);
+        assert_eq!(
+            carrier.seen_postcode.lock().unwrap().as_deref(),
+            Some("NW1 1AA")
+        );
+        assert_eq!(fixture.record("DPD1")["deliveryStatus"], "Delivered");
+    }
+
+    #[tokio::test]
+    async fn the_record_postcode_beats_the_default() {
+        let fixture = Fixture::with(&[(
+            "DPD1",
+            json!({
+                "trackingNumber": "DPD1", "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "dpd"}, "deliveryPostalCode": "CB1 2AB"
+            }),
+        )]);
+        let carrier =
+            StubCarrier::needing_postcode("dpd", Some(update(DeliveryStatus::Delivered, "dpd")));
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .with_default_postcode(Some("NW1 1AA".to_string()))
+            .poll_round()
+            .await;
+
+        assert_eq!(
+            carrier.seen_postcode.lock().unwrap().as_deref(),
+            Some("CB1 2AB")
+        );
     }
 
     #[tokio::test]

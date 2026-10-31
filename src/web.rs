@@ -42,8 +42,9 @@ pub struct AppState {
     pub retain_days: i64,
     /// After how long without news a parcel's status stops being shown.
     pub stale_after_days: i64,
-    /// Default postcode used to prefill the add-parcel form. Comes from
-    /// `[user] postcode` in the config; None when unset.
+    /// `[user] postcode` from the config; None when unset. Prefills the
+    /// add-parcel form and stands in for a missing delivery postcode when
+    /// refreshing a parcel.
     pub default_postcode: Option<String>,
     /// Gap between poll rounds, shown on the detail view so a parcel's
     /// staleness is legible. One global interval covers every carrier.
@@ -1166,7 +1167,14 @@ async fn api_refresh_parcel(
         Err(e) => return api_internal_error("loading parcel", &tracking, e),
     };
     let carriers = state.carriers.load();
-    let outcome = match refresh_parcel(&state.store, &carriers, &parcel).await {
+    let outcome = match refresh_parcel(
+        &state.store,
+        &carriers,
+        &parcel,
+        state.default_postcode.as_deref(),
+    )
+    .await
+    {
         Ok(outcome) => outcome,
         Err(e) => return api_internal_error("refreshing parcel", &tracking, e),
     };
@@ -1204,7 +1212,14 @@ async fn refresh_form(
         Err(e) => return internal_error("loading parcel", e),
     };
     let carriers = state.carriers.load();
-    if let Err(e) = refresh_parcel(&state.store, &carriers, &parcel).await {
+    if let Err(e) = refresh_parcel(
+        &state.store,
+        &carriers,
+        &parcel,
+        state.default_postcode.as_deref(),
+    )
+    .await
+    {
         return internal_error("refreshing parcel", e);
     }
     let target = state.url(&format!("/parcel/{}", parcel.tracking_number));
