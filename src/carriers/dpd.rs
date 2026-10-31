@@ -1,11 +1,22 @@
 //! DPD UK, via the backend behind their consumer tracking site.
 //!
-//! `GET https://apis.track.dpd.co.uk/v1/parcels/{code}/parcelevents`,
-//! which needs no authentication. This is NOT a documented API: DPD
-//! publish no tracking API, and the field names here were recovered
-//! from their site's JavaScript bundle. It carries no contract, no
-//! versioning promise and no SLA, so expect it to break without
-//! warning.
+//! Two unauthenticated calls against `https://apis.track.dpd.co.uk/v1`:
+//!
+//! - `GET /reference?referenceNumber={number}&postcode={postcode}&origin=PRTK`
+//!   resolves a tracking number to DPD's internal parcel code,
+//!   `<number>*<5 digits>`. The suffix is assigned by DPD.
+//!
+//!   The postcode is optional for DPD but not for us: DPD reuse parcel
+//!   numbers, and without a postcode the lookup returns the most recent
+//!   parcel with that number, which is often someone else's. With one
+//!   it returns the parcel that went to that address, or 404.
+//! - `GET /parcels/{code}/parcelevents` returns the event history,
+//!   newest first.
+//!
+//! This is NOT a documented API: DPD publish no tracking API, and the
+//! endpoints and field names here were recovered from their site's
+//! JavaScript bundle. It carries no contract, no versioning promise and
+//! no SLA, so expect it to break without warning.
 //!
 //! Because the status vocabulary is unpublished, we map event text
 //! rather than a status code, and deliberately return
@@ -13,21 +24,17 @@
 //! unrecognised status leaves the record's mail-derived status alone,
 //! which is the safe direction to fail in: better a stale status than
 //! a confidently wrong one.
-//!
-//! The parcel code is `<parcel number>*<first five postcode
-//! characters>`, so a bare tracking number is not enough. Extractors
-//! that know the delivery postcode should put it on the record as
-//! `deliveryPostalCode`; without one we cannot query DPD at all.
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 
 use super::{Carrier, build_client, truncate};
 use crate::parcel::{DeliveryStatus, StatusUpdate};
 
-const API_BASE: &str = "https://apis.track.dpd.co.uk/v1/parcels";
+const API_BASE: &str = "https://apis.track.dpd.co.uk/v1";
 
 pub struct Dpd {
     client: Client,
@@ -50,28 +57,65 @@ impl Dpd {
         })
     }
 
-    /// Build the `<parcel>*<postcode>` code DPD's endpoint expects.
-    ///
-    /// The postcode part is the first five alphanumeric characters of
-    /// the delivery postcode, uppercased and unspaced.
-    fn parcel_code(tracking_number: &str, postcode: &str) -> Result<String> {
-        let parcel: String = tracking_number
-            .chars()
-            .filter(char::is_ascii_digit)
+    /// GET a DPD endpoint, treating 404 as "nothing there".
+    async fn get<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        query: &[(&str, &str)],
+    ) -> Result<Option<T>> {
+        let url = format!("{}{path}", self.api_base);
+        let response = self
+            .client
+            .get(&url)
+            .query(query)
+            .header(reqwest::header::ACCEPT, "application/json")
+            .send()
+            .await
+            .with_context(|| format!("GET {url}"))?;
+
+        let status = response.status();
+        let body = response.text().await.context("reading DPD response")?;
+        if status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            bail!(
+                "DPD tracking failed with {status}: {}",
+                truncate(&body, 200)
+            );
+        }
+        serde_json::from_str(&body)
+            .map(Some)
+            .with_context(|| format!("parsing DPD response: {}", truncate(&body, 200)))
+    }
+
+    /// Look up the `<number>*<suffix>` code DPD keys its parcels on.
+    async fn parcel_code(&self, parcel_number: &str, postcode: &str) -> Result<Option<String>> {
+        let Some(found) = self
+            .get::<ReferenceResponse>(
+                "/reference",
+                &[
+                    ("referenceNumber", parcel_number),
+                    ("postcode", postcode),
+                    ("origin", "PRTK"),
+                ],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        // A reference can be an order number covering several parcels;
+        // only the one with our parcel number will do.
+        let mut codes: Vec<String> = found
+            .data
+            .into_iter()
+            .map(|r| r.parcel_code)
+            .filter(|code| code.split('*').next() == Some(parcel_number))
             .collect();
-        if parcel.is_empty() {
-            bail!("DPD tracking number {tracking_number:?} has no digits");
+        if codes.len() > 1 {
+            bail!("DPD has several parcels numbered {parcel_number} for {postcode}: {codes:?}");
         }
-        let postcode_part: String = postcode
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric())
-            .take(5)
-            .collect::<String>()
-            .to_ascii_uppercase();
-        if postcode_part.is_empty() {
-            bail!("DPD lookup needs a delivery postcode");
-        }
-        Ok(format!("{parcel}*{postcode_part}"))
+        Ok(codes.pop())
     }
 }
 
@@ -82,11 +126,11 @@ impl Carrier for Dpd {
     }
 
     async fn track(&self, tracking_number: &str) -> Result<Option<StatusUpdate>> {
-        // DPD is keyed on parcel number plus postcode; the plain
-        // Carrier interface has no postcode, so this path can't serve
-        // it. `track_with_postcode` is what the poller calls.
+        // See the module docs: without a postcode the lookup can match
+        // someone else's parcel. `track_with_postcode` is what the
+        // poller calls.
         let _ = tracking_number;
-        bail!("DPD lookups require a delivery postcode; set deliveryPostalCode on the record")
+        bail!("DPD lookups require a delivery postcode")
     }
 
     fn needs_postcode(&self) -> bool {
@@ -98,33 +142,43 @@ impl Carrier for Dpd {
         tracking_number: &str,
         postcode: &str,
     ) -> Result<Option<StatusUpdate>> {
-        let code = Self::parcel_code(tracking_number, postcode)?;
-        let url = format!("{}/{code}/parcelevents", self.api_base);
-
-        let response = self
-            .client
-            .get(&url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .await
-            .with_context(|| format!("GET {url}"))?;
-
-        let status = response.status();
-        let body = response.text().await.context("reading DPD response")?;
-        if !status.is_success() {
-            bail!(
-                "DPD tracking failed with {status}: {}",
-                truncate(&body, 200)
-            );
+        let parcel_number: String = tracking_number
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        if parcel_number.is_empty() {
+            bail!("DPD tracking number {tracking_number:?} has no digits");
         }
-
-        let parsed: EventsResponse = serde_json::from_str(&body)
-            .with_context(|| format!("parsing DPD response: {}", truncate(&body, 200)))?;
-
-        // An unknown parcel comes back as an empty array rather than a
-        // 404, so this is "no record yet", not a failure.
-        Ok(update_from_events(&parsed.data))
+        let postcode: String = postcode
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_uppercase();
+        if postcode.is_empty() {
+            bail!("DPD lookup needs a delivery postcode");
+        }
+        let Some(code) = self.parcel_code(&parcel_number, &postcode).await? else {
+            return Ok(None);
+        };
+        let events = self
+            .get::<EventsResponse>(&format!("/parcels/{code}/parcelevents"), &[])
+            .await?
+            .map(|r| r.data)
+            .unwrap_or_default();
+        Ok(update_from_events(&events))
     }
+}
+
+#[derive(Deserialize)]
+struct ReferenceResponse {
+    #[serde(default)]
+    data: Vec<Reference>,
+}
+
+#[derive(Deserialize)]
+struct Reference {
+    #[serde(rename = "parcelCode")]
+    parcel_code: String,
 }
 
 #[derive(Deserialize)]
@@ -144,16 +198,20 @@ struct ParcelEvent {
 }
 
 /// Turn the event list into an update, keyed off the most recent
-/// event. DPD returns events oldest-first.
+/// event. DPD returns events newest-first.
 fn update_from_events(events: &[ParcelEvent]) -> Option<StatusUpdate> {
-    let latest = events.last()?;
+    let latest = events.first()?;
     let text = latest.event_text.as_deref().unwrap_or_default();
     let status = map_event_text(text);
     let timestamp = latest.event_date.as_deref().and_then(parse_timestamp);
 
     Some(StatusUpdate {
         status,
-        description: latest.event_text.clone(),
+        description: latest
+            .event_text
+            .as_deref()
+            .map(str::trim)
+            .map(String::from),
         location: latest.event_location.clone(),
         // The consumer endpoint returns events only; the estimated
         // delivery date lives on a different endpoint we don't call.
@@ -168,42 +226,63 @@ fn update_from_events(events: &[ParcelEvent]) -> Option<StatusUpdate> {
     })
 }
 
+/// DPD's event wording, matched as lowercase substrings. First match
+/// wins, so the order matters: "will now be delivered" has to be seen
+/// before "has been delivered" could be, and "collected from your DPD
+/// Pickup" (the recipient picked it up) before the generic "collected"
+/// (DPD picked it up from the sender).
+const EVENT_PHRASES: &[(&str, DeliveryStatus)] = &[
+    ("not delivered", DeliveryStatus::Problem),
+    ("unable to deliver", DeliveryStatus::Problem),
+    ("refused", DeliveryStatus::Problem),
+    ("we missed you", DeliveryStatus::Problem),
+    ("return to sender", DeliveryStatus::Returned),
+    ("returned", DeliveryStatus::Returned),
+    ("will now be delivered", DeliveryStatus::Scheduled),
+    ("has been delivered", DeliveryStatus::Delivered),
+    ("waiting for you at home", DeliveryStatus::Delivered),
+    ("collected from your dpd pickup", DeliveryStatus::Delivered),
+    ("signed for", DeliveryStatus::Delivered),
+    // Waiting at a Pickup Shop or locker; PostNL's equivalent phase
+    // maps the same way.
+    ("ready for you to collect", DeliveryStatus::OutForDelivery),
+    (
+        "dropped off at a dpd pickup",
+        DeliveryStatus::OutForDelivery,
+    ),
+    ("will be with you today", DeliveryStatus::OutForDelivery),
+    (
+        "on the vehicle for delivery",
+        DeliveryStatus::OutForDelivery,
+    ),
+    ("out for delivery", DeliveryStatus::OutForDelivery),
+    ("with your driver", DeliveryStatus::OutForDelivery),
+    ("received your order details", DeliveryStatus::Scheduled),
+    ("we have your parcel details", DeliveryStatus::Scheduled),
+    ("notified", DeliveryStatus::Scheduled),
+    ("on its way", DeliveryStatus::OnItsWay),
+    ("at our depot", DeliveryStatus::OnItsWay),
+    ("delay", DeliveryStatus::OnItsWay),
+    ("in transit", DeliveryStatus::OnItsWay),
+    ("collected", DeliveryStatus::OnItsWay),
+    ("sorted", DeliveryStatus::OnItsWay),
+];
+
 /// Map DPD's event wording onto our status vocabulary.
 ///
-/// DPD publish no status codes, so this matches on the free text their
-/// site shows. Unrecognised wording maps to `Unknown` on purpose,
-/// which the merge layer treats as "no change" rather than overwriting
-/// a known status.
+/// Unrecognised wording maps to `Unknown` on purpose, which the merge
+/// layer treats as "no change" rather than overwriting a known status.
 fn map_event_text(text: &str) -> DeliveryStatus {
     let t = text.to_ascii_lowercase();
-    // Order matters: "out for delivery" also contains "delivery", and
-    // a failed delivery mentions "delivered".
-    if t.contains("not delivered") || t.contains("unable to deliver") || t.contains("refused") {
-        DeliveryStatus::Problem
-    } else if t.contains("returned") || t.contains("return to sender") {
-        DeliveryStatus::Returned
-    } else if t.contains("delivered") || t.contains("signed for") {
-        DeliveryStatus::Delivered
-    } else if t.contains("out for delivery")
-        || t.contains("with your driver")
-        || t.contains("on board for delivery")
-    {
-        DeliveryStatus::OutForDelivery
-    } else if t.contains("collected")
-        || t.contains("in transit")
-        || t.contains("at delivery depot")
-        || t.contains("sorted")
-        || t.contains("received")
-    {
-        DeliveryStatus::OnItsWay
-    } else if t.contains("notified") || t.contains("we have your parcel details") {
-        DeliveryStatus::Scheduled
-    } else {
-        DeliveryStatus::Unknown
-    }
+    EVENT_PHRASES
+        .iter()
+        .find(|(phrase, _)| t.contains(phrase))
+        .map_or(DeliveryStatus::Unknown, |&(_, status)| status)
 }
 
 /// DPD's `eventDate` is an unzoned local timestamp.
+// TODO: interpret it as Europe/London rather than UTC; during BST the
+// result is an hour late.
 fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
         return Some(dt.with_timezone(&Utc));
@@ -221,57 +300,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parcel_code_combines_number_and_postcode() {
-        assert_eq!(
-            Dpd::parcel_code("15500806388448", "CB1 2AB").unwrap(),
-            "15500806388448*CB12A"
-        );
-        // Lowercase and spacing are normalised away.
-        assert_eq!(
-            Dpd::parcel_code("15500806388448", "cb1  2ab").unwrap(),
-            "15500806388448*CB12A"
-        );
-    }
-
-    #[test]
-    fn parcel_code_strips_non_digits_from_tracking_number() {
-        assert_eq!(
-            Dpd::parcel_code("1550-0806-388448", "CB12AB").unwrap(),
-            "15500806388448*CB12A"
-        );
-    }
-
-    #[test]
-    fn parcel_code_requires_both_parts() {
-        assert!(Dpd::parcel_code("ABCDEF", "CB12AB").is_err());
-        assert!(Dpd::parcel_code("15500806388448", "").is_err());
-    }
-
-    #[test]
     fn event_text_mapping() {
-        assert_eq!(
-            map_event_text("Parcel delivered"),
-            DeliveryStatus::Delivered
-        );
-        assert_eq!(
-            map_event_text("Out for delivery"),
-            DeliveryStatus::OutForDelivery
-        );
-        assert_eq!(map_event_text("In transit"), DeliveryStatus::OnItsWay);
-        assert_eq!(
-            map_event_text("Collected from sender"),
-            DeliveryStatus::OnItsWay
-        );
-        assert_eq!(
-            map_event_text("Returned to sender"),
-            DeliveryStatus::Returned
-        );
+        // Wording as seen on real parcels.
+        for (text, status) in [
+            (
+                "We've received your order details, but have not yet received your parcel",
+                DeliveryStatus::Scheduled,
+            ),
+            (
+                "As requested, your parcel will now be delivered on Fri 25 September 2026 at 11:00",
+                DeliveryStatus::Scheduled,
+            ),
+            (
+                "We have your parcel and it's on its way to our depot",
+                DeliveryStatus::OnItsWay,
+            ),
+            ("Your parcel is at our depot", DeliveryStatus::OnItsWay),
+            (
+                "Your parcel has arrived at our depot",
+                DeliveryStatus::OnItsWay,
+            ),
+            ("There's a delay with your parcel", DeliveryStatus::OnItsWay),
+            (
+                "Your parcel is on its way to your DPD Pickup Shop",
+                DeliveryStatus::OnItsWay,
+            ),
+            (
+                "Your parcel will be with you today ",
+                DeliveryStatus::OutForDelivery,
+            ),
+            (
+                "The parcel is on the vehicle for delivery",
+                DeliveryStatus::OutForDelivery,
+            ),
+            (
+                "Your parcel is ready for you to collect at your DPD Pickup Shop",
+                DeliveryStatus::OutForDelivery,
+            ),
+            (
+                "Your parcel has been dropped off at a DPD Pickup Locker",
+                DeliveryStatus::OutForDelivery,
+            ),
+            ("Your parcel has been delivered", DeliveryStatus::Delivered),
+            ("The parcel has been delivered", DeliveryStatus::Delivered),
+            (
+                "Your parcel is waiting for you at home (left in safe place)",
+                DeliveryStatus::Delivered,
+            ),
+            (
+                "Your parcel has been collected from your DPD Pickup Shop",
+                DeliveryStatus::Delivered,
+            ),
+            (
+                "We missed you. Your driver won't be back today but you can still rearrange your delivery.",
+                DeliveryStatus::Problem,
+            ),
+        ] {
+            assert_eq!(map_event_text(text), status, "{text:?}");
+        }
     }
 
     #[test]
     fn failed_delivery_is_a_problem_not_a_delivery() {
         // "Not delivered" contains "delivered"; the ordering in
-        // map_event_text has to catch that.
+        // EVENT_PHRASES has to catch that.
         assert_eq!(
             map_event_text("Not delivered - customer not in"),
             DeliveryStatus::Problem
@@ -299,29 +391,34 @@ mod tests {
     }
 
     #[test]
-    fn latest_event_wins() {
+    fn newest_event_wins() {
         let update = events(
             r#"{"data":[
-                {"eventDate":"2026-08-27T09:00:00","eventText":"Collected from sender","eventLocation":"Hinckley"},
-                {"eventDate":"2026-08-28T14:22:00","eventText":"Parcel delivered","eventLocation":"Cambridge"}
+                {"eventDate":"2026-10-01 12:34:00","eventText":"Your parcel has been delivered","eventLocation":"DPD"},
+                {"eventDate":"2026-10-01 11:19:00","eventText":"Your parcel will be with you today ","eventLocation":"DPD"},
+                {"eventDate":"2026-09-28 15:44:00","eventText":"We've received your order details, but have not yet received your parcel","eventLocation":"Patch"}
             ]}"#,
         )
         .unwrap();
         assert_eq!(update.status, DeliveryStatus::Delivered);
-        assert_eq!(update.description.as_deref(), Some("Parcel delivered"));
-        assert_eq!(update.location.as_deref(), Some("Cambridge"));
+        assert_eq!(
+            update.description.as_deref(),
+            Some("Your parcel has been delivered")
+        );
+        assert_eq!(update.location.as_deref(), Some("DPD"));
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
-            "2026-08-28T14:22:00+00:00"
+            "2026-10-01T12:34:00+00:00"
         );
         assert_eq!(update.source, "dpd");
     }
 
     #[test]
     fn in_transit_records_no_delivery_time() {
-        let update =
-            events(r#"{"data":[{"eventDate":"2026-08-28T04:00:00","eventText":"In transit"}]}"#)
-                .unwrap();
+        let update = events(
+            r#"{"data":[{"eventDate":"2026-10-01 07:41:00","eventText":"Your parcel is at our depot"}]}"#,
+        )
+        .unwrap();
         assert_eq!(update.status, DeliveryStatus::OnItsWay);
         assert_eq!(update.delivered_at, None);
     }
@@ -345,49 +442,71 @@ mod tests {
 #[cfg(test)]
 mod http_tests {
     use super::*;
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     async fn client(server: &MockServer) -> Dpd {
-        Dpd::with_base(format!("{}/v1/parcels", server.uri())).unwrap()
+        Dpd::with_base(format!("{}/v1", server.uri())).unwrap()
+    }
+
+    async fn mount_reference(server: &MockServer, codes: &[&str]) {
+        let data: Vec<_> = codes
+            .iter()
+            .map(|c| serde_json::json!({"parcelCode": c}))
+            .collect();
+        Mock::given(method("GET"))
+            .and(path("/v1/reference"))
+            .and(query_param("referenceNumber", "15502055190328"))
+            .and(query_param("postcode", "CB12AB"))
+            .and(query_param("origin", "PRTK"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": data})),
+            )
+            .mount(server)
+            .await;
     }
 
     #[tokio::test]
-    async fn builds_the_parcel_code_into_the_path() {
+    async fn resolves_the_parcel_code_then_fetches_events() {
         let server = MockServer::start().await;
+        mount_reference(&server, &["15502055190328*21456"]).await;
         Mock::given(method("GET"))
-            .and(path("/v1/parcels/15500806388448*CB12A/parcelevents"))
+            .and(path("/v1/parcels/15502055190328*21456/parcelevents"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "data": [{"eventDate": "2026-08-28T14:22:00", "eventText": "Parcel delivered",
-                          "eventLocation": "Cambridge"}]
+                "data": [{"eventDate": "2026-10-01 12:34:00",
+                          "eventText": "Your parcel has been delivered",
+                          "eventLocation": "DPD"}]
             })))
             .expect(1)
             .mount(&server)
             .await;
 
+        // Spacing and case as people write them are tolerated.
         let update = client(&server)
             .await
-            .track_with_postcode("15500806388448", "CB1 2AB")
+            .track_with_postcode("1550 2055 190 328", "cb1 2ab")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(update.status, DeliveryStatus::Delivered);
-        assert_eq!(update.location.as_deref(), Some("Cambridge"));
     }
 
     #[tokio::test]
-    async fn empty_data_means_no_record_yet() {
-        // DPD returns 200 with an empty array for unknown parcels
-        // rather than a 404.
+    async fn an_unknown_reference_is_no_record() {
+        // DPD answers 404 with a JSON error for references it doesn't know.
         let server = MockServer::start().await;
         Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+            .and(path("/v1/reference"))
+            .respond_with(ResponseTemplate::new(404).set_body_json(serde_json::json!({
+                "error": {"statusCode": 404, "error": "Not Found",
+                          "message": "Your reference number could not be found"}
+            })))
             .mount(&server)
             .await;
         assert!(
             client(&server)
                 .await
-                .track_with_postcode("15500806388448", "CB12AB")
+                .track_with_postcode("15502055190328", "CB1 2AB")
                 .await
                 .unwrap()
                 .is_none()
@@ -395,7 +514,40 @@ mod http_tests {
     }
 
     #[tokio::test]
-    async fn malformed_parcel_code_is_rejected_by_dpd() {
+    async fn only_a_matching_parcel_code_is_used() {
+        let server = MockServer::start().await;
+        mount_reference(&server, &["15509999999999*12345"]).await;
+        assert!(
+            client(&server)
+                .await
+                .track_with_postcode("15502055190328", "CB1 2AB")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn no_events_yet_is_no_record() {
+        let server = MockServer::start().await;
+        mount_reference(&server, &["15502055190328*21456"]).await;
+        Mock::given(method("GET"))
+            .and(path("/v1/parcels/15502055190328*21456/parcelevents"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"data": []})))
+            .mount(&server)
+            .await;
+        assert!(
+            client(&server)
+                .await
+                .track_with_postcode("15502055190328", "CB1 2AB")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejected_request_is_an_error() {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .respond_with(ResponseTemplate::new(400).set_body_string("bad parcel code"))
@@ -403,21 +555,10 @@ mod http_tests {
             .await;
         let err = client(&server)
             .await
-            .track_with_postcode("15500806388448", "CB12AB")
+            .track_with_postcode("15502055190328", "CB1 2AB")
             .await
             .unwrap_err();
         assert!(err.to_string().contains("400"), "got: {err}");
-    }
-
-    #[tokio::test]
-    async fn plain_track_refuses_without_a_postcode() {
-        let server = MockServer::start().await;
-        let err = client(&server)
-            .await
-            .track("15500806388448")
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains("postcode"), "got: {err}");
     }
 
     #[tokio::test]
@@ -434,10 +575,34 @@ mod http_tests {
         assert!(
             client(&server)
                 .await
-                .track_with_postcode("15500806388448", "CB12AB")
+                .track_with_postcode("15502055190328", "CB1 2AB")
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn several_matching_parcels_are_an_error() {
+        let server = MockServer::start().await;
+        mount_reference(&server, &["15502055190328*21256", "15502055190328*21456"]).await;
+        assert!(
+            client(&server)
+                .await
+                .track_with_postcode("15502055190328", "CB1 2AB")
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn plain_track_refuses_without_a_postcode() {
+        let server = MockServer::start().await;
+        let err = client(&server)
+            .await
+            .track("15502055190328")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("postcode"), "got: {err}");
     }
 
     #[tokio::test]
