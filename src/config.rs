@@ -82,10 +82,13 @@ fn default_retain_days() -> i64 {
 }
 
 /// How long a parcel can go without news before its status stops being
-/// believable. A year is deliberately generous: it only catches
-/// records whose trail went cold entirely.
+/// believable. Most parcels arrive within a few days, and Amazon sends
+/// no delivery mail for many of its own, so a month of silence means
+/// the trail went cold.
+pub const DEFAULT_STALE_AFTER_DAYS: i64 = 30;
+
 fn default_stale_after_days() -> i64 {
-    365
+    DEFAULT_STALE_AFTER_DAYS
 }
 
 #[derive(Debug, Clone, Deserialize)]

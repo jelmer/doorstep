@@ -78,7 +78,7 @@ impl Stats {
             if let Some(m) = &parcel.merchant {
                 *by_merchant.entry(m.clone()).or_default() += 1;
             }
-            if parcel.is_active() {
+            if parcel.is_in_flight(now, stale_after_days) {
                 active += 1;
             }
             if parcel.is_overdue(now) {

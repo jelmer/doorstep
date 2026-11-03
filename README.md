@@ -30,7 +30,7 @@ round and exits, which is what you want from a systemd timer or cron.
     listen = "127.0.0.1:8080"
     poll_interval = 3600
     retain_days = 90
-    stale_after_days = 365
+    stale_after_days = 30
 
     # Or listen on a unix socket, which is what you want behind a
     # reverse proxy on the same host:
@@ -133,10 +133,11 @@ delivered parcel claiming to be in transit; that is fixed upstream,
 but records already on disk still carry the damage.
 
 A parcel with no news for `stale_after_days` is shown as `Unknown`
-rather than whatever its last email said. Carriers stop emailing once
-a parcel is done and not every delivery produces a final
-notification, so a record stuck at "out for delivery" for a year means
-the trail went cold, not that the parcel is still out. Its last known
+rather than whatever its last email said, listed with the previous
+parcels rather than as in transit, and no longer polled. Carriers stop
+emailing once a parcel is done and not every delivery produces a final
+notification, so a record stuck at "out for delivery" for a month
+means the trail went cold, not that the parcel is still out. Its last known
 status is still on the parcel's own page, along with a note saying why
 it is being discounted. Delivered parcels are never stale -- an old
 delivery is history, not uncertainty.

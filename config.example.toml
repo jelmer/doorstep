@@ -29,12 +29,12 @@ poll_interval = 3600
 retain_days = 90
 
 # After how many days without news an undelivered parcel is shown as
-# Unknown rather than whatever its last email claimed. Carriers stop
-# emailing once a parcel is done and not every delivery produces a
-# final notification, so an old record stuck at "out for delivery"
-# means the trail went cold. The stored status is still shown on the
-# parcel's own page.
-stale_after_days = 365
+# Unknown rather than whatever its last email claimed, moves out of
+# "In transit" and stops being polled. Carriers stop emailing once a
+# parcel is done and not every delivery produces a final notification,
+# so an old record stuck at "out for delivery" means the trail went
+# cold. The stored status is still shown on the parcel's own page.
+stale_after_days = 30
 
 # URL prefix when served behind a reverse proxy under a sub-path.
 # base_path = "/mailroom"

@@ -180,6 +180,8 @@ async fn polling_moves_a_parcel_from_current_to_previous() {
         mailroom::carriers::shared(registry),
         std::time::Duration::from_secs(3600),
     )
+    // The fixtures carry fixed dates; don't let them age out.
+    .with_stale_after_days(100_000)
     .poll_round()
     .await;
 
@@ -212,7 +214,9 @@ async fn a_second_poll_after_delivery_changes_nothing() {
         Arc::clone(&store),
         mailroom::carriers::shared(registry),
         std::time::Duration::from_secs(3600),
-    );
+    )
+    // The fixtures carry fixed dates; don't let them age out.
+    .with_stale_after_days(100_000);
 
     poller.poll_round().await;
     let after_first = store.load("TQ123GB").unwrap().unwrap().raw;
@@ -236,6 +240,8 @@ async fn detail_page_shows_history_with_provenance() {
         mailroom::carriers::shared(registry),
         std::time::Duration::from_secs(3600),
     )
+    // The fixtures carry fixed dates; don't let them age out.
+    .with_stale_after_days(100_000)
     .poll_round()
     .await;
 
@@ -362,7 +368,7 @@ async fn a_delivered_history_entry_moves_the_parcel_to_previous() {
 }
 
 #[tokio::test]
-async fn a_parcel_with_no_news_for_years_shows_as_unknown() {
+async fn a_parcel_with_no_news_for_years_is_no_longer_in_transit() {
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(
         tmp.path().join("QR092007784GB.json"),
@@ -376,9 +382,11 @@ async fn a_parcel_with_no_news_for_years_shows_as_unknown() {
     )
     .unwrap();
 
+    // Gone quiet, so listed with the previous parcels, not in transit.
     let (_, api) = get(tmp.path(), "/api/parcels").await;
     let parsed: Value = serde_json::from_str(&api).unwrap();
-    assert_eq!(parsed["current"][0]["status"], "Unknown");
+    assert_eq!(parsed["current"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["previous"][0]["status"], "Unknown");
 
     // The detail page explains why, rather than just saying Unknown.
     let (status, body) = get(tmp.path(), "/parcel/QR092007784GB").await;

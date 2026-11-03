@@ -257,6 +257,12 @@ impl Parcel {
         !self.effective_status().is_final()
     }
 
+    /// Parcels to list as in transit and to poll: not in a terminal
+    /// state, and not gone quiet for `stale_after_days`.
+    pub fn is_in_flight(&self, now: DateTime<Utc>, stale_after_days: i64) -> bool {
+        self.is_active() && !self.is_stale(now, stale_after_days)
+    }
+
     /// Whether the parcel has gone quiet for long enough that its
     /// stored status can no longer be trusted.
     ///
