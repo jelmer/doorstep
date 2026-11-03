@@ -106,20 +106,21 @@ pub fn normalise_base_path(raw: &str) -> String {
     s
 }
 
-/// Split parcels into those still in flight and those that have
-/// arrived. Delivered parcels older than `retain_days` drop off
-/// entirely; the JSON files stay, the dashboard just stops listing
-/// them.
+/// Split parcels into those still in flight and the rest: arrived, or
+/// gone quiet for `stale_after_days`. Those older than `retain_days`
+/// drop off entirely; the JSON files stay, the dashboard just stops
+/// listing them.
 fn partition(
     parcels: Vec<Parcel>,
     retain_days: i64,
+    stale_after_days: i64,
     now: DateTime<Utc>,
 ) -> (Vec<Parcel>, Vec<Parcel>) {
     let cutoff = now - Duration::days(retain_days);
     let mut current = Vec::new();
     let mut previous = Vec::new();
     for parcel in parcels {
-        if parcel.is_active() {
+        if parcel.is_in_flight(now, stale_after_days) {
             current.push(parcel);
         } else if parcel.last_activity().is_none_or(|t| t >= cutoff) {
             previous.push(parcel);
@@ -202,7 +203,7 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
     };
     let now = Utc::now();
     let filtered = apply_filter(parcels, &query, now, state.stale_after_days);
-    let (current, previous) = partition(filtered, state.retain_days, now);
+    let (current, previous) = partition(filtered, state.retain_days, state.stale_after_days, now);
 
     let mut body = String::new();
     body.push_str(&format!(
@@ -941,7 +942,7 @@ async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQue
     };
     let now = Utc::now();
     let filtered = apply_filter(parcels, &query, now, state.stale_after_days);
-    let (current, previous) = partition(filtered, state.retain_days, now);
+    let (current, previous) = partition(filtered, state.retain_days, state.stale_after_days, now);
     let summarise = |parcels: &[Parcel]| {
         parcels
             .iter()
@@ -1903,7 +1904,7 @@ mod tests {
                 "actualDeliveryTime": "2026-08-28T10:00:00Z"
             })),
         ];
-        let (current, previous) = partition(parcels, 90, now());
+        let (current, previous) = partition(parcels, 90, 30, now());
         assert_eq!(
             current
                 .iter()
@@ -1927,9 +1928,21 @@ mod tests {
             "deliveryStatus": "Delivered",
             "actualDeliveryTime": "2026-01-02T10:00:00Z"
         }))];
-        let (current, previous) = partition(parcels, 90, now());
+        let (current, previous) = partition(parcels, 90, 30, now());
         assert!(current.is_empty());
         assert!(previous.is_empty());
+    }
+
+    #[test]
+    fn partition_moves_parcels_gone_quiet_out_of_transit() {
+        let parcels = vec![parcel(json!({
+            "trackingNumber": "QUIET",
+            "deliveryStatus": "OnItsWay",
+            "receivedAt": "2026-07-01T10:00:00Z"
+        }))];
+        let (current, previous) = partition(parcels, 90, 30, now());
+        assert!(current.is_empty());
+        assert_eq!(previous.len(), 1);
     }
 
     #[test]
@@ -1939,7 +1952,7 @@ mod tests {
             "deliveryStatus": "Returned",
             "receivedAt": "2026-08-20T10:00:00Z"
         }))];
-        let (current, previous) = partition(parcels, 90, now());
+        let (current, previous) = partition(parcels, 90, 30, now());
         assert!(current.is_empty());
         assert_eq!(previous.len(), 1);
     }
@@ -2004,8 +2017,8 @@ mod tests {
                 "trackingNumber": "LATE1",
                 "deliveryStatus": "OnItsWay",
                 "description": "Late book",
-                "receivedAt": "2020-01-01T09:00:00Z",
-                "expectedArrivalUntil": "2020-06-01"
+                "receivedAt": (Utc::now() - Duration::days(5)).to_rfc3339(),
+                "expectedArrivalUntil": (Utc::now() - Duration::days(2)).date_naive().to_string()
             }))
             .unwrap(),
         )
@@ -2061,8 +2074,8 @@ mod tests {
             serde_json::to_vec(&json!({
                 "trackingNumber": "LATE3",
                 "deliveryStatus": "OnItsWay",
-                "receivedAt": "2020-01-01T09:00:00Z",
-                "expectedArrivalUntil": "2020-06-01"
+                "receivedAt": (Utc::now() - Duration::days(5)).to_rfc3339(),
+                "expectedArrivalUntil": (Utc::now() - Duration::days(2)).date_naive().to_string()
             }))
             .unwrap(),
         )

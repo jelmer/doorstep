@@ -77,6 +77,7 @@ async fn main() -> Result<()> {
     if args.poll_once {
         Poller::new(store, carriers, config.poll_interval())
             .with_default_postcode(default_postcode)
+            .with_stale_after_days(config.stale_after_days)
             .poll_round()
             .await;
         return Ok(());
@@ -100,7 +101,8 @@ async fn main() -> Result<()> {
     }
 
     let poller = Poller::new(store, carriers, config.poll_interval())
-        .with_default_postcode(default_postcode);
+        .with_default_postcode(default_postcode)
+        .with_stale_after_days(config.stale_after_days);
     // Both tasks stop on ctrl-c; whichever returns first ends the
     // process, and the other is dropped with it.
     tokio::select! {

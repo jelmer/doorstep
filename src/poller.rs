@@ -114,6 +114,7 @@ pub struct Poller {
     carriers: SharedRegistry,
     interval: Duration,
     default_postcode: Option<String>,
+    stale_after_days: i64,
 }
 
 impl Poller {
@@ -123,7 +124,15 @@ impl Poller {
             carriers,
             interval,
             default_postcode: None,
+            stale_after_days: crate::config::DEFAULT_STALE_AFTER_DAYS,
         }
+    }
+
+    /// Stop polling parcels that have had no news for this many days;
+    /// see [`Parcel::is_stale`].
+    pub fn with_stale_after_days(mut self, days: i64) -> Self {
+        self.stale_after_days = days;
+        self
     }
 
     /// Postcode to try for records that lack one; see [`refresh_parcel`].
@@ -163,7 +172,11 @@ impl Poller {
             }
         };
 
-        let active: Vec<Parcel> = parcels.into_iter().filter(Parcel::is_active).collect();
+        let now = Utc::now();
+        let active: Vec<Parcel> = parcels
+            .into_iter()
+            .filter(|p| p.is_in_flight(now, self.stale_after_days))
+            .collect();
         if active.is_empty() {
             debug!("no active parcels to poll");
             return;
@@ -326,12 +339,14 @@ mod tests {
             self.store.load(tracking).unwrap().unwrap().raw
         }
 
+        /// Fixtures carry fixed dates, so don't let them age out.
         fn poller(&self, carriers: Registry) -> Poller {
             Poller::new(
                 Arc::clone(&self.store),
                 crate::carriers::shared(carriers),
                 Duration::from_secs(3600),
             )
+            .with_stale_after_days(100_000)
         }
     }
 
@@ -339,6 +354,29 @@ mod tests {
         let mut registry = Registry::new();
         registry.insert(Box::new(carrier));
         registry
+    }
+
+    #[tokio::test]
+    async fn parcels_gone_quiet_are_not_polled() {
+        let fixture = Fixture::with(&[(
+            "TQ2",
+            json!({
+                "trackingNumber": "TQ2",
+                "deliveryStatus": "OnItsWay",
+                "receivedAt": "2026-08-01T09:00:00Z",
+                "provider": {"@id": "dhl"}
+            }),
+        )]);
+        let carrier =
+            StubCarrier::returning("dhl", Some(update(DeliveryStatus::OutForDelivery, "dhl")));
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .with_stale_after_days(30)
+            .poll_round()
+            .await;
+
+        assert_eq!(carrier.calls(), 0);
     }
 
     #[tokio::test]
