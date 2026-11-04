@@ -98,6 +98,12 @@ pub struct Config {
     /// mailsift's `parcels_dir`.
     pub parcels_dir: PathBuf,
 
+    /// Directory of order receipts, as written by mailsift's
+    /// `receipts_dir`. Parcels that name an order but not its contents
+    /// get their items from the matching receipt.
+    #[serde(default)]
+    pub receipts_dir: Option<PathBuf>,
+
     /// Where to listen: `host:port` for TCP, or `unix:/path/to/sock`
     /// for a unix socket.
     #[serde(default = "default_listen")]
@@ -222,6 +228,11 @@ impl Config {
                 "parcels_dir {} is not a directory",
                 self.parcels_dir.display()
             );
+        }
+        if let Some(dir) = &self.receipts_dir
+            && !dir.is_dir()
+        {
+            bail!("receipts_dir {} is not a directory", dir.display());
         }
         if self.poll_interval == 0 {
             bail!("poll_interval must be greater than zero");
@@ -452,6 +463,41 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("not a directory")
+        );
+    }
+
+    #[test]
+    fn receipts_dir_is_optional() {
+        let (_tmp, config) = config_from(r#"parcels_dir = "PARCELS_DIR""#);
+        assert_eq!(config.unwrap().receipts_dir, None);
+    }
+
+    #[test]
+    fn receipts_dir_parses() {
+        // The parcels dir doubles as an existing directory to point at.
+        let (tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            receipts_dir = "PARCELS_DIR"
+            "#,
+        );
+        assert_eq!(
+            config.unwrap().receipts_dir,
+            Some(tmp.path().join("parcels"))
+        );
+    }
+
+    #[test]
+    fn missing_receipts_dir_is_rejected() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            receipts_dir = "/nonexistent/receipts"
+            "#,
+        );
+        assert_eq!(
+            config.unwrap_err().to_string(),
+            "receipts_dir /nonexistent/receipts is not a directory"
         );
     }
 

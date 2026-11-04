@@ -335,6 +335,26 @@ mod tests {
     }
 
     #[test]
+    fn merchant_column_counts_top_level_merchant_forms() {
+        let parcels = vec![
+            parcel(json!({"trackingNumber": "A", "merchant": "Pimoroni"})),
+            parcel(json!({
+                "trackingNumber": "B",
+                "merchant": {"@type": "Organization", "name": "Pimoroni"}
+            })),
+        ];
+        let stats = Stats::compute(&parcels, now(), 365);
+        assert_eq!(
+            stats
+                .by_merchant
+                .iter()
+                .map(|b| (b.label.as_str(), b.count))
+                .collect::<Vec<_>>(),
+            vec![("Pimoroni", 2)]
+        );
+    }
+
+    #[test]
     fn deliveries_by_month_places_a_delivery_in_its_utc_month() {
         let parcels = vec![parcel(json!({
             "trackingNumber": "A",

@@ -90,6 +90,7 @@ async fn main() -> Result<()> {
         retain_days: config.retain_days,
         stale_after_days: config.stale_after_days,
         default_postcode: default_postcode.clone(),
+        receipts_dir: config.receipts_dir.clone(),
         poll_interval: config.poll_interval(),
         config: Some(Arc::new(std::sync::Mutex::new(config.clone()))),
     };

@@ -40,6 +40,15 @@ round and exits, which is what you want from a systemd timer or cron.
     # Optional: mount under a sub-path behind a reverse proxy.
     # base_path = "/mailroom"
 
+    # Optional: mailsift's order receipts, to fill in what is in a
+    # parcel whose record only names the order.
+    # receipts_dir = "/home/jelmer/Documents/receipts"
+
+With `receipts_dir` set, a parcel that has an `orderNumber` (or, for
+Amazon, an order number as its tracking number) but no `itemShipped`
+of its own is shown with the items and merchant from the matching
+receipt. The receipts are reread on each page load, like the parcels.
+
 Each carrier is configured in its own section and is only polled when
 its credentials are present. Parcels from a carrier with no section
 keep whatever status their emails gave them, and the dashboard still

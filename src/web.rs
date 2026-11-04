@@ -22,8 +22,9 @@ use tracing::error;
 
 use crate::carriers::{PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
-use crate::parcel::{DeliveryStatus, Parcel};
+use crate::parcel::{DeliveryStatus, Item, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
+use crate::receipts::Receipts;
 use crate::settings::{self, CarrierUpdate, SettingsForm, Snapshot};
 use crate::stats::Stats;
 use crate::store::{SaveOutcome, Store};
@@ -46,6 +47,8 @@ pub struct AppState {
     /// add-parcel form and stands in for a missing delivery postcode when
     /// refreshing a parcel.
     pub default_postcode: Option<String>,
+    /// Order receipts to fill in parcel contents from, when configured.
+    pub receipts_dir: Option<PathBuf>,
     /// Gap between poll rounds, shown on the detail view so a parcel's
     /// staleness is legible. One global interval covers every carrier.
     pub poll_interval: std::time::Duration,
@@ -59,6 +62,32 @@ pub struct AppState {
 impl AppState {
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_path, path)
+    }
+
+    /// The receipts index, reread per request like the parcels so new
+    /// receipts show up without a restart.
+    fn receipts(&self) -> Result<Receipts> {
+        match &self.receipts_dir {
+            Some(dir) => Receipts::load(dir),
+            None => Ok(Receipts::default()),
+        }
+    }
+
+    /// Every parcel, with its contents filled in from receipts.
+    fn load_parcels(&self) -> Result<Vec<Parcel>> {
+        let mut parcels = self.store.load_all()?;
+        let receipts = self.receipts()?;
+        parcels.iter_mut().for_each(|p| receipts.apply(p));
+        Ok(parcels)
+    }
+
+    /// One parcel, with its contents filled in from receipts.
+    fn load_parcel(&self, tracking_number: &str) -> Result<Option<Parcel>> {
+        let Some(mut parcel) = self.store.load(tracking_number)? else {
+            return Ok(None);
+        };
+        self.receipts()?.apply(&mut parcel);
+        Ok(Some(parcel))
     }
 }
 
@@ -135,7 +164,8 @@ fn partition(
 #[serde(default)]
 pub struct IndexQuery {
     /// Free-text search matched against tracking number, description,
-    /// carrier and merchant. Case-insensitive substring.
+    /// carrier, merchant, order number and item names.
+    /// Case-insensitive substring.
     pub q: String,
     /// Restrict to parcels whose display status matches. Values are the
     /// `DeliveryStatus::as_str()` names; blank means no restriction.
@@ -181,23 +211,13 @@ fn apply_filter(
             if needle.is_empty() {
                 return true;
             }
-            let haystacks = [
-                Some(p.tracking_number.as_str()),
-                p.description.as_deref(),
-                Some(p.carrier_label()),
-                p.carrier_id.as_deref(),
-                p.merchant.as_deref(),
-            ];
-            haystacks
-                .into_iter()
-                .flatten()
-                .any(|s| s.to_lowercase().contains(&needle))
+            search_fields(p).any(|s| s.to_lowercase().contains(&needle))
         })
         .collect()
 }
 
 async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
-    let parcels = match state.store.load_all() {
+    let parcels = match state.load_parcels() {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
@@ -268,7 +288,7 @@ fn search_form(state: &AppState, query: &IndexQuery) -> String {
     let mut out = format!(
         "<form class=\"filter\" method=\"get\" action=\"{}\">\n\
          <label>Search <input type=\"search\" name=\"q\" value=\"{}\" \
-         placeholder=\"tracking, description, carrier\"></label>\n\
+         placeholder=\"tracking, contents, sender, carrier\"></label>\n\
          <label>Status <select name=\"status\">\n",
         escape(&state.url("/")),
         escape(query.q.trim()),
@@ -335,16 +355,25 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
         // a round trip; kept in sync with what apply_filter checks server-side.
         let display_status = parcel.display_status(now, state.stale_after_days);
         let search_haystack = row_search_haystack(parcel);
+        let (title, tooltip) = list_title(parcel);
+        let title_attr = tooltip
+            .map(|t| format!(" title=\"{}\"", escape(&t)))
+            .unwrap_or_default();
+        let sender = parcel
+            .merchant
+            .as_deref()
+            .map(|m| format!("<span class=\"sender\">{}</span>", escape(m)))
+            .unwrap_or_default();
         out.push_str(&format!(
             "<tr{row_class} data-status=\"{status_value}\" data-search=\"{search}\">\
-             <td>{status}</td><td><a href=\"{detail}\">{name}</a></td>\
+             <td>{status}</td><td><a href=\"{detail}\"{title_attr}>{name}</a>{sender}</td>\
              <td>{carrier}</td><td class=\"mono\">{tracking_cell}</td>\
              {expected_cell}<td>{last}</td></tr>\n",
             status_value = display_status.as_str(),
             search = escape(&search_haystack),
             status = status_badge(display_status),
             detail = escape(&detail),
-            name = escape(parcel.description.as_deref().unwrap_or("Parcel")),
+            name = escape(&title),
             carrier = escape(parcel.carrier_label()),
         ));
     }
@@ -400,20 +429,70 @@ fn parcel_section(
     out
 }
 
-/// Lowercased haystack for the client-side search filter, matching the
-/// fields apply_filter checks server-side.
+/// The fields a search matches against, both server-side and in the
+/// client-side filter.
+fn search_fields(parcel: &Parcel) -> impl Iterator<Item = &str> {
+    [
+        Some(parcel.tracking_number.as_str()),
+        Some(parcel.carrier_label()),
+        parcel.description.as_deref(),
+        parcel.carrier_id.as_deref(),
+        parcel.merchant.as_deref(),
+        parcel.order_number.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .chain(parcel.items.iter().map(|i| i.name.as_str()))
+}
+
+/// Lowercased haystack for the client-side search filter.
 fn row_search_haystack(parcel: &Parcel) -> String {
-    let mut parts: Vec<&str> = vec![&parcel.tracking_number, parcel.carrier_label()];
-    if let Some(d) = parcel.description.as_deref() {
-        parts.push(d);
+    search_fields(parcel)
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Longest item name shown in the parcel list before it is cut short.
+/// Amazon product titles run to a couple of hundred characters.
+const TITLE_MAX_CHARS: usize = 60;
+
+/// What to call a parcel in the list, plus the untruncated text for a
+/// tooltip when the name had to be shortened.
+fn list_title(parcel: &Parcel) -> (String, Option<String>) {
+    if let Some(description) = &parcel.description {
+        return (description.clone(), None);
     }
-    if let Some(c) = parcel.carrier_id.as_deref() {
-        parts.push(c);
+    let Some((first, rest)) = parcel.items.split_first() else {
+        return ("Parcel".into(), None);
+    };
+    let mut title = truncate(&first.name, TITLE_MAX_CHARS);
+    if !rest.is_empty() {
+        title.push_str(&format!(" and {} more", rest.len()));
     }
-    if let Some(m) = parcel.merchant.as_deref() {
-        parts.push(m);
-    }
-    parts.join(" ").to_lowercase()
+    let full = parcel
+        .items
+        .iter()
+        .map(|i| i.name.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let tooltip = (full != title).then_some(full);
+    (title, tooltip)
+}
+
+/// Cut `text` to at most `max` characters plus an ellipsis, at a word
+/// boundary when there is one reasonably close to the limit.
+fn truncate(text: &str, max: usize) -> String {
+    let Some((cut, _)) = text.char_indices().nth(max) else {
+        return text.to_string();
+    };
+    let head = &text[..cut];
+    let head = match head.rfind(char::is_whitespace) {
+        Some(space) if space >= cut / 2 => &head[..space],
+        _ => head,
+    };
+    let head = head.trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
+    format!("{head}\u{2026}")
 }
 
 fn status_badge(status: DeliveryStatus) -> String {
@@ -434,7 +513,7 @@ async fn parcel_detail(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,
 ) -> Response {
-    let parcel = match state.store.load(&tracking) {
+    let parcel = match state.load_parcel(&tracking) {
         Ok(Some(parcel)) => parcel,
         Ok(None) => return not_found(),
         Err(e) => return internal_error("loading parcel", e),
@@ -443,7 +522,7 @@ async fn parcel_detail(
     let mut body = format!(
         "<p><a href=\"{}\">&larr; All parcels</a></p>\n<h1>{}</h1>\n",
         escape(&state.url("/")),
-        escape(parcel.description.as_deref().unwrap_or("Parcel"))
+        escape(&list_title(&parcel).0)
     );
     let now = Utc::now();
     body.push_str(&format!(
@@ -465,6 +544,9 @@ async fn parcel_detail(
     body.push_str(&definition("Carrier", parcel.carrier_label()));
     if let Some(merchant) = &parcel.merchant {
         body.push_str(&definition("From", merchant));
+    }
+    if let Some(order_number) = &parcel.order_number {
+        body.push_str(&definition("Order number", order_number));
     }
     if let Some(expected) = parcel.expected_arrival {
         let formatted = expected.format("%A %-d %B %Y").to_string();
@@ -543,35 +625,12 @@ async fn parcel_detail(
         body.push_str("</dl>\n");
     }
 
-    if let Some(item) = parcel.item_shipped() {
-        let name = item.get("name").and_then(Value::as_str);
-        let image = item.get("image").and_then(|v| match v {
-            Value::String(s) => Some(s.as_str()),
-            // schema.org allows image to be a URL or an ImageObject;
-            // handle the object form by looking for `contentUrl`.
-            Value::Object(o) => o.get("contentUrl").and_then(Value::as_str),
-            _ => None,
-        });
-        let url = item.get("url").and_then(Value::as_str);
-        if name.is_some() || image.is_some() {
-            body.push_str("<h2>Item</h2>\n");
-            if let Some(src) = image {
-                body.push_str(&format!(
-                    "<p><img src=\"{}\" alt=\"\" style=\"max-height:8rem\"></p>\n",
-                    escape(src),
-                ));
-            }
-            if let Some(name) = name {
-                match url {
-                    Some(u) => body.push_str(&format!(
-                        "<p><a href=\"{}\" rel=\"noopener noreferrer\">{}</a></p>\n",
-                        escape(u),
-                        escape(name),
-                    )),
-                    None => body.push_str(&format!("<p>{}</p>\n", escape(name))),
-                }
-            }
+    if !parcel.items.is_empty() {
+        body.push_str("<h2>Contents</h2>\n<ul class=\"items\">\n");
+        for item in &parcel.items {
+            body.push_str(&item_entry(item));
         }
+        body.push_str("</ul>\n");
     }
 
     body.push_str("<h2>History</h2>\n");
@@ -703,6 +762,23 @@ fn every(interval: std::time::Duration) -> String {
     } else {
         format!("Every {n} {unit}s")
     }
+}
+
+fn item_entry(item: &Item) -> String {
+    let image = item
+        .image
+        .as_deref()
+        .map(|src| format!("<img src=\"{}\" alt=\"\">", escape(src)))
+        .unwrap_or_default();
+    let name = match item.url.as_deref() {
+        Some(url) => format!(
+            "<a href=\"{}\" rel=\"noopener noreferrer\">{}</a>",
+            escape(url),
+            escape(&item.name),
+        ),
+        None => escape(&item.name),
+    };
+    format!("<li>{image}{name}</li>\n")
 }
 
 fn definition(term: &str, value: &str) -> String {
@@ -894,6 +970,9 @@ struct ParcelSummary {
     carrier: String,
     description: Option<String>,
     merchant: Option<String>,
+    order_number: Option<String>,
+    /// Names of the items in the parcel.
+    items: Vec<String>,
     tracking_url: Option<String>,
     expected_arrival: Option<String>,
     overdue: bool,
@@ -920,6 +999,8 @@ impl ParcelSummary {
             carrier: parcel.carrier_label().to_string(),
             description: parcel.description.clone(),
             merchant: parcel.merchant.clone(),
+            order_number: parcel.order_number.clone(),
+            items: parcel.items.iter().map(|i| i.name.clone()).collect(),
             tracking_url: parcel.tracking_url(),
             expected_arrival: parcel.expected_arrival.map(|d| d.to_string()),
             overdue: parcel.is_overdue(now),
@@ -936,7 +1017,7 @@ impl ParcelSummary {
 }
 
 async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
-    let parcels = match state.store.load_all() {
+    let parcels = match state.load_parcels() {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
@@ -957,7 +1038,7 @@ async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQue
 }
 
 async fn api_stats(State(state): State<AppState>) -> Response {
-    let parcels = match state.store.load_all() {
+    let parcels = match state.load_parcels() {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
@@ -965,7 +1046,7 @@ async fn api_stats(State(state): State<AppState>) -> Response {
 }
 
 async fn stats_page(State(state): State<AppState>) -> Response {
-    let parcels = match state.store.load_all() {
+    let parcels = match state.load_parcels() {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
@@ -1606,6 +1687,9 @@ td.overdue, dd.overdue { color: #c62828; font-weight: 600; }
 dt { font-weight: 600; font-size: 0.85rem; opacity: 0.7; }
 dd { margin: 0 0 0.6rem 0; }
 .action { margin-left: 0.5rem; }
+.sender { display: block; font-size: 0.85rem; opacity: 0.7; }
+ul.items { padding-left: 1.2rem; }
+ul.items img { display: block; max-height: 8rem; margin: 0.3rem 0; }
 .error { color: #c62828; font-weight: 600; }
 form label { display: inline-block; }
 form input[type=\"text\"], form input[type=\"password\"], form select { min-width: 20rem; padding: 0.2rem 0.3rem; }
@@ -1965,6 +2049,7 @@ mod tests {
             retain_days: 90,
             stale_after_days: 365,
             default_postcode: None,
+            receipts_dir: None,
             poll_interval: std::time::Duration::from_secs(3600),
             config: None,
         }
@@ -2382,9 +2467,46 @@ mod tests {
         )
         .unwrap();
         let (_, body) = get(tmp.path(), "/parcel/A1B2").await;
-        assert!(body.contains("<h2>Item</h2>"), "{body}");
-        assert!(body.contains("Nikon Z6 III"), "{body}");
-        assert!(body.contains("example.org/z6.jpg"), "{body}");
+        assert!(body.contains("<h2>Contents</h2>"), "{body}");
+        assert!(
+            body.contains(
+                "<li><img src=\"https://example.org/z6.jpg\" alt=\"\">\
+                 <a href=\"https://example.org/z6\" rel=\"noopener noreferrer\">\
+                 Nikon Z6 III</a></li>"
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detail_lists_every_item_when_itemshipped_is_an_array() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("A1B2.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "A1B2",
+                "merchant": {"@type": "Organization", "name": "The White Company"},
+                "itemShipped": [
+                    {"@type": "Product", "name": "Towel"},
+                    {"@type": "Product", "name": "Candle"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, body) = get(tmp.path(), "/parcel/A1B2").await;
+        assert!(
+            body.contains("<ul class=\"items\">\n<li>Towel</li>\n<li>Candle</li>\n</ul>"),
+            "{body}"
+        );
+        assert!(body.contains("<dd>The White Company</dd>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_omits_contents_without_items() {
+        let tmp = populated_dir();
+        let (_, body) = get(tmp.path(), "/parcel/TQ123GB").await;
+        assert!(!body.contains("<h2>Contents</h2>"), "{body}");
     }
 
     #[tokio::test]
@@ -3009,6 +3131,7 @@ mod tests {
             retain_days: 90,
             stale_after_days: 365,
             default_postcode: None,
+            receipts_dir: None,
             poll_interval: std::time::Duration::from_secs(3600),
             config: None,
         }
@@ -3504,6 +3627,299 @@ mod tests {
         assert!(!body.contains("DHL9999"), "{body}");
     }
 
+    #[test]
+    fn list_title_prefers_the_description() {
+        let p = parcel(json!({
+            "trackingNumber": "TQ1",
+            "description": "Paperback",
+            "itemShipped": {"name": "Book"}
+        }));
+        assert_eq!(list_title(&p), ("Paperback".to_string(), None));
+    }
+
+    #[test]
+    fn list_title_falls_back_to_the_item_then_a_placeholder() {
+        let p = parcel(json!({"trackingNumber": "TQ1", "itemShipped": {"name": "Book"}}));
+        assert_eq!(list_title(&p), ("Book".to_string(), None));
+        let p = parcel(json!({"trackingNumber": "TQ1"}));
+        assert_eq!(list_title(&p), ("Parcel".to_string(), None));
+    }
+
+    #[test]
+    fn list_title_counts_further_items() {
+        let p = parcel(json!({
+            "trackingNumber": "TQ1",
+            "itemShipped": [{"name": "Book"}, {"name": "Pen"}, {"name": "Ink"}]
+        }));
+        assert_eq!(
+            list_title(&p),
+            (
+                "Book and 2 more".to_string(),
+                Some("Book; Pen; Ink".to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn list_title_shortens_long_item_names() {
+        let name = "Amazon Basics Men's Short-Sleeve Crewneck T-Shirt, Pack of 2, \
+                    Black, Large";
+        let p = parcel(json!({"trackingNumber": "TQ1", "itemShipped": {"name": name}}));
+        assert_eq!(
+            list_title(&p),
+            (
+                "Amazon Basics Men's Short-Sleeve Crewneck T-Shirt, Pack of\u{2026}".to_string(),
+                Some(name.to_string())
+            )
+        );
+    }
+
+    #[test]
+    fn truncate_leaves_short_text_alone() {
+        assert_eq!(truncate("abc", 3), "abc");
+    }
+
+    #[test]
+    fn truncate_cuts_mid_word_without_a_nearby_space() {
+        assert_eq!(truncate("a bcdefghij", 6), "a bcde\u{2026}");
+        assert_eq!(
+            truncate("\u{e9}\u{e9}\u{e9}\u{e9}", 2),
+            "\u{e9}\u{e9}\u{2026}"
+        );
+    }
+
+    #[test]
+    fn truncate_drops_trailing_punctuation_at_a_word_boundary() {
+        assert_eq!(truncate("Socks, pack of 3", 8), "Socks\u{2026}");
+    }
+
+    fn items_dir() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("AMZ1.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "AMZ1",
+                "deliveryStatus": "OnItsWay",
+                "merchant": "Amazon",
+                "itemShipped": [{"name": "Kettle"}, {"name": "Toaster"}],
+                "receivedAt": "2026-08-29T09:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.path().join("PIM1.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "PIM1",
+                "deliveryStatus": "OnItsWay",
+                "merchant": {"@type": "Organization", "name": "Pimoroni"},
+                "receivedAt": "2026-08-28T09:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        tmp
+    }
+
+    #[tokio::test]
+    async fn index_shows_contents_and_sender() {
+        let tmp = items_dir();
+        let (_, body) = get(tmp.path(), "/").await;
+        assert!(
+            body.contains(
+                "<a href=\"/parcel/AMZ1\" title=\"Kettle; Toaster\">Kettle and 1 more</a>\
+                 <span class=\"sender\">Amazon</span>"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "<a href=\"/parcel/PIM1\">Parcel</a><span class=\"sender\">Pimoroni</span>"
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_search_matches_item_names() {
+        let tmp = items_dir();
+        let (_, body) = get(tmp.path(), "/?q=toaster").await;
+        assert!(body.contains("AMZ1"), "{body}");
+        assert!(!body.contains("PIM1"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn index_search_matches_merchant() {
+        let tmp = items_dir();
+        let (_, body) = get(tmp.path(), "/?q=pimoroni").await;
+        assert!(body.contains("PIM1"), "{body}");
+        assert!(!body.contains("AMZ1"), "{body}");
+    }
+
+    #[test]
+    fn row_search_haystack_includes_items_and_merchant() {
+        let p = parcel(json!({
+            "trackingNumber": "TQ1",
+            "orderNumber": "ORD-7",
+            "merchant": "Acme",
+            "itemShipped": [{"name": "Big Kettle"}]
+        }));
+        assert_eq!(
+            row_search_haystack(&p),
+            "tq1 unknown carrier acme ord-7 big kettle"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_parcels_lists_item_names() {
+        let tmp = items_dir();
+        let (_, body) = get(tmp.path(), "/api/parcels").await;
+        let json: Value = serde_json::from_str(&body).unwrap();
+        let amz = json["current"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["tracking_number"] == "AMZ1")
+            .unwrap();
+        assert_eq!(amz["items"], json!(["Kettle", "Toaster"]));
+        assert_eq!(amz["merchant"], json!("Amazon"));
+    }
+
+    /// Parcels that only name their order, with the receipts that list
+    /// what is in them.
+    fn receipts_dirs() -> (tempfile::TempDir, AppState) {
+        let tmp = tempfile::tempdir().unwrap();
+        let parcels = tmp.path().join("parcels");
+        let receipts = tmp.path().join("receipts");
+        std::fs::create_dir_all(&parcels).unwrap();
+        std::fs::create_dir_all(receipts.join("2025")).unwrap();
+        for (name, body) in [
+            (
+                "TQ1.json",
+                json!({
+                    "trackingNumber": "TQ1",
+                    "deliveryStatus": "OnItsWay",
+                    "orderNumber": "ORD-1",
+                    "provider": {"@id": "royal-mail", "name": "Royal Mail"},
+                    "receivedAt": "2026-08-29T09:00:00Z"
+                }),
+            ),
+            (
+                "202-0031191-0905130.json",
+                json!({
+                    "trackingNumber": "202-0031191-0905130",
+                    "deliveryStatus": "OnItsWay",
+                    "provider": {"@id": "amazon-uk", "name": "Amazon"},
+                    "receivedAt": "2026-08-28T09:00:00Z"
+                }),
+            ),
+        ] {
+            std::fs::write(parcels.join(name), serde_json::to_vec(&body).unwrap()).unwrap();
+        }
+        for (name, body) in [
+            (
+                "2025/pimoroni.json",
+                json!({
+                    "@type": "Order",
+                    "merchant": "Pimoroni",
+                    "orderNumber": "ORD-1",
+                    "orderedItem": {"@type": "OrderItem",
+                                    "orderedItem": {"@type": "Product", "name": "Pico W"}}
+                }),
+            ),
+            (
+                "2025/amazon.json",
+                json!({
+                    "@type": "Order",
+                    "merchant": "Amazon",
+                    "orderNumber": "202-0031191-0905130",
+                    "orderedItem": [
+                        {"@type": "OrderItem", "orderQuantity": 1,
+                         "orderedItem": {"@type": "Product", "name": "T Shirt"}},
+                        {"@type": "OrderItem", "orderQuantity": 1,
+                         "orderedItem": {"@type": "Product", "name": "Socks"}}
+                    ],
+                    "receivedAt": "2025-03-06T01:02:44Z"
+                }),
+            ),
+        ] {
+            std::fs::write(receipts.join(name), serde_json::to_vec(&body).unwrap()).unwrap();
+        }
+        let mut state = test_state(&parcels);
+        state.receipts_dir = Some(receipts);
+        (tmp, state)
+    }
+
+    async fn get_with(state: AppState, uri: &str) -> String {
+        let response = router(state)
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        body_string(response).await
+    }
+
+    #[tokio::test]
+    async fn index_fills_in_contents_from_receipts() {
+        let (_tmp, state) = receipts_dirs();
+        let body = get_with(state, "/").await;
+        assert!(
+            body.contains(
+                "<a href=\"/parcel/TQ1\">Pico W</a><span class=\"sender\">Pimoroni</span>"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "<a href=\"/parcel/202-0031191-0905130\" title=\"T Shirt; Socks\">\
+                 T Shirt and 1 more</a><span class=\"sender\">Amazon</span>"
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_search_matches_items_from_receipts() {
+        let (_tmp, state) = receipts_dirs();
+        let body = get_with(state, "/?q=socks").await;
+        assert!(body.contains("202-0031191-0905130"), "{body}");
+        assert!(!body.contains("TQ1"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_lists_contents_from_the_receipt() {
+        let (_tmp, state) = receipts_dirs();
+        let body = get_with(state, "/parcel/TQ1").await;
+        assert!(
+            body.contains("<ul class=\"items\">\n<li>Pico W</li>\n</ul>"),
+            "{body}"
+        );
+        assert!(body.contains("<dd>Pimoroni</dd>"), "{body}");
+        assert!(body.contains("<dd>ORD-1</dd>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn stats_count_merchants_from_receipts() {
+        let (_tmp, state) = receipts_dirs();
+        let body = get_with(state, "/api/stats").await;
+        let stats: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            stats["by_merchant"],
+            json!([{"label": "Amazon", "count": 1}, {"label": "Pimoroni", "count": 1}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_receipts_dir_is_an_error() {
+        let (tmp, mut state) = receipts_dirs();
+        state.receipts_dir = Some(tmp.path().join("gone"));
+        let response = router(state)
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     #[tokio::test]
     async fn index_filter_by_status_narrows_results() {
         let tmp = mixed_dir();
@@ -3643,6 +4059,7 @@ mod tests {
             retain_days: 90,
             stale_after_days: 365,
             default_postcode: None,
+            receipts_dir: None,
             poll_interval: std::time::Duration::from_secs(3600),
             config: Some(Arc::new(std::sync::Mutex::new(config))),
         };

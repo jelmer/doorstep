@@ -90,6 +90,7 @@ fn state(dir: &std::path::Path) -> AppState {
         retain_days: 3650,
         stale_after_days: 365,
         default_postcode: None,
+        receipts_dir: None,
         poll_interval: std::time::Duration::from_secs(3600),
         config: None,
     }
