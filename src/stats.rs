@@ -2,6 +2,9 @@
 //! page. All counts and averages are derived from the same records the
 //! dashboard shows, so a parcel dropped from the overview (past the
 //! retention window) is still counted here.
+//!
+//! Parcels the user sent are not deliveries to them, so they are left
+//! out of every figure except `sent`.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -40,7 +43,10 @@ pub struct DeliveryTime {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Stats {
+    /// Parcels received, or on their way to the user.
     pub total: usize,
+    /// Parcels the user sent, which no other figure includes.
+    pub sent: usize,
     pub active: usize,
     pub overdue: usize,
     pub delivered: usize,
@@ -68,8 +74,10 @@ impl Stats {
         let mut active = 0;
         let mut delivered = 0;
         let mut durations_days: Vec<i64> = Vec::new();
+        let (sent, received): (Vec<&Parcel>, Vec<&Parcel>) =
+            parcels.iter().partition(|p| p.is_outgoing());
 
-        for parcel in parcels {
+        for &parcel in &received {
             let status = parcel.display_status(now, stale_after_days);
             *by_status.entry(status).or_default() += 1;
             *by_carrier
@@ -93,14 +101,15 @@ impl Stats {
         }
 
         Self {
-            total: parcels.len(),
+            total: received.len(),
+            sent: sent.len(),
             active,
             overdue,
             delivered,
             by_status: order_by_status(&by_status),
             by_carrier: order_by_count(by_carrier),
             by_merchant: order_by_count(by_merchant),
-            deliveries_by_month: deliveries_by_month(parcels, now),
+            deliveries_by_month: deliveries_by_month(&received, now),
             delivery_time: DeliveryTime::from_days(durations_days),
         }
     }
@@ -176,7 +185,7 @@ fn order_by_count(map: BTreeMap<String, usize>) -> Vec<Bucket> {
     out
 }
 
-fn deliveries_by_month(parcels: &[Parcel], now: DateTime<Utc>) -> Vec<MonthCount> {
+fn deliveries_by_month(parcels: &[&Parcel], now: DateTime<Utc>) -> Vec<MonthCount> {
     let months = last_twelve_months(now);
     let mut counts: BTreeMap<String, usize> = months.iter().map(|m| (m.clone(), 0)).collect();
     let earliest = months.first().cloned().unwrap_or_default();
@@ -239,6 +248,7 @@ mod tests {
     fn empty_directory_produces_zeroed_stats() {
         let stats = Stats::compute(&[], now(), 365);
         assert_eq!(stats.total, 0);
+        assert_eq!(stats.sent, 0);
         assert_eq!(stats.active, 0);
         assert_eq!(stats.overdue, 0);
         assert_eq!(stats.delivered, 0);
@@ -302,6 +312,46 @@ mod tests {
             .map(|b| (b.label.as_str(), b.count))
             .collect();
         assert_eq!(carrier, vec![("Royal Mail", 2), ("DHL", 1)]);
+    }
+
+    #[test]
+    fn sent_parcels_are_counted_apart_from_received_ones() {
+        let parcels = vec![
+            parcel(json!({
+                "trackingNumber": "A",
+                "deliveryStatus": "Delivered",
+                "actualDeliveryTime": "2026-09-01T09:00:00Z",
+                "provider": {"@id": "dhl", "name": "DHL"},
+            })),
+            parcel(json!({
+                "trackingNumber": "B",
+                "deliveryStatus": "Delivered",
+                "actualDeliveryTime": "2026-09-02T09:00:00Z",
+                "receivedAt": "2026-08-30T09:00:00Z",
+                "provider": {"@id": "evri", "name": "Evri"},
+                "mailsift:direction": "outgoing",
+            })),
+            parcel(json!({
+                "trackingNumber": "C",
+                "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "evri", "name": "Evri"},
+                "mailsift:direction": "outgoing",
+            })),
+        ];
+        let stats = Stats::compute(&parcels, now(), 365);
+        assert_eq!(stats.total, 1);
+        assert_eq!(stats.sent, 2);
+        assert_eq!(stats.active, 0);
+        assert_eq!(stats.delivered, 1);
+        let carrier: Vec<_> = stats
+            .by_carrier
+            .iter()
+            .map(|b| (b.label.as_str(), b.count))
+            .collect();
+        assert_eq!(carrier, vec![("DHL", 1)]);
+        let september = stats.deliveries_by_month.last().unwrap();
+        assert_eq!((september.month.as_str(), september.count), ("2026-09", 1));
+        assert!(stats.delivery_time.is_none());
     }
 
     #[test]

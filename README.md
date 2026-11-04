@@ -151,11 +151,26 @@ status is still on the parcel's own page, along with a note saying why
 it is being discounted. Delivered parcels are never stale -- an old
 delivery is history, not uncertainty.
 
+## Parcels you send
+
+A record with `"mailsift:direction": "outgoing"` is a parcel you are
+sending: mailsift's extractors set it for postage labels and drop-off
+or collection receipts. These are listed in a "Sent" section of their
+own, never among the parcels in transit or delivered, and are marked
+"Sent" on their own page, which shows the recipient from
+`deliveryAddress.name` when the record has one. The statistics leave
+them out of every figure except a count of parcels sent.
+
+They are still polled, so the dashboard can tell when one arrived.
+The configured `[user] postcode` is your own, which a parcel you send
+is not going to, so a carrier that needs a postcode is only asked when
+the record carries the recipient's.
+
 ## Endpoints
 
 | Method | Path | What |
 | --- | --- | --- |
-| GET | `/` | Overview: parcels in transit, then recent deliveries |
+| GET | `/` | Overview: parcels in transit, parcels sent, then recent deliveries |
 | GET | `/parcel/<tracking>` | One parcel with its full history |
 | GET | `/add` | HTML form for entering a parcel by hand |
 | POST | `/add` | Handle the form submission and redirect to the new parcel |
@@ -169,14 +184,18 @@ delivery is history, not uncertainty.
 | DELETE | `/api/parcel/<tracking>` | Remove the record |
 | POST | `/api/parcel/<tracking>/refresh` | Poll the carrier now instead of waiting for the next round |
 
+`/api/parcels` lists incoming parcels under `current` and `previous`,
+and parcels you sent under `sent`. Each parcel has a `direction` of
+`incoming` or `outgoing`, and a `recipient` that may be null.
+
 A parcel in `/api/parcels` that is waiting at a locker or parcel shop
 has a `pickup` object with its `location`, collection `code`,
 `available_from` and `available_through`, each of which may be null.
 `pickup` itself is null for a parcel that is not waiting to be collected.
 
 Both `/` and `/api/parcels` accept `?q=<text>` for a case-insensitive
-substring match against the tracking number, description, carrier and
-merchant, and `?status=<value>` (any `DeliveryStatus` name) to restrict
+substring match against the tracking number, description, carrier,
+merchant and recipient, and `?status=<value>` (any `DeliveryStatus` name) to restrict
 to a single status. They combine, and either may be used alone.
 
 A `PUT` replaces whatever record is there. Send `If-None-Match: *` to

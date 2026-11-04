@@ -95,6 +95,32 @@ impl DeliveryStatus {
     }
 }
 
+/// Which way a parcel is going, from the record's `mailsift:direction`.
+///
+/// schema.org has no property for this, so mailsift's extractors use a
+/// namespaced one, set to `"outgoing"` on parcels the user sends
+/// (postage labels, drop-off and collection receipts). Records without
+/// it are incoming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Direction {
+    Incoming,
+    Outgoing,
+}
+
+/// The record field that carries a [`Direction`].
+const DIRECTION_FIELD: &str = "mailsift:direction";
+
+impl Direction {
+    fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "incoming" => Some(Self::Incoming),
+            "outgoing" => Some(Self::Outgoing),
+            _ => None,
+        }
+    }
+}
+
 /// A parcel record loaded from disk. The full JSON is retained in
 /// `raw` so that a merge-back preserves every field an extractor set,
 /// including ones mailroom knows nothing about.
@@ -113,6 +139,10 @@ pub struct Parcel {
     pub description: Option<String>,
     /// Who sent the parcel: the shop, not the carrier.
     pub merchant: Option<String>,
+    pub direction: Direction,
+    /// Who the parcel is addressed to, from `deliveryAddress.name`.
+    /// Only extractors for outgoing parcels set it.
+    pub recipient: Option<String>,
     /// The order this parcel belongs to, when the record names one.
     pub order_number: Option<String>,
     /// What is in the parcel, from `itemShipped`.
@@ -212,6 +242,18 @@ impl Parcel {
             .map(DeliveryStatus::parse)
             .unwrap_or(DeliveryStatus::Unknown);
 
+        let direction = match obj.get(DIRECTION_FIELD) {
+            None => Direction::Incoming,
+            Some(value) => value.as_str().and_then(Direction::parse).with_context(|| {
+                format!(
+                    "parcel {} has an unknown {DIRECTION_FIELD} {value}",
+                    path.display()
+                )
+            })?,
+        };
+
+        let delivery_address = obj.get("deliveryAddress").and_then(Value::as_object);
+
         let events = obj
             .get("history")
             .and_then(Value::as_array)
@@ -224,11 +266,8 @@ impl Parcel {
             carrier_name,
             status,
             tracking_url: str_field(obj, "trackingUrl").or_else(|| str_field(obj, "url")),
-            postcode: str_field(obj, "deliveryPostalCode").or_else(|| {
-                obj.get("deliveryAddress")
-                    .and_then(Value::as_object)
-                    .and_then(|a| str_field(a, "postalCode"))
-            }),
+            postcode: str_field(obj, "deliveryPostalCode")
+                .or_else(|| delivery_address.and_then(|a| str_field(a, "postalCode"))),
             description: str_field(obj, "description").or_else(|| str_field(obj, "name")),
             merchant: obj
                 .get("partOfOrder")
@@ -236,6 +275,8 @@ impl Parcel {
                 .and_then(name_of)
                 .or_else(|| obj.get("merchant").and_then(name_of))
                 .or_else(|| obj.get("seller").and_then(name_of)),
+            direction,
+            recipient: delivery_address.and_then(|a| str_field(a, "name")),
             order_number: str_field(obj, "orderNumber"),
             items: obj.get("itemShipped").map(parse_items).unwrap_or_default(),
             received_at: obj
@@ -279,6 +320,11 @@ impl Parcel {
             .map(DeliveryStatus::parse)
             .find(|s| s.is_final())
             .unwrap_or(self.status)
+    }
+
+    /// Whether the user is sending this parcel rather than receiving it.
+    pub fn is_outgoing(&self) -> bool {
+        self.direction == Direction::Outgoing
     }
 
     /// Parcels still worth polling: anything that hasn't reached a
@@ -628,6 +674,44 @@ mod tests {
 
     fn parcel_from(value: Value) -> Parcel {
         Parcel::from_value(PathBuf::from("/parcels/TQ1.json"), value).unwrap()
+    }
+
+    #[test]
+    fn a_record_without_a_direction_is_incoming() {
+        let parcel = parcel_from(json!({"trackingNumber": "TQ1"}));
+        assert_eq!(parcel.direction, Direction::Incoming);
+        assert!(!parcel.is_outgoing());
+        assert_eq!(parcel.recipient, None);
+    }
+
+    #[test]
+    fn reads_an_outgoing_parcel_and_its_recipient() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "TQ1",
+            "mailsift:direction": "outgoing",
+            "deliveryAddress": {
+                "@type": "PostalAddress",
+                "name": "Example Buyer",
+                "postalCode": "EX1 1AA",
+            },
+        }));
+        assert_eq!(parcel.direction, Direction::Outgoing);
+        assert!(parcel.is_outgoing());
+        assert_eq!(parcel.recipient.as_deref(), Some("Example Buyer"));
+        assert_eq!(parcel.postcode.as_deref(), Some("EX1 1AA"));
+    }
+
+    #[test]
+    fn an_unknown_direction_is_an_error() {
+        let err = Parcel::from_value(
+            PathBuf::from("/parcels/TQ1.json"),
+            json!({"trackingNumber": "TQ1", "mailsift:direction": "sideways"}),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "parcel /parcels/TQ1.json has an unknown mailsift:direction \"sideways\""
+        );
     }
 
     #[test]

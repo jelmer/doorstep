@@ -45,7 +45,10 @@ pub enum RefreshOutcome {
 ///
 /// `default_postcode` is used for carriers that need a postcode when the
 /// record doesn't carry one. Most parcels go to the user's own address,
-/// and a wrong guess just gets "no record" back from the carrier.
+/// and a wrong guess just gets "no record" back from the carrier. The
+/// exception is a parcel the user is sending, which is going somewhere
+/// else: those are polled too, so the dashboard can tell when it
+/// arrived, but only with the postcode on the record.
 pub async fn refresh_parcel(
     store: &Store,
     carriers: &Registry,
@@ -67,6 +70,7 @@ pub async fn refresh_parcel(
 
     // Carriers like DPD key their lookup on the delivery postcode
     // as well as the tracking number. Without one we can't ask.
+    let default_postcode = default_postcode.filter(|_| !parcel.is_outgoing());
     let lookup = if carrier.needs_postcode() {
         let Some(postcode) = parcel.postcode.as_deref().or(default_postcode) else {
             debug!(
@@ -629,6 +633,54 @@ mod tests {
             Some("NW1 1AA")
         );
         assert_eq!(fixture.record("DPD1")["deliveryStatus"], "Delivered");
+    }
+
+    #[tokio::test]
+    async fn the_default_postcode_is_not_used_for_an_outgoing_parcel() {
+        let fixture = Fixture::with(&[(
+            "DPD1",
+            json!({"trackingNumber": "DPD1", "deliveryStatus": "OnItsWay",
+                   "provider": {"@id": "dpd"}, "mailsift:direction": "outgoing"}),
+        )]);
+        let carrier =
+            StubCarrier::needing_postcode("dpd", Some(update(DeliveryStatus::Delivered, "dpd")));
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .with_default_postcode(Some("NW1 1AA".to_string()))
+            .poll_round()
+            .await;
+
+        assert_eq!(carrier.calls(), 0, "the default is the user's own postcode");
+        assert_eq!(fixture.record("DPD1")["deliveryStatus"], "OnItsWay");
+    }
+
+    #[tokio::test]
+    async fn an_outgoing_parcel_is_polled_with_its_recipient_postcode() {
+        let fixture = Fixture::with(&[(
+            "DPD1",
+            json!({
+                "trackingNumber": "DPD1", "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "dpd"}, "mailsift:direction": "outgoing",
+                "deliveryAddress": {"name": "Example Buyer", "postalCode": "EX1 1AA"}
+            }),
+        )]);
+        let carrier =
+            StubCarrier::needing_postcode("dpd", Some(update(DeliveryStatus::Delivered, "dpd")));
+
+        fixture
+            .poller(registry_with(Arc::clone(&carrier)))
+            .with_default_postcode(Some("NW1 1AA".to_string()))
+            .poll_round()
+            .await;
+
+        assert_eq!(
+            carrier.seen_postcode.lock().unwrap().as_deref(),
+            Some("EX1 1AA")
+        );
+        let record = fixture.record("DPD1");
+        assert_eq!(record["deliveryStatus"], "Delivered");
+        assert_eq!(record["mailsift:direction"], "outgoing");
     }
 
     #[tokio::test]

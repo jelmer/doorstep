@@ -22,7 +22,7 @@ use tracing::error;
 
 use crate::carriers::{PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
-use crate::parcel::{DeliveryStatus, Item, Parcel};
+use crate::parcel::{DeliveryStatus, Direction, Item, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
 use crate::receipts::Receipts;
 use crate::settings::{self, CarrierUpdate, SettingsForm, Snapshot};
@@ -135,27 +135,46 @@ pub fn normalise_base_path(raw: &str) -> String {
     s
 }
 
-/// Split parcels into those still in flight and the rest: arrived, or
-/// gone quiet for `stale_after_days`. Those older than `retain_days`
-/// drop off entirely; the JSON files stay, the dashboard just stops
-/// listing them.
+/// The parcel lists on the index.
+struct Lists {
+    /// Incoming parcels still in flight.
+    current: Vec<Parcel>,
+    /// Incoming parcels that arrived, or went quiet.
+    previous: Vec<Parcel>,
+    /// Parcels the user sent, in flight or not.
+    sent: Vec<Parcel>,
+}
+
+/// Split incoming parcels into those still in flight and the rest:
+/// arrived, or gone quiet for `stale_after_days`. Parcels the user sent
+/// get a list of their own. Those older than `retain_days` drop off
+/// entirely; the JSON files stay, the dashboard just stops listing them.
 fn partition(
     parcels: Vec<Parcel>,
     retain_days: i64,
     stale_after_days: i64,
     now: DateTime<Utc>,
-) -> (Vec<Parcel>, Vec<Parcel>) {
+) -> Lists {
     let cutoff = now - Duration::days(retain_days);
-    let mut current = Vec::new();
-    let mut previous = Vec::new();
+    let mut lists = Lists {
+        current: Vec::new(),
+        previous: Vec::new(),
+        sent: Vec::new(),
+    };
     for parcel in parcels {
-        if parcel.is_in_flight(now, stale_after_days) {
-            current.push(parcel);
-        } else if parcel.last_activity().is_none_or(|t| t >= cutoff) {
-            previous.push(parcel);
+        let in_flight = parcel.is_in_flight(now, stale_after_days);
+        if !in_flight && parcel.last_activity().is_some_and(|t| t < cutoff) {
+            continue;
+        }
+        if parcel.is_outgoing() {
+            lists.sent.push(parcel);
+        } else if in_flight {
+            lists.current.push(parcel);
+        } else {
+            lists.previous.push(parcel);
         }
     }
-    (current, previous)
+    lists
 }
 
 /// Query-string fields the index page accepts for search and filter.
@@ -223,18 +242,24 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
     };
     let now = Utc::now();
     let filtered = apply_filter(parcels, &query, now, state.stale_after_days);
-    let (current, previous) = partition(filtered, state.retain_days, state.stale_after_days, now);
+    let Lists {
+        current,
+        previous,
+        sent,
+    } = partition(filtered, state.retain_days, state.stale_after_days, now);
 
     let mut body = String::new();
     body.push_str(&format!(
         "<h1>Parcels</h1>\n<p class=\"meta\">\
          <span data-count=\"transit\">{}</span> in transit, \
-         <span data-count=\"delivered\">{}</span> delivered \
+         <span data-count=\"delivered\">{}</span> delivered, \
+         <span data-count=\"sent\">{}</span> sent \
          <a class=\"action\" href=\"{}\">Add a parcel</a> \
          <a class=\"action\" href=\"{}\">Statistics</a> \
          <a class=\"action\" href=\"{}\">Settings</a></p>\n",
         current.len(),
         previous.len(),
+        sent.len(),
         escape(&state.url("/add")),
         escape(&state.url("/stats")),
         escape(&state.url("/settings")),
@@ -251,6 +276,18 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
             no_match_text: "No matches in transit.",
         },
         &current,
+        now,
+        query.is_empty(),
+    ));
+    body.push_str(&parcel_section(
+        &state,
+        Section {
+            id: "sent",
+            heading: "Sent",
+            empty_text: "Nothing sent recently.",
+            no_match_text: "No matches in sent parcels.",
+        },
+        &sent,
         now,
         query.is_empty(),
     ));
@@ -359,10 +396,15 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
         let title_attr = tooltip
             .map(|t| format!(" title=\"{}\"", escape(&t)))
             .unwrap_or_default();
-        let sender = parcel
-            .merchant
-            .as_deref()
-            .map(|m| format!("<span class=\"sender\">{}</span>", escape(m)))
+        // The other party: who it is from, or for a parcel being sent,
+        // who it is to.
+        let other_party = if parcel.is_outgoing() {
+            parcel.recipient.as_ref().map(|r| format!("to {r}"))
+        } else {
+            parcel.merchant.clone()
+        };
+        let sender = other_party
+            .map(|m| format!("<span class=\"sender\">{}</span>", escape(&m)))
             .unwrap_or_default();
         out.push_str(&format!(
             "<tr{row_class} data-status=\"{status_value}\" data-search=\"{search}\">\
@@ -438,6 +480,7 @@ fn search_fields(parcel: &Parcel) -> impl Iterator<Item = &str> {
         parcel.description.as_deref(),
         parcel.carrier_id.as_deref(),
         parcel.merchant.as_deref(),
+        parcel.recipient.as_deref(),
         parcel.order_number.as_deref(),
     ]
     .into_iter()
@@ -525,8 +568,13 @@ async fn parcel_detail(
         escape(&list_title(&parcel).0)
     );
     let now = Utc::now();
+    let sent_badge = if parcel.is_outgoing() {
+        " <span class=\"badge sent\">Sent</span>"
+    } else {
+        ""
+    };
     body.push_str(&format!(
-        "<p>{}</p>\n",
+        "<p>{}{sent_badge}</p>\n",
         status_badge(parcel.display_status(now, state.stale_after_days))
     ));
     // Say why the status is Unknown, rather than leaving it a mystery.
@@ -551,6 +599,9 @@ async fn parcel_detail(
     body.push_str(&definition("Carrier", parcel.carrier_label()));
     if let Some(merchant) = &parcel.merchant {
         body.push_str(&definition("From", merchant));
+    }
+    if let Some(recipient) = &parcel.recipient {
+        body.push_str(&definition("To", recipient));
     }
     if let Some(order_number) = &parcel.order_number {
         body.push_str(&definition("Order number", order_number));
@@ -586,8 +637,14 @@ async fn parcel_detail(
         && parcel.postcode.is_none()
     {
         // The tracking template needs a postcode we don't have. Prompt
-        // for one inline rather than link to a "not found" page.
-        let default = state.default_postcode.as_deref().unwrap_or("");
+        // for one inline rather than link to a "not found" page. The
+        // default is the user's own, which a parcel they send is not
+        // going to.
+        let default = if parcel.is_outgoing() {
+            ""
+        } else {
+            state.default_postcode.as_deref().unwrap_or("")
+        };
         body.push_str(&format!(
             "<dt>Track</dt><dd>\
              <form method=\"post\" action=\"{action}\" class=\"postcode\">\
@@ -973,6 +1030,8 @@ struct ParcelSummary {
     carrier: String,
     description: Option<String>,
     merchant: Option<String>,
+    direction: Direction,
+    recipient: Option<String>,
     order_number: Option<String>,
     /// Names of the items in the parcel.
     items: Vec<String>,
@@ -1002,6 +1061,8 @@ impl ParcelSummary {
             carrier: parcel.carrier_label().to_string(),
             description: parcel.description.clone(),
             merchant: parcel.merchant.clone(),
+            direction: parcel.direction,
+            recipient: parcel.recipient.clone(),
             order_number: parcel.order_number.clone(),
             items: parcel.items.iter().map(|i| i.name.clone()).collect(),
             tracking_url: parcel.tracking_url(),
@@ -1026,7 +1087,7 @@ async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQue
     };
     let now = Utc::now();
     let filtered = apply_filter(parcels, &query, now, state.stale_after_days);
-    let (current, previous) = partition(filtered, state.retain_days, state.stale_after_days, now);
+    let lists = partition(filtered, state.retain_days, state.stale_after_days, now);
     let summarise = |parcels: &[Parcel]| {
         parcels
             .iter()
@@ -1034,8 +1095,9 @@ async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQue
             .collect::<Vec<_>>()
     };
     Json(json!({
-        "current": summarise(&current),
-        "previous": summarise(&previous),
+        "current": summarise(&lists.current),
+        "previous": summarise(&lists.previous),
+        "sent": summarise(&lists.sent),
     }))
     .into_response()
 }
@@ -1068,6 +1130,7 @@ fn render_stats(state: &AppState, stats: &Stats) -> String {
     body.push_str(&definition("In transit", &stats.active.to_string()));
     body.push_str(&definition("Delivered", &stats.delivered.to_string()));
     body.push_str(&definition("Overdue", &stats.overdue.to_string()));
+    body.push_str(&definition("Sent", &stats.sent.to_string()));
     body.push_str("</dl>\n");
 
     body.push_str("<h2>By status</h2>\n");
@@ -1685,6 +1748,7 @@ th { font-weight: 600; font-size: 0.85rem; text-transform: uppercase; opacity: 0
 .badge.problem { background: #c6282822; color: #c62828; }
 .badge.pending { background: #8884; }
 .badge.overdue { background: #c6282822; color: #c62828; }
+.badge.sent { background: #6a1b9a22; color: #6a1b9a; }
 tr.overdue { background: #c6282811; }
 td.overdue, dd.overdue { color: #c62828; font-weight: 600; }
 dt { font-weight: 600; font-size: 0.85rem; opacity: 0.7; }
@@ -1991,7 +2055,9 @@ mod tests {
                 "actualDeliveryTime": "2026-08-28T10:00:00Z"
             })),
         ];
-        let (current, previous) = partition(parcels, 90, 30, now());
+        let Lists {
+            current, previous, ..
+        } = partition(parcels, 90, 30, now());
         assert_eq!(
             current
                 .iter()
@@ -2009,13 +2075,49 @@ mod tests {
     }
 
     #[test]
+    fn partition_lists_sent_parcels_apart() {
+        let parcels = vec![
+            parcel(json!({"trackingNumber": "IN", "deliveryStatus": "OnItsWay"})),
+            parcel(json!({
+                "trackingNumber": "SENDING",
+                "deliveryStatus": "OnItsWay",
+                "mailsift:direction": "outgoing"
+            })),
+            parcel(json!({
+                "trackingNumber": "ARRIVED",
+                "deliveryStatus": "Delivered",
+                "actualDeliveryTime": "2026-08-28T10:00:00Z",
+                "mailsift:direction": "outgoing"
+            })),
+            parcel(json!({
+                "trackingNumber": "LONG-AGO",
+                "deliveryStatus": "Delivered",
+                "actualDeliveryTime": "2026-01-02T10:00:00Z",
+                "mailsift:direction": "outgoing"
+            })),
+        ];
+        let lists = partition(parcels, 90, 30, now());
+        let numbers = |parcels: &[Parcel]| {
+            parcels
+                .iter()
+                .map(|p| p.tracking_number.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(numbers(&lists.current), ["IN"]);
+        assert!(lists.previous.is_empty());
+        assert_eq!(numbers(&lists.sent), ["SENDING", "ARRIVED"]);
+    }
+
+    #[test]
     fn partition_drops_deliveries_past_the_retention_window() {
         let parcels = vec![parcel(json!({
             "trackingNumber": "OLD",
             "deliveryStatus": "Delivered",
             "actualDeliveryTime": "2026-01-02T10:00:00Z"
         }))];
-        let (current, previous) = partition(parcels, 90, 30, now());
+        let Lists {
+            current, previous, ..
+        } = partition(parcels, 90, 30, now());
         assert!(current.is_empty());
         assert!(previous.is_empty());
     }
@@ -2027,7 +2129,9 @@ mod tests {
             "deliveryStatus": "OnItsWay",
             "receivedAt": "2026-07-01T10:00:00Z"
         }))];
-        let (current, previous) = partition(parcels, 90, 30, now());
+        let Lists {
+            current, previous, ..
+        } = partition(parcels, 90, 30, now());
         assert!(current.is_empty());
         assert_eq!(previous.len(), 1);
     }
@@ -2039,7 +2143,9 @@ mod tests {
             "deliveryStatus": "Returned",
             "receivedAt": "2026-08-20T10:00:00Z"
         }))];
-        let (current, previous) = partition(parcels, 90, 30, now());
+        let Lists {
+            current, previous, ..
+        } = partition(parcels, 90, 30, now());
         assert!(current.is_empty());
         assert_eq!(previous.len(), 1);
     }
@@ -2239,7 +2345,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn index_reports_both_sections_when_empty() {
+    async fn index_reports_every_section_when_empty() {
         let tmp = tempfile::tempdir().unwrap();
         let response = router(test_state(tmp.path()))
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
@@ -2247,6 +2353,7 @@ mod tests {
             .unwrap();
         let body = body_string(response).await;
         assert!(body.contains("Nothing on its way."), "{body}");
+        assert!(body.contains("Nothing sent recently."), "{body}");
         assert!(body.contains("No recent deliveries."), "{body}");
     }
 
@@ -2548,6 +2655,126 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A parcels dir with one parcel coming in and one being sent.
+    fn dir_with_a_sent_parcel() -> tempfile::TempDir {
+        let tmp = populated_dir();
+        std::fs::write(
+            tmp.path().join("H00000000000000A.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "H00000000000000A",
+                "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "evri", "name": "Evri"},
+                "mailsift:direction": "outgoing",
+                "deliveryAddress": {"@type": "PostalAddress", "name": "Example Buyer"},
+                "receivedAt": Utc::now().to_rfc3339(),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        tmp
+    }
+
+    /// The tracking numbers listed in one section of the index.
+    fn section_rows(body: &str, id: &str) -> Vec<String> {
+        let start = body
+            .find(&format!("<section data-section=\"{id}\">"))
+            .unwrap_or_else(|| panic!("no {id} section in {body}"));
+        let section = &body[start..];
+        let section = &section[..section.find("</section>").unwrap()];
+        section
+            .split("<td class=\"mono\">")
+            .skip(1)
+            .map(|cell| {
+                let cell = &cell[..cell.find("</td>").unwrap()];
+                let text = cell.rsplit_once("\">").map_or(cell, |(_, t)| t);
+                text.trim_end_matches("</a>").to_string()
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn index_lists_sent_parcels_in_their_own_section() {
+        let tmp = dir_with_a_sent_parcel();
+        let response = router(test_state(tmp.path()))
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert_eq!(section_rows(&body, "transit"), ["TQ123GB"]);
+        assert_eq!(section_rows(&body, "sent"), ["H00000000000000A"]);
+        assert!(section_rows(&body, "delivered").is_empty());
+        assert!(body.contains("<h2>Sent</h2>"), "{body}");
+        assert!(
+            body.contains("<span data-count=\"sent\">1</span> sent"),
+            "{body}"
+        );
+        assert!(
+            body.contains("<span class=\"sender\">to Example Buyer</span>"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detail_marks_a_sent_parcel() {
+        let tmp = dir_with_a_sent_parcel();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/parcel/H00000000000000A")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(
+            body.contains(
+                "<p><span class=\"badge transit\">On its way</span> \
+                 <span class=\"badge sent\">Sent</span></p>"
+            ),
+            "{body}"
+        );
+        assert!(body.contains("<dt>To</dt><dd>Example Buyer</dd>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_does_not_mark_an_incoming_parcel_as_sent() {
+        let tmp = dir_with_a_sent_parcel();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/parcel/TQ123GB")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(!body.contains("badge sent"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn api_parcels_lists_sent_parcels_apart() {
+        let tmp = dir_with_a_sent_parcel();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .uri("/api/parcels")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+        assert_eq!(parsed["current"].as_array().unwrap().len(), 1);
+        assert_eq!(parsed["current"][0]["direction"], "incoming");
+        let sent = parsed["sent"].as_array().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["tracking_number"], "H00000000000000A");
+        assert_eq!(sent[0]["direction"], "outgoing");
+        assert_eq!(sent[0]["recipient"], "Example Buyer");
     }
 
     #[tokio::test]
