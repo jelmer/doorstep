@@ -8,6 +8,14 @@
 # it.
 parcels_dir = "/home/jelmer/Documents/parcels"
 
+# Directory of order receipts, the same as mailsift's `receipts_dir`.
+# Dispatch mails often name the order but not what is in it; a parcel
+# with an order number but no items gets them, and the shop's name,
+# from the receipt for that order. Amazon parcels are matched on their
+# tracking number, which is the order number. Subdirectories are
+# searched too. Optional.
+# receipts_dir = "/home/jelmer/Documents/receipts"
+
 # Where the dashboard listens: "host:port" for TCP, or
 # "unix:/path/to/sock" for a unix socket. A socket is the better fit
 # behind a reverse proxy on the same host, since nothing else on the

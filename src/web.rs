@@ -24,6 +24,7 @@ use crate::carriers::{PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
 use crate::parcel::{DeliveryStatus, Item, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
+use crate::receipts::Receipts;
 use crate::settings::{self, CarrierUpdate, SettingsForm, Snapshot};
 use crate::stats::Stats;
 use crate::store::{SaveOutcome, Store};
@@ -46,6 +47,8 @@ pub struct AppState {
     /// add-parcel form and stands in for a missing delivery postcode when
     /// refreshing a parcel.
     pub default_postcode: Option<String>,
+    /// Order receipts to fill in parcel contents from, when configured.
+    pub receipts_dir: Option<PathBuf>,
     /// Gap between poll rounds, shown on the detail view so a parcel's
     /// staleness is legible. One global interval covers every carrier.
     pub poll_interval: std::time::Duration,
@@ -59,6 +62,32 @@ pub struct AppState {
 impl AppState {
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_path, path)
+    }
+
+    /// The receipts index, reread per request like the parcels so new
+    /// receipts show up without a restart.
+    fn receipts(&self) -> Result<Receipts> {
+        match &self.receipts_dir {
+            Some(dir) => Receipts::load(dir),
+            None => Ok(Receipts::default()),
+        }
+    }
+
+    /// Every parcel, with its contents filled in from receipts.
+    fn load_parcels(&self) -> Result<Vec<Parcel>> {
+        let mut parcels = self.store.load_all()?;
+        let receipts = self.receipts()?;
+        parcels.iter_mut().for_each(|p| receipts.apply(p));
+        Ok(parcels)
+    }
+
+    /// One parcel, with its contents filled in from receipts.
+    fn load_parcel(&self, tracking_number: &str) -> Result<Option<Parcel>> {
+        let Some(mut parcel) = self.store.load(tracking_number)? else {
+            return Ok(None);
+        };
+        self.receipts()?.apply(&mut parcel);
+        Ok(Some(parcel))
     }
 }
 
@@ -188,7 +217,7 @@ fn apply_filter(
 }
 
 async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
-    let parcels = match state.store.load_all() {
+    let parcels = match state.load_parcels() {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
@@ -484,7 +513,7 @@ async fn parcel_detail(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,
 ) -> Response {
-    let parcel = match state.store.load(&tracking) {
+    let parcel = match state.load_parcel(&tracking) {
         Ok(Some(parcel)) => parcel,
         Ok(None) => return not_found(),
         Err(e) => return internal_error("loading parcel", e),
@@ -988,7 +1017,7 @@ impl ParcelSummary {
 }
 
 async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
-    let parcels = match state.store.load_all() {
+    let parcels = match state.load_parcels() {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
@@ -1009,7 +1038,7 @@ async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQue
 }
 
 async fn api_stats(State(state): State<AppState>) -> Response {
-    let parcels = match state.store.load_all() {
+    let parcels = match state.load_parcels() {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
@@ -1017,7 +1046,7 @@ async fn api_stats(State(state): State<AppState>) -> Response {
 }
 
 async fn stats_page(State(state): State<AppState>) -> Response {
-    let parcels = match state.store.load_all() {
+    let parcels = match state.load_parcels() {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
@@ -2020,6 +2049,7 @@ mod tests {
             retain_days: 90,
             stale_after_days: 365,
             default_postcode: None,
+            receipts_dir: None,
             poll_interval: std::time::Duration::from_secs(3600),
             config: None,
         }
@@ -3101,6 +3131,7 @@ mod tests {
             retain_days: 90,
             stale_after_days: 365,
             default_postcode: None,
+            receipts_dir: None,
             poll_interval: std::time::Duration::from_secs(3600),
             config: None,
         }
@@ -3754,6 +3785,141 @@ mod tests {
         assert_eq!(amz["merchant"], json!("Amazon"));
     }
 
+    /// Parcels that only name their order, with the receipts that list
+    /// what is in them.
+    fn receipts_dirs() -> (tempfile::TempDir, AppState) {
+        let tmp = tempfile::tempdir().unwrap();
+        let parcels = tmp.path().join("parcels");
+        let receipts = tmp.path().join("receipts");
+        std::fs::create_dir_all(&parcels).unwrap();
+        std::fs::create_dir_all(receipts.join("2025")).unwrap();
+        for (name, body) in [
+            (
+                "TQ1.json",
+                json!({
+                    "trackingNumber": "TQ1",
+                    "deliveryStatus": "OnItsWay",
+                    "orderNumber": "ORD-1",
+                    "provider": {"@id": "royal-mail", "name": "Royal Mail"},
+                    "receivedAt": "2026-08-29T09:00:00Z"
+                }),
+            ),
+            (
+                "202-0031191-0905130.json",
+                json!({
+                    "trackingNumber": "202-0031191-0905130",
+                    "deliveryStatus": "OnItsWay",
+                    "provider": {"@id": "amazon-uk", "name": "Amazon"},
+                    "receivedAt": "2026-08-28T09:00:00Z"
+                }),
+            ),
+        ] {
+            std::fs::write(parcels.join(name), serde_json::to_vec(&body).unwrap()).unwrap();
+        }
+        for (name, body) in [
+            (
+                "2025/pimoroni.json",
+                json!({
+                    "@type": "Order",
+                    "merchant": "Pimoroni",
+                    "orderNumber": "ORD-1",
+                    "orderedItem": {"@type": "OrderItem",
+                                    "orderedItem": {"@type": "Product", "name": "Pico W"}}
+                }),
+            ),
+            (
+                "2025/amazon.json",
+                json!({
+                    "@type": "Order",
+                    "merchant": "Amazon",
+                    "orderNumber": "202-0031191-0905130",
+                    "orderedItem": [
+                        {"@type": "OrderItem", "orderQuantity": 1,
+                         "orderedItem": {"@type": "Product", "name": "T Shirt"}},
+                        {"@type": "OrderItem", "orderQuantity": 1,
+                         "orderedItem": {"@type": "Product", "name": "Socks"}}
+                    ],
+                    "receivedAt": "2025-03-06T01:02:44Z"
+                }),
+            ),
+        ] {
+            std::fs::write(receipts.join(name), serde_json::to_vec(&body).unwrap()).unwrap();
+        }
+        let mut state = test_state(&parcels);
+        state.receipts_dir = Some(receipts);
+        (tmp, state)
+    }
+
+    async fn get_with(state: AppState, uri: &str) -> String {
+        let response = router(state)
+            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        body_string(response).await
+    }
+
+    #[tokio::test]
+    async fn index_fills_in_contents_from_receipts() {
+        let (_tmp, state) = receipts_dirs();
+        let body = get_with(state, "/").await;
+        assert!(
+            body.contains(
+                "<a href=\"/parcel/TQ1\">Pico W</a><span class=\"sender\">Pimoroni</span>"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "<a href=\"/parcel/202-0031191-0905130\" title=\"T Shirt; Socks\">\
+                 T Shirt and 1 more</a><span class=\"sender\">Amazon</span>"
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_search_matches_items_from_receipts() {
+        let (_tmp, state) = receipts_dirs();
+        let body = get_with(state, "/?q=socks").await;
+        assert!(body.contains("202-0031191-0905130"), "{body}");
+        assert!(!body.contains("TQ1"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_lists_contents_from_the_receipt() {
+        let (_tmp, state) = receipts_dirs();
+        let body = get_with(state, "/parcel/TQ1").await;
+        assert!(
+            body.contains("<ul class=\"items\">\n<li>Pico W</li>\n</ul>"),
+            "{body}"
+        );
+        assert!(body.contains("<dd>Pimoroni</dd>"), "{body}");
+        assert!(body.contains("<dd>ORD-1</dd>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn stats_count_merchants_from_receipts() {
+        let (_tmp, state) = receipts_dirs();
+        let body = get_with(state, "/api/stats").await;
+        let stats: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            stats["by_merchant"],
+            json!([{"label": "Amazon", "count": 1}, {"label": "Pimoroni", "count": 1}])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_missing_receipts_dir_is_an_error() {
+        let (tmp, mut state) = receipts_dirs();
+        state.receipts_dir = Some(tmp.path().join("gone"));
+        let response = router(state)
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
     #[tokio::test]
     async fn index_filter_by_status_narrows_results() {
         let tmp = mixed_dir();
@@ -3893,6 +4059,7 @@ mod tests {
             retain_days: 90,
             stale_after_days: 365,
             default_postcode: None,
+            receipts_dir: None,
             poll_interval: std::time::Duration::from_secs(3600),
             config: Some(Arc::new(std::sync::Mutex::new(config))),
         };

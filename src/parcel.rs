@@ -591,7 +591,7 @@ fn parse_items(value: &Value) -> Vec<Item> {
 }
 
 /// The name of an `Organization`, or a bare string standing in for one.
-fn name_of(value: &Value) -> Option<String> {
+pub(crate) fn name_of(value: &Value) -> Option<String> {
     match value {
         Value::Object(obj) => str_field(obj, "name"),
         Value::String(s) => Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_string),
@@ -599,7 +599,7 @@ fn name_of(value: &Value) -> Option<String> {
     }
 }
 
-fn str_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
+pub(crate) fn str_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
     let s = obj.get(key)?.as_str()?.trim();
     if s.is_empty() {
         None
