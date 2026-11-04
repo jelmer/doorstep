@@ -540,7 +540,14 @@ async fn parcel_detail(
     }
 
     body.push_str("<dl>\n");
-    body.push_str(&definition("Tracking number", &parcel.tracking_number));
+    match parcel.tracking_url() {
+        Some(url) => body.push_str(&format!(
+            "<dt>Tracking number</dt><dd><a href=\"{}\" rel=\"noopener noreferrer\">{}</a></dd>\n",
+            escape(&url),
+            escape(&parcel.tracking_number),
+        )),
+        None => body.push_str(&definition("Tracking number", &parcel.tracking_number)),
+    }
     body.push_str(&definition("Carrier", parcel.carrier_label()));
     if let Some(merchant) = &parcel.merchant {
         body.push_str(&definition("From", merchant));
@@ -571,15 +578,11 @@ async fn parcel_detail(
             &polled.format("%Y-%m-%d %H:%M").to_string(),
         ));
     }
-    if let Some(url) = parcel.tracking_url() {
-        body.push_str(&format!(
-            "<dt>Track</dt><dd><a href=\"{u}\" rel=\"noopener noreferrer\">{u}</a></dd>\n",
-            u = escape(&url)
-        ));
-    } else if parcel
-        .carrier_id
-        .as_deref()
-        .is_some_and(crate::tracking_url::carrier_needs_postcode)
+    if parcel.tracking_url().is_none()
+        && parcel
+            .carrier_id
+            .as_deref()
+            .is_some_and(crate::tracking_url::carrier_needs_postcode)
         && parcel.postcode.is_none()
     {
         // The tracking template needs a postcode we don't have. Prompt
@@ -2446,6 +2449,29 @@ mod tests {
         .unwrap();
         let (_, body) = get(tmp.path(), "/parcel/TQ123GB").await;
         assert!(!body.contains("<h2>Pickup</h2>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_links_the_tracking_number_to_the_carrier() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("A1B2.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "A1B2",
+                "trackingUrl": "https://example.org/track?n=A1B2"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, body) = get(tmp.path(), "/parcel/A1B2").await;
+        assert!(
+            body.contains(
+                "<dt>Tracking number</dt><dd><a href=\"https://example.org/track?n=A1B2\" \
+                 rel=\"noopener noreferrer\">A1B2</a></dd>"
+            ),
+            "{body}"
+        );
+        assert!(!body.contains("<dt>Track</dt>"), "{body}");
     }
 
     #[tokio::test]
