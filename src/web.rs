@@ -22,7 +22,7 @@ use tracing::error;
 
 use crate::carriers::{PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
-use crate::parcel::{DeliveryStatus, Parcel};
+use crate::parcel::{DeliveryStatus, Item, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
 use crate::settings::{self, CarrierUpdate, SettingsForm, Snapshot};
 use crate::stats::Stats;
@@ -466,6 +466,9 @@ async fn parcel_detail(
     if let Some(merchant) = &parcel.merchant {
         body.push_str(&definition("From", merchant));
     }
+    if let Some(order_number) = &parcel.order_number {
+        body.push_str(&definition("Order number", order_number));
+    }
     if let Some(expected) = parcel.expected_arrival {
         let formatted = expected.format("%A %-d %B %Y").to_string();
         if parcel.is_overdue(now) {
@@ -543,35 +546,12 @@ async fn parcel_detail(
         body.push_str("</dl>\n");
     }
 
-    if let Some(item) = parcel.item_shipped() {
-        let name = item.get("name").and_then(Value::as_str);
-        let image = item.get("image").and_then(|v| match v {
-            Value::String(s) => Some(s.as_str()),
-            // schema.org allows image to be a URL or an ImageObject;
-            // handle the object form by looking for `contentUrl`.
-            Value::Object(o) => o.get("contentUrl").and_then(Value::as_str),
-            _ => None,
-        });
-        let url = item.get("url").and_then(Value::as_str);
-        if name.is_some() || image.is_some() {
-            body.push_str("<h2>Item</h2>\n");
-            if let Some(src) = image {
-                body.push_str(&format!(
-                    "<p><img src=\"{}\" alt=\"\" style=\"max-height:8rem\"></p>\n",
-                    escape(src),
-                ));
-            }
-            if let Some(name) = name {
-                match url {
-                    Some(u) => body.push_str(&format!(
-                        "<p><a href=\"{}\" rel=\"noopener noreferrer\">{}</a></p>\n",
-                        escape(u),
-                        escape(name),
-                    )),
-                    None => body.push_str(&format!("<p>{}</p>\n", escape(name))),
-                }
-            }
+    if !parcel.items.is_empty() {
+        body.push_str("<h2>Contents</h2>\n<ul class=\"items\">\n");
+        for item in &parcel.items {
+            body.push_str(&item_entry(item));
         }
+        body.push_str("</ul>\n");
     }
 
     body.push_str("<h2>History</h2>\n");
@@ -703,6 +683,23 @@ fn every(interval: std::time::Duration) -> String {
     } else {
         format!("Every {n} {unit}s")
     }
+}
+
+fn item_entry(item: &Item) -> String {
+    let image = item
+        .image
+        .as_deref()
+        .map(|src| format!("<img src=\"{}\" alt=\"\">", escape(src)))
+        .unwrap_or_default();
+    let name = match item.url.as_deref() {
+        Some(url) => format!(
+            "<a href=\"{}\" rel=\"noopener noreferrer\">{}</a>",
+            escape(url),
+            escape(&item.name),
+        ),
+        None => escape(&item.name),
+    };
+    format!("<li>{image}{name}</li>\n")
 }
 
 fn definition(term: &str, value: &str) -> String {
@@ -1606,6 +1603,8 @@ td.overdue, dd.overdue { color: #c62828; font-weight: 600; }
 dt { font-weight: 600; font-size: 0.85rem; opacity: 0.7; }
 dd { margin: 0 0 0.6rem 0; }
 .action { margin-left: 0.5rem; }
+ul.items { padding-left: 1.2rem; }
+ul.items img { display: block; max-height: 8rem; margin: 0.3rem 0; }
 .error { color: #c62828; font-weight: 600; }
 form label { display: inline-block; }
 form input[type=\"text\"], form input[type=\"password\"], form select { min-width: 20rem; padding: 0.2rem 0.3rem; }
@@ -2382,9 +2381,46 @@ mod tests {
         )
         .unwrap();
         let (_, body) = get(tmp.path(), "/parcel/A1B2").await;
-        assert!(body.contains("<h2>Item</h2>"), "{body}");
-        assert!(body.contains("Nikon Z6 III"), "{body}");
-        assert!(body.contains("example.org/z6.jpg"), "{body}");
+        assert!(body.contains("<h2>Contents</h2>"), "{body}");
+        assert!(
+            body.contains(
+                "<li><img src=\"https://example.org/z6.jpg\" alt=\"\">\
+                 <a href=\"https://example.org/z6\" rel=\"noopener noreferrer\">\
+                 Nikon Z6 III</a></li>"
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detail_lists_every_item_when_itemshipped_is_an_array() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("A1B2.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "A1B2",
+                "merchant": {"@type": "Organization", "name": "The White Company"},
+                "itemShipped": [
+                    {"@type": "Product", "name": "Towel"},
+                    {"@type": "Product", "name": "Candle"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, body) = get(tmp.path(), "/parcel/A1B2").await;
+        assert!(
+            body.contains("<ul class=\"items\">\n<li>Towel</li>\n<li>Candle</li>\n</ul>"),
+            "{body}"
+        );
+        assert!(body.contains("<dd>The White Company</dd>"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_omits_contents_without_items() {
+        let tmp = populated_dir();
+        let (_, body) = get(tmp.path(), "/parcel/TQ123GB").await;
+        assert!(!body.contains("<h2>Contents</h2>"), "{body}");
     }
 
     #[tokio::test]

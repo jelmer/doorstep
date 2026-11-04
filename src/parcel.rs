@@ -111,13 +111,42 @@ pub struct Parcel {
     /// tracking number.
     pub postcode: Option<String>,
     pub description: Option<String>,
+    /// Who sent the parcel: the shop, not the carrier.
     pub merchant: Option<String>,
+    /// The order this parcel belongs to, when the record names one.
+    pub order_number: Option<String>,
+    /// What is in the parcel, from `itemShipped`.
+    pub items: Vec<Item>,
     pub received_at: Option<DateTime<Utc>>,
     pub expected_arrival: Option<NaiveDate>,
     pub delivered_at: Option<DateTime<Utc>>,
     pub last_polled: Option<DateTime<Utc>>,
     pub events: Vec<TrackingEvent>,
     pub raw: Value,
+}
+
+/// One product in a parcel, from a schema.org `Product`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Item {
+    pub name: String,
+    pub url: Option<String>,
+    pub image: Option<String>,
+}
+
+impl Item {
+    /// Read a `Product`, which is only useful to us when it has a name.
+    pub(crate) fn from_product(value: &Value) -> Option<Self> {
+        let obj = value.as_object()?;
+        Some(Self {
+            name: str_field(obj, "name")?,
+            url: str_field(obj, "url"),
+            // schema.org allows image to be a URL or an ImageObject.
+            image: obj.get("image").and_then(|v| match v {
+                Value::Object(o) => str_field(o, "contentUrl"),
+                _ => v.as_str().map(str::to_string),
+            }),
+        })
+    }
 }
 
 /// One entry from the record's `history` array: a status the parcel
@@ -203,11 +232,12 @@ impl Parcel {
             description: str_field(obj, "description").or_else(|| str_field(obj, "name")),
             merchant: obj
                 .get("partOfOrder")
-                .and_then(Value::as_object)
                 .and_then(|o| o.get("seller"))
-                .and_then(Value::as_object)
-                .and_then(|s| str_field(s, "name"))
-                .or_else(|| str_field(obj, "seller")),
+                .and_then(name_of)
+                .or_else(|| obj.get("merchant").and_then(name_of))
+                .or_else(|| obj.get("seller").and_then(name_of)),
+            order_number: str_field(obj, "orderNumber"),
+            items: obj.get("itemShipped").map(parse_items).unwrap_or_default(),
             received_at: obj
                 .get("receivedAt")
                 .and_then(Value::as_str)
@@ -355,12 +385,14 @@ impl Parcel {
         crate::tracking_url::carrier_label(id).unwrap_or(id)
     }
 
-    /// The schema.org `itemShipped` block, when the extractor filled
-    /// one in. Returned as raw JSON so callers pick out whichever
-    /// `Product` sub-fields (`name`, `image`, `url`) they care about
-    /// without us modelling `Product` here.
-    pub fn item_shipped(&self) -> Option<&Value> {
-        self.raw.get("itemShipped").filter(|v| !v.is_null())
+    /// The order number to look the parcel's receipt up by.
+    ///
+    /// Amazon records carry no `orderNumber`: the order number is what
+    /// they file under as the tracking number instead.
+    pub fn order_key(&self) -> &str {
+        self.order_number
+            .as_deref()
+            .unwrap_or(&self.tracking_number)
     }
 
     /// The latest event's pickup info, when any. Wraps a lookup that
@@ -546,6 +578,24 @@ fn parse_event(value: &Value) -> TrackingEvent {
             .get("availableThrough")
             .and_then(Value::as_str)
             .and_then(parse_timestamp),
+    }
+}
+
+/// Products from an `itemShipped`, which extractors write as either a
+/// single `Product` or an array of them.
+fn parse_items(value: &Value) -> Vec<Item> {
+    match value {
+        Value::Array(entries) => entries.iter().filter_map(Item::from_product).collect(),
+        _ => Item::from_product(value).into_iter().collect(),
+    }
+}
+
+/// The name of an `Organization`, or a bare string standing in for one.
+fn name_of(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(obj) => str_field(obj, "name"),
+        Value::String(s) => Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_string),
+        _ => None,
     }
 }
 
@@ -816,6 +866,90 @@ mod tests {
         assert_eq!(parcel.events.len(), 1);
         assert_eq!(parcel.events[0].source.as_deref(), Some("mail"));
         assert!(parcel.is_active());
+    }
+
+    #[test]
+    fn merchant_comes_from_the_order_seller_first() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "TQ1",
+            "partOfOrder": {"seller": {"@type": "Organization", "name": "Acme"}},
+            "merchant": "Other"
+        }));
+        assert_eq!(parcel.merchant.as_deref(), Some("Acme"));
+    }
+
+    #[test]
+    fn merchant_reads_a_string_or_an_organization() {
+        let cases = [
+            (json!({"merchant": "Pimoroni"}), "Pimoroni"),
+            (
+                json!({"merchant": {"@type": "Organization", "name": "The White Company"}}),
+                "The White Company",
+            ),
+            (json!({"seller": "Acme"}), "Acme"),
+            (
+                json!({"seller": {"@type": "Organization", "name": "Acme Ltd"}}),
+                "Acme Ltd",
+            ),
+            (json!({"partOfOrder": {"seller": "Shop"}}), "Shop"),
+        ];
+        for (mut record, want) in cases {
+            record["trackingNumber"] = json!("TQ1");
+            assert_eq!(parcel_from(record).merchant.as_deref(), Some(want));
+        }
+    }
+
+    #[test]
+    fn a_blank_merchant_is_none() {
+        let parcel = parcel_from(json!({"trackingNumber": "TQ1", "merchant": "  "}));
+        assert_eq!(parcel.merchant, None);
+    }
+
+    #[test]
+    fn items_read_a_single_product() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "TQ1",
+            "itemShipped": {
+                "@type": "Product",
+                "name": "Camera",
+                "url": "https://example.org/cam",
+                "image": {"@type": "ImageObject", "contentUrl": "https://example.org/cam.jpg"}
+            }
+        }));
+        assert_eq!(
+            parcel.items,
+            vec![Item {
+                name: "Camera".into(),
+                url: Some("https://example.org/cam".into()),
+                image: Some("https://example.org/cam.jpg".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn items_read_an_array_and_skip_nameless_entries() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "TQ1",
+            "itemShipped": [
+                {"@type": "Product", "name": "T Shirt"},
+                {"@type": "Product"},
+                {"@type": "Product", "name": "Socks", "image": "https://example.org/s.jpg"}
+            ]
+        }));
+        let names: Vec<_> = parcel.items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, vec!["T Shirt", "Socks"]);
+        assert_eq!(
+            parcel.items[1].image.as_deref(),
+            Some("https://example.org/s.jpg")
+        );
+    }
+
+    #[test]
+    fn order_key_prefers_the_order_number() {
+        let parcel = parcel_from(json!({"trackingNumber": "TQ1", "orderNumber": "ORD-9"}));
+        assert_eq!(parcel.order_key(), "ORD-9");
+        let parcel = parcel_from(json!({"trackingNumber": "202-1234567-1234567"}));
+        assert_eq!(parcel.order_key(), "202-1234567-1234567");
     }
 
     #[test]
