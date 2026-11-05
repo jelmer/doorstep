@@ -6,20 +6,20 @@ use clap::Parser;
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
-use mailroom::carriers;
-use mailroom::config::Config;
-use mailroom::poller::Poller;
-use mailroom::store::Store;
-use mailroom::web::{self, AppState};
+use doorstep::carriers;
+use doorstep::config::Config;
+use doorstep::poller::Poller;
+use doorstep::store::Store;
+use doorstep::web::{self, AppState};
 
 #[derive(Parser)]
 #[command(
-    name = "mailroom",
+    name = "doorstep",
     version,
     about = "Parcel dashboard and carrier poller"
 )]
 struct Args {
-    /// Config file. Defaults to $XDG_CONFIG_HOME/mailroom/config.toml.
+    /// Config file. Defaults to $XDG_CONFIG_HOME/doorstep/config.toml.
     #[arg(long)]
     config: Option<PathBuf>,
 
@@ -31,7 +31,7 @@ struct Args {
     /// Permission bits for the unix socket, in octal. Defaults to 0666
     /// so a reverse proxy running as another user can connect. Ignored
     /// for TCP listens.
-    #[arg(long, value_parser = mailroom::config::parse_octal_mode)]
+    #[arg(long, value_parser = doorstep::config::parse_octal_mode)]
     socket_mode: Option<u32>,
 
     /// Serve the dashboard without polling carriers.

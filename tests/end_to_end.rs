@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use mailroom::carriers::{Carrier, Registry};
-use mailroom::parcel::{DeliveryStatus, StatusUpdate};
-use mailroom::poller::Poller;
-use mailroom::store::Store;
-use mailroom::web::{AppState, router};
+use doorstep::carriers::{Carrier, Registry};
+use doorstep::parcel::{DeliveryStatus, StatusUpdate};
+use doorstep::poller::Poller;
+use doorstep::store::Store;
+use doorstep::web::{AppState, router};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -85,7 +85,7 @@ fn parcels_dir() -> tempfile::TempDir {
 fn state(dir: &std::path::Path) -> AppState {
     AppState {
         store: Arc::new(Store::new(dir.to_path_buf())),
-        carriers: mailroom::carriers::shared(Registry::new()),
+        carriers: doorstep::carriers::shared(Registry::new()),
         base_path: String::new(),
         retain_days: 3650,
         stale_after_days: 365,
@@ -178,7 +178,7 @@ async fn polling_moves_a_parcel_from_current_to_previous() {
 
     Poller::new(
         Arc::clone(&store),
-        mailroom::carriers::shared(registry),
+        doorstep::carriers::shared(registry),
         std::time::Duration::from_secs(3600),
     )
     // The fixtures carry fixed dates; don't let them age out.
@@ -213,7 +213,7 @@ async fn a_second_poll_after_delivery_changes_nothing() {
     }));
     let poller = Poller::new(
         Arc::clone(&store),
-        mailroom::carriers::shared(registry),
+        doorstep::carriers::shared(registry),
         std::time::Duration::from_secs(3600),
     )
     // The fixtures carry fixed dates; don't let them age out.
@@ -238,7 +238,7 @@ async fn detail_page_shows_history_with_provenance() {
     }));
     Poller::new(
         store,
-        mailroom::carriers::shared(registry),
+        doorstep::carriers::shared(registry),
         std::time::Duration::from_secs(3600),
     )
     // The fixtures carry fixed dates; don't let them age out.

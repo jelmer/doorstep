@@ -171,7 +171,7 @@ struct Package {
 struct RetailDeliveryLocation {
     /// Human-readable name of the point (e.g. "Bruna Amsterdam CS").
     /// The consumer API exposes richer fields (address, opening hours,
-    /// map coordinates) that mailroom deliberately doesn't touch --
+    /// map coordinates) that doorstep deliberately doesn't touch --
     /// they'd bloat the record for no dashboard value.
     #[serde(default)]
     name: Option<String>,

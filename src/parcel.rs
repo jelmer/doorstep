@@ -4,7 +4,7 @@
 //! as loose schema.org `ParcelDelivery` JSON, merging follow-up emails
 //! onto the same record and appending to a `history` array. We read
 //! those files, and when a carrier poll turns up a newer status we
-//! merge it back using the same semantics so mailsift and mailroom
+//! merge it back using the same semantics so mailsift and doorstep
 //! stay interchangeable writers of the same file.
 
 use std::fs;
@@ -97,7 +97,7 @@ impl DeliveryStatus {
 
 /// A parcel record loaded from disk. The full JSON is retained in
 /// `raw` so that a merge-back preserves every field an extractor set,
-/// including ones mailroom knows nothing about.
+/// including ones doorstep knows nothing about.
 #[derive(Debug, Clone)]
 pub struct Parcel {
     pub path: PathBuf,

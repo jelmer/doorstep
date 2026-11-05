@@ -333,7 +333,7 @@ pub fn build_client(carrier: &str) -> Result<reqwest::Client> {
     use anyhow::Context;
     reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
-        .user_agent(concat!("mailroom/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("doorstep/", env!("CARGO_PKG_VERSION")))
         .build()
         .with_context(|| format!("building HTTP client for {carrier}"))
 }
@@ -427,7 +427,7 @@ mod tests {
     fn every_offered_carrier_is_described() {
         // The add-parcel dropdown and this table are separate lists,
         // and drifted: Amazon and bol.com were offered in the form but
-        // absent here, so their detail pages claimed mailroom had
+        // absent here, so their detail pages claimed doorstep had
         // never heard of them.
         for (id, _) in crate::tracking_url::KNOWN_CARRIERS {
             assert!(
@@ -468,7 +468,7 @@ mod tests {
     fn amazon_marketplaces_are_known_but_not_polled() {
         // Amazon is the bulk of a typical parcels directory, so a
         // missing entry showed on most detail pages as "not a carrier
-        // mailroom knows about" rather than saying why it isn't polled.
+        // doorstep knows about" rather than saying why it isn't polled.
         for id in [
             "amazon-uk",
             "amazon-de",

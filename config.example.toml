@@ -1,6 +1,6 @@
-# mailroom config.
+# doorstep config.
 #
-# Loaded from $XDG_CONFIG_HOME/mailroom/config.toml when present; pass
+# Loaded from $XDG_CONFIG_HOME/doorstep/config.toml when present; pass
 # --config <path> to override.
 
 # Directory of <tracking-number>.json parcel records. This is the same
@@ -45,14 +45,14 @@ retain_days = 90
 stale_after_days = 30
 
 # URL prefix when served behind a reverse proxy under a sub-path.
-# base_path = "/mailroom"
+# base_path = "/doorstep"
 
 # Where the settings panel writes new carrier secrets when you enter
 # them through the web UI. Defaults to
-# $XDG_STATE_HOME/mailroom/secrets (or ~/.local/state/mailroom/secrets).
+# $XDG_STATE_HOME/doorstep/secrets (or ~/.local/state/doorstep/secrets).
 # Any *_file already referenced from a carrier section is used in
 # place; this only controls the destination for newly saved secrets.
-# secrets_dir = "/etc/mailroom/secrets"
+# secrets_dir = "/etc/doorstep/secrets"
 
 # Your own defaults. Currently just a postcode: carriers like DPD key
 # their lookups on parcel number plus postcode. It prefills the
@@ -71,33 +71,33 @@ stale_after_days = 30
 # poll_interval high if that is your tier.
 # [royal_mail]
 # client_id = "..."
-# client_secret_file = "/etc/mailroom/royalmail.secret"
+# client_secret_file = "/etc/doorstep/royalmail.secret"
 
 # DHL Unified Shipment Tracking. Self-signup, free tier is 250 calls a
 # day and one call per five seconds.
 # [dhl]
-# api_key_file = "/etc/mailroom/dhl.key"
+# api_key_file = "/etc/doorstep/dhl.key"
 
 # UPS Tracking API. Self-signup, but needs a UPS.com account with a
 # linked account number. UPS publish no rate limits.
 # [ups]
 # client_id = "..."
-# client_secret_file = "/etc/mailroom/ups.secret"
+# client_secret_file = "/etc/doorstep/ups.secret"
 
 # FedEx Track API. Self-signup; production access needs a FedEx
 # account number.
 # [fedex]
 # client_id = "..."
-# client_secret_file = "/etc/mailroom/fedex.secret"
+# client_secret_file = "/etc/doorstep/fedex.secret"
 
 # USPS Tracking API v3. Needs a Business Customer Gateway account.
 # Note v3 retires on 31 July 2027 in favour of the incompatible v3r2.
 # [usps]
 # client_id = "..."
-# client_secret_file = "/etc/mailroom/usps.secret"
+# client_secret_file = "/etc/doorstep/usps.secret"
 
 # DPD UK and PostNL need no credentials: they use unauthenticated
-# consumer-site endpoints, and mailroom always polls them for parcels
+# consumer-site endpoints, and doorstep always polls them for parcels
 # whose provider matches. Both are undocumented and may break without
 # notice. DPD keys lookups on parcel number plus postcode; PostNL on
 # barcode plus postcode with the country assumed to be NL. Either way,

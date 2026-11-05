@@ -243,7 +243,7 @@ fn write_secret(path: &Path, secret: &str) -> Result<()> {
         .parent()
         .with_context(|| format!("secret path {} has no parent", path.display()))?;
     let mut tmp = tempfile::Builder::new()
-        .prefix(".mailroom-secret-")
+        .prefix(".doorstep-secret-")
         .tempfile_in(parent)
         .with_context(|| format!("creating temp secret in {}", parent.display()))?;
     tmp.as_file_mut()
@@ -269,7 +269,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("config path {} has no parent", path.display()))?;
     fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     let mut tmp = tempfile::Builder::new()
-        .prefix(".mailroom-config-")
+        .prefix(".doorstep-config-")
         .tempfile_in(parent)
         .with_context(|| format!("creating temp config in {}", parent.display()))?;
     // `tempfile` opens 0600; the on-disk config is world-readable by

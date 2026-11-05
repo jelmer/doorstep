@@ -1,16 +1,16 @@
-# mailroom
+# doorstep
 
 A dashboard and carrier-tracking poller for parcels, built on top of
 [mailsift](https://github.com/jelmer/mailsift).
 
 mailsift watches your mail and files each parcel it recognises as
 `<parcels_dir>/<tracking-number>.json`. That record is only ever as
-fresh as the last email the carrier bothered to send. mailroom serves
+fresh as the last email the carrier bothered to send. doorstep serves
 an overview of those records over HTTP and keeps them current by
 polling the carriers' own tracking APIs, merging what it learns back
 into the same files.
 
-Both programs are writers of the same directory. mailroom follows
+Both programs are writers of the same directory. doorstep follows
 mailsift's merge semantics exactly: overlay the changed top-level
 fields, append a `history` entry, and leave `receivedAt` alone. A
 history entry carries a `source` so you can tell a status that came
@@ -18,7 +18,7 @@ from an email from one that came from a poll.
 
 ## Running
 
-    mailroom --config /etc/mailroom/config.toml
+    doorstep --config /etc/doorstep/config.toml
 
 By default this serves the dashboard and polls in the same process.
 `--no-poll` serves without polling; `--poll-once` runs a single polling
@@ -34,11 +34,11 @@ round and exits, which is what you want from a systemd timer or cron.
 
     # Or listen on a unix socket, which is what you want behind a
     # reverse proxy on the same host:
-    # listen = "unix:/run/user/1000/mailroom.sock"
+    # listen = "unix:/run/user/1000/doorstep.sock"
     # socket_mode = "0660"
 
     # Optional: mount under a sub-path behind a reverse proxy.
-    # base_path = "/mailroom"
+    # base_path = "/doorstep"
 
     # Optional: mailsift's order receipts, to fill in what is in a
     # parcel whose record only names the order.
@@ -62,7 +62,7 @@ a form for each credentialed carrier, with a Remove button per row.
 A carrier is on iff its credentials are on file, so there is no
 separate enable flag. Saving edits `config.toml` in place with
 `toml_edit` (so any comments you maintain there survive), writes new
-secrets to `secrets_dir` (`$XDG_STATE_HOME/mailroom/secrets` by
+secrets to `secrets_dir` (`$XDG_STATE_HOME/doorstep/secrets` by
 default), and rebuilds the carrier registry in place -- no restart.
 DPD and PostNL are always on -- they need no credentials, so there is
 nothing to save. The panel is unauthenticated; it inherits the trust
@@ -84,7 +84,7 @@ either directly to the internet.
 
 DPD is a special case worth understanding. DPD publish no tracking
 API, but the backend behind their consumer tracking site answers
-unauthenticated. mailroom uses it, and the field names were
+unauthenticated. doorstep uses it, and the field names were
 recovered from their site's JavaScript rather than from any
 specification. There is no contract, no versioning promise and no
 SLA, so it may break or change shape without notice. It also needs a
