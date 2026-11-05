@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::Serialize;
 use serde_json::{Map, Value};
 
@@ -95,6 +95,34 @@ impl DeliveryStatus {
     }
 }
 
+/// One end of a promised delivery window. Carriers report this either
+/// as a bare date (USPS's "we expect it 2026-08-28") or with a time of
+/// day (DPD's "between 12:42 and 13:42"); keeping the two variants
+/// apart means the UI can show the time when there is one without
+/// guessing from a magic midnight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum ExpectedArrival {
+    Date(NaiveDate),
+    DateTime(NaiveDateTime),
+}
+
+impl ExpectedArrival {
+    pub fn date(self) -> NaiveDate {
+        match self {
+            Self::Date(d) => d,
+            Self::DateTime(dt) => dt.date(),
+        }
+    }
+
+    pub fn time(self) -> Option<chrono::NaiveTime> {
+        match self {
+            Self::Date(_) => None,
+            Self::DateTime(dt) => Some(dt.time()),
+        }
+    }
+}
+
 /// A parcel record loaded from disk. The full JSON is retained in
 /// `raw` so that a merge-back preserves every field an extractor set,
 /// including ones mailroom knows nothing about.
@@ -119,6 +147,12 @@ pub struct Parcel {
     pub items: Vec<Item>,
     pub received_at: Option<DateTime<Utc>>,
     pub expected_arrival: Option<NaiveDate>,
+    /// Start of the carrier's promised delivery window, when the
+    /// record gives one. DPD's "we'll be with you between 12:42 and
+    /// 13:42" lives here; bare-date records leave it `None`.
+    pub expected_arrival_from: Option<ExpectedArrival>,
+    /// End of the delivery window, matching `expected_arrival_from`.
+    pub expected_arrival_until: Option<ExpectedArrival>,
     pub delivered_at: Option<DateTime<Utc>>,
     pub last_polled: Option<DateTime<Utc>>,
     pub events: Vec<TrackingEvent>,
@@ -179,6 +213,11 @@ pub struct TrackingEvent {
     /// Deadline before the parcel is returned to sender. Maps to
     /// `availableThrough`.
     pub pickup_available_through: Option<DateTime<Utc>>,
+    /// Promised-delivery window as stamped on this event, when the
+    /// source gives one. Carriers like DPD put the "with you between
+    /// 12:42 and 13:42" window on the "Out for delivery" event.
+    pub expected_arrival_from: Option<ExpectedArrival>,
+    pub expected_arrival_until: Option<ExpectedArrival>,
 }
 
 impl Parcel {
@@ -212,11 +251,16 @@ impl Parcel {
             .map(DeliveryStatus::parse)
             .unwrap_or(DeliveryStatus::Unknown);
 
-        let events = obj
+        let events: Vec<TrackingEvent> = obj
             .get("history")
             .and_then(Value::as_array)
             .map(|entries| entries.iter().map(parse_event).collect())
             .unwrap_or_default();
+
+        let (expected_arrival_from, expected_arrival_until) = read_expected_window(obj, &events);
+        let expected_arrival = expected_arrival_until
+            .or(expected_arrival_from)
+            .map(ExpectedArrival::date);
 
         Ok(Self {
             tracking_number,
@@ -242,11 +286,9 @@ impl Parcel {
                 .get("receivedAt")
                 .and_then(Value::as_str)
                 .and_then(parse_timestamp),
-            expected_arrival: obj
-                .get("expectedArrivalUntil")
-                .or_else(|| obj.get("expectedArrivalFrom"))
-                .and_then(Value::as_str)
-                .and_then(parse_date),
+            expected_arrival,
+            expected_arrival_from,
+            expected_arrival_until,
             delivered_at: obj
                 .get("actualDeliveryTime")
                 .and_then(Value::as_str)
@@ -552,6 +594,8 @@ fn parse_event(value: &Value) -> TrackingEvent {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            expected_arrival_from: None,
+            expected_arrival_until: None,
         };
     };
     TrackingEvent {
@@ -578,6 +622,14 @@ fn parse_event(value: &Value) -> TrackingEvent {
             .get("availableThrough")
             .and_then(Value::as_str)
             .and_then(parse_timestamp),
+        expected_arrival_from: obj
+            .get("expectedArrivalFrom")
+            .and_then(Value::as_str)
+            .and_then(parse_expected_arrival),
+        expected_arrival_until: obj
+            .get("expectedArrivalUntil")
+            .and_then(Value::as_str)
+            .and_then(parse_expected_arrival),
     }
 }
 
@@ -614,11 +666,53 @@ fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
         .map(|dt| dt.with_timezone(&Utc))
 }
 
-fn parse_date(raw: &str) -> Option<NaiveDate> {
-    // Extractors emit either a bare date or a full timestamp.
-    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-        .ok()
-        .or_else(|| parse_timestamp(raw).map(|dt| dt.date_naive()))
+/// Parse a date-or-datetime field as an `ExpectedArrival`, preserving
+/// whether the source carried a time of day. Accepts bare dates,
+/// full RFC 3339 timestamps, and naive datetimes like
+/// `2026-11-05T12:42:00` (DPD gives delivery windows in local time
+/// with no zone).
+fn parse_expected_arrival(raw: &str) -> Option<ExpectedArrival> {
+    if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
+        return Some(ExpectedArrival::Date(date));
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S") {
+        return Some(ExpectedArrival::DateTime(dt));
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Some(ExpectedArrival::DateTime(dt));
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(ExpectedArrival::DateTime(dt.naive_utc()));
+    }
+    None
+}
+
+/// Pull the delivery window off the top-level record, falling back to
+/// the most recent history entry that carries one. mailsift stamps
+/// expected-arrival fields onto a history entry as each tracking mail
+/// arrives; it doesn't always copy them to the top level, so the
+/// freshest window can be a few entries deep.
+fn read_expected_window(
+    obj: &Map<String, Value>,
+    events: &[TrackingEvent],
+) -> (Option<ExpectedArrival>, Option<ExpectedArrival>) {
+    let top_from = obj
+        .get("expectedArrivalFrom")
+        .and_then(Value::as_str)
+        .and_then(parse_expected_arrival);
+    let top_until = obj
+        .get("expectedArrivalUntil")
+        .and_then(Value::as_str)
+        .and_then(parse_expected_arrival);
+    if top_from.is_some() || top_until.is_some() {
+        return (top_from, top_until);
+    }
+    for event in events.iter().rev() {
+        if event.expected_arrival_from.is_some() || event.expected_arrival_until.is_some() {
+            return (event.expected_arrival_from, event.expected_arrival_until);
+        }
+    }
+    (None, None)
 }
 
 #[cfg(test)]
@@ -791,6 +885,49 @@ mod tests {
         // Exactly 365 days is not yet stale; a day later is.
         assert!(!parcel.is_stale(at("2026-08-29T12:00:00Z"), 365));
         assert!(parcel.is_stale(at("2026-08-30T12:00:01Z"), 365));
+    }
+
+    #[test]
+    fn expected_arrival_window_from_history_carries_times() {
+        // The DPD history entry stamps a 12:42-13:42 window on the
+        // "out for delivery" event; the top-level record has no
+        // expected-arrival fields of its own.
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery",
+            "history": [
+                {
+                    "deliveryStatus": "OutForDelivery",
+                    "expectedArrivalFrom": "2026-11-05T12:42:00",
+                    "expectedArrivalUntil": "2026-11-05T13:42:00",
+                    "seen_at": "2026-11-05T09:52:48Z"
+                }
+            ]
+        }));
+        assert_eq!(
+            parcel.expected_arrival,
+            Some(NaiveDate::from_ymd_opt(2026, 11, 5).unwrap())
+        );
+        let from = parcel.expected_arrival_from.unwrap();
+        let until = parcel.expected_arrival_until.unwrap();
+        assert_eq!(
+            from.time(),
+            Some(chrono::NaiveTime::from_hms_opt(12, 42, 0).unwrap())
+        );
+        assert_eq!(
+            until.time(),
+            Some(chrono::NaiveTime::from_hms_opt(13, 42, 0).unwrap())
+        );
+    }
+
+    #[test]
+    fn bare_date_expected_arrival_carries_no_time() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay",
+            "expectedArrivalUntil": "2026-08-20"
+        }));
+        assert_eq!(parcel.expected_arrival_until.unwrap().time(), None);
     }
 
     #[test]
