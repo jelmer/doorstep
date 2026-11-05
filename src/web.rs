@@ -22,7 +22,7 @@ use tracing::error;
 
 use crate::carriers::{PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
-use crate::parcel::{DeliveryStatus, Item, Parcel};
+use crate::parcel::{DeliveryStatus, ExpectedArrival, Item, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
 use crate::receipts::Receipts;
 use crate::settings::{self, CarrierUpdate, SettingsForm, Snapshot};
@@ -556,7 +556,11 @@ async fn parcel_detail(
         body.push_str(&definition("Order number", order_number));
     }
     if let Some(expected) = parcel.expected_arrival {
-        let formatted = expected.format("%A %-d %B %Y").to_string();
+        let formatted = format_expected_arrival(
+            expected,
+            parcel.expected_arrival_from,
+            parcel.expected_arrival_until,
+        );
         if parcel.is_overdue(now) {
             body.push_str(&format!(
                 "<dt>Expected</dt><dd class=\"overdue\">{} <span class=\"badge overdue\">Overdue</span></dd>\n",
@@ -786,6 +790,25 @@ fn item_entry(item: &Item) -> String {
 
 fn definition(term: &str, value: &str) -> String {
     format!("<dt>{}</dt><dd>{}</dd>\n", escape(term), escape(value))
+}
+
+/// Human-readable expected-arrival text. Shows a `12:42-13:42` window
+/// when the carrier gives one, a single time when only one end is
+/// known, and a bare date otherwise.
+fn format_expected_arrival(
+    date: chrono::NaiveDate,
+    from: Option<ExpectedArrival>,
+    until: Option<ExpectedArrival>,
+) -> String {
+    let date_str = date.format("%A %-d %B %Y").to_string();
+    let same_day_time =
+        |ea: ExpectedArrival| (ea.date() == date).then_some(()).and_then(|_| ea.time());
+    match (from.and_then(same_day_time), until.and_then(same_day_time)) {
+        (Some(f), Some(u)) => format!("{date_str}, {}-{}", f.format("%H:%M"), u.format("%H:%M")),
+        (Some(f), None) => format!("{date_str}, from {}", f.format("%H:%M")),
+        (None, Some(u)) => format!("{date_str}, by {}", u.format("%H:%M")),
+        (None, None) => date_str,
+    }
 }
 
 /// Fields on the add-parcel form. Only `tracking_number` is required;
