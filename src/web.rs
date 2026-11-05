@@ -697,7 +697,7 @@ fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Stri
     };
     let Some(info) = info_for(carrier_id) else {
         return format!(
-            "<p class=\"polling\">Status from email only: {} is not a carrier mailroom \
+            "<p class=\"polling\">Status from email only: {} is not a carrier doorstep \
              knows about.</p>\n",
             escape(carrier_id),
         );
@@ -1154,7 +1154,7 @@ fn months_chart(months: &[crate::stats::MonthCount]) -> String {
     out
 }
 
-/// The full on-disk record, so callers can see fields mailroom's own
+/// The full on-disk record, so callers can see fields doorstep's own
 /// model doesn't model.
 async fn api_parcel(State(state): State<AppState>, UrlPath(tracking): UrlPath<String>) -> Response {
     match state.store.load(&tracking) {
@@ -1657,7 +1657,7 @@ fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>{} - mailroom</title>\n<style>{}</style>\n</head>\n<body>\n{}</body>\n</html>\n",
+         <title>{} - doorstep</title>\n<style>{}</style>\n</head>\n<body>\n{}</body>\n</html>\n",
         escape(title),
         STYLE,
         body
@@ -1954,8 +1954,8 @@ mod tests {
     fn base_path_normalisation() {
         assert_eq!(normalise_base_path(""), "");
         assert_eq!(normalise_base_path("/"), "");
-        assert_eq!(normalise_base_path("mailroom"), "/mailroom");
-        assert_eq!(normalise_base_path("/mailroom/"), "/mailroom");
+        assert_eq!(normalise_base_path("doorstep"), "/doorstep");
+        assert_eq!(normalise_base_path("/doorstep/"), "/doorstep");
         assert_eq!(normalise_base_path("  /a/b/  "), "/a/b");
     }
 
@@ -2987,7 +2987,7 @@ mod tests {
     async fn add_submit_redirect_honours_base_path() {
         let tmp = tempfile::tempdir().unwrap();
         let mut state = test_state(tmp.path());
-        state.base_path = "/mailroom".into();
+        state.base_path = "/doorstep".into();
         let response = router(state)
             .oneshot(form_request("/add", "tracking_number=BP1"))
             .await
@@ -2995,7 +2995,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::SEE_OTHER);
         assert_eq!(
             response.headers()[header::LOCATION].to_str().unwrap(),
-            "/mailroom/parcel/BP1"
+            "/doorstep/parcel/BP1"
         );
     }
 
@@ -3119,7 +3119,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let body = body_string(response).await;
         assert!(
-            body.contains("not a carrier mailroom knows about"),
+            body.contains("not a carrier doorstep knows about"),
             "{body}"
         );
     }
@@ -3389,13 +3389,13 @@ mod tests {
     async fn base_path_prefixes_generated_links() {
         let tmp = populated_dir();
         let mut state = test_state(tmp.path());
-        state.base_path = "/mailroom".into();
+        state.base_path = "/doorstep".into();
         let response = router(state)
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap();
         let body = body_string(response).await;
-        assert!(body.contains("href=\"/mailroom/parcel/TQ123GB\""), "{body}");
+        assert!(body.contains("href=\"/doorstep/parcel/TQ123GB\""), "{body}");
     }
 
     #[test]
@@ -3405,8 +3405,8 @@ mod tests {
             Listen::Tcp("127.0.0.1:8080".parse().unwrap())
         );
         assert_eq!(
-            Listen::parse("unix:/run/mailroom.sock").unwrap(),
-            Listen::Unix(PathBuf::from("/run/mailroom.sock"))
+            Listen::parse("unix:/run/doorstep.sock").unwrap(),
+            Listen::Unix(PathBuf::from("/run/doorstep.sock"))
         );
         assert!(Listen::parse("unix:").is_err());
         assert!(Listen::parse("not-an-address").is_err());

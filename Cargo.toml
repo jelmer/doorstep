@@ -1,5 +1,5 @@
 [package]
-name = "mailroom"
+name = "doorstep"
 version = "0.0.1"
 edition = "2024"
 description = "Web dashboard and carrier-tracking poller for parcel artifacts extracted by mailsift."

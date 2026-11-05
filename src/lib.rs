@@ -1,9 +1,9 @@
-//! mailroom: a dashboard and carrier-tracking poller for the parcel
+//! doorstep: a dashboard and carrier-tracking poller for the parcel
 //! artifacts mailsift extracts from email.
 //!
 //! mailsift watches your mail and files each parcel it recognises as
 //! `<parcels_dir>/<tracking-number>.json`. That record is only as
-//! fresh as the last email the carrier sent. mailroom serves an
+//! fresh as the last email the carrier sent. doorstep serves an
 //! overview of those records over HTTP and keeps them current by
 //! polling the carriers' own tracking APIs, merging what it learns
 //! back into the same files.

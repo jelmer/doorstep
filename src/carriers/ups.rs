@@ -66,7 +66,7 @@ impl Carrier for Ups {
             // correlation id; the tracking number serves, since we
             // issue one request per parcel per round.
             .header("transId", tracking_number)
-            .header("transactionSrc", "mailroom")
+            .header("transactionSrc", "doorstep")
             .header(reqwest::header::ACCEPT, "application/json")
             .send()
             .await
@@ -409,7 +409,7 @@ mod http_tests {
             .and(header("authorization", "Bearer tok-xyz"))
             // Both are required: the spec rejects requests without them.
             .and(header("transId", "1Z023E2X0214323462"))
-            .and(header("transactionSrc", "mailroom"))
+            .and(header("transactionSrc", "doorstep"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "trackResponse": {"shipment": [{"package": [{
                     "currentStatus": {"type": "I", "description": "In transit"}}]}]}

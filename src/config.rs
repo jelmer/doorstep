@@ -1,7 +1,7 @@
 //! Configuration, loaded from TOML.
 //!
 //! Follows mailsift's conventions: read from
-//! `$XDG_CONFIG_HOME/mailroom/config.toml` when no `--config` is given,
+//! `$XDG_CONFIG_HOME/doorstep/config.toml` when no `--config` is given,
 //! and keep secrets out of the file itself by pointing at a
 //! `*_file` holding the credential.
 
@@ -121,7 +121,7 @@ pub struct Config {
     pub base_path: String,
 
     /// Where the settings panel writes new carrier secrets. Defaults to
-    /// `$XDG_STATE_HOME/mailroom/secrets` (or `$HOME/.local/state/...`).
+    /// `$XDG_STATE_HOME/doorstep/secrets` (or `$HOME/.local/state/...`).
     /// Any secret file already referenced from a carrier section is
     /// used in place: this only controls where *newly* saved ones go.
     #[serde(default)]
@@ -252,11 +252,11 @@ impl Config {
         let base = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-        Some(base.join("mailroom").join("config.toml"))
+        Some(base.join("doorstep").join("config.toml"))
     }
 
     /// Where the settings panel writes new secret files. Follows the
-    /// XDG state spec, falling back to `~/.local/state/mailroom/secrets`.
+    /// XDG state spec, falling back to `~/.local/state/doorstep/secrets`.
     pub fn secrets_dir(&self) -> Option<PathBuf> {
         if let Some(dir) = &self.secrets_dir {
             return Some(dir.clone());
@@ -269,7 +269,7 @@ fn default_secrets_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("mailroom").join("secrets"))
+    Some(base.join("doorstep").join("secrets"))
 }
 
 /// Read a secret from a file, trimming the trailing newline an editor
@@ -384,40 +384,40 @@ mod tests {
             r#"
             parcels_dir = "PARCELS_DIR"
             listen = "0.0.0.0:9000"
-            base_path = "/mailroom"
+            base_path = "/doorstep"
             poll_interval = 900
             retain_days = 30
 
             [dhl]
-            api_key_file = "/etc/mailroom/dhl.key"
+            api_key_file = "/etc/doorstep/dhl.key"
 
             [royal_mail]
             client_id = "rm-id"
-            client_secret_file = "/etc/mailroom/rm.secret"
+            client_secret_file = "/etc/doorstep/rm.secret"
 
             [ups]
             client_id = "ups-id"
-            client_secret_file = "/etc/mailroom/ups.secret"
+            client_secret_file = "/etc/doorstep/ups.secret"
 
             [fedex]
             client_id = "fx-id"
-            client_secret_file = "/etc/mailroom/fx.secret"
+            client_secret_file = "/etc/doorstep/fx.secret"
 
             [usps]
             client_id = "us-id"
-            client_secret_file = "/etc/mailroom/us.secret"
+            client_secret_file = "/etc/doorstep/us.secret"
             "#,
         );
         let config = config.unwrap();
         assert_eq!(config.listen, "0.0.0.0:9000");
-        assert_eq!(config.base_path, "/mailroom");
+        assert_eq!(config.base_path, "/doorstep");
         assert_eq!(config.poll_interval, 900);
         assert_eq!(config.retain_days, 30);
         assert_eq!(config.parcels_dir, tmp.path().join("parcels"));
         assert_eq!(config.royal_mail.unwrap().client_id, "rm-id".to_string());
         assert_eq!(
             config.dhl.unwrap().api_key_file,
-            PathBuf::from("/etc/mailroom/dhl.key")
+            PathBuf::from("/etc/doorstep/dhl.key")
         );
         assert_eq!(config.ups.unwrap().client_id, "ups-id".to_string());
         assert_eq!(config.fedex.unwrap().client_id, "fx-id".to_string());
@@ -549,7 +549,7 @@ mod tests {
 
     #[test]
     fn missing_config_file_is_an_error() {
-        let err = Config::load(Path::new("/nonexistent/mailroom.toml")).unwrap_err();
+        let err = Config::load(Path::new("/nonexistent/doorstep.toml")).unwrap_err();
         assert!(err.to_string().contains("reading config"), "got: {err}");
     }
 
@@ -597,7 +597,7 @@ mod tests {
         // shape rather than mutating process-wide state.
         if let Some(path) = Config::default_path() {
             assert!(
-                path.ends_with("mailroom/config.toml"),
+                path.ends_with("doorstep/config.toml"),
                 "got: {}",
                 path.display()
             );
