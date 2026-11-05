@@ -105,6 +105,10 @@ pub fn router(state: AppState) -> Router {
             "/parcel/:tracking/postcode",
             axum::routing::post(postcode_form),
         )
+        .route(
+            "/parcel/:tracking/delivered",
+            axum::routing::post(mark_delivered_form),
+        )
         .route("/settings", get(settings_form).post(settings_submit))
         .route("/api/parcels", get(api_parcels))
         .route("/api/stats", get(api_stats))
@@ -674,6 +678,8 @@ async fn parcel_detail(
 
     let carriers = state.carriers.load();
     body.push_str(&polling_panel(&state, &carriers, &parcel));
+
+    body.push_str(&mark_delivered_button(&state, &parcel));
 
     body.push_str(&format!(
         "<p><a href=\"{}\">Raw JSON</a></p>\n",
@@ -1384,6 +1390,57 @@ async fn postcode_form(
     }
     let target = state.url(&format!("/parcel/{}", parcel.tracking_number));
     (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response()
+}
+
+/// Mark a parcel as delivered by hand, for the common case of a parcel
+/// that has turned up but whose carrier never got round to saying so.
+/// The change is merged through `apply_update` with `source: "manual"`
+/// so the History table shows where it came from, matching how carrier
+/// polls and mailsift-filed entries are distinguished.
+async fn mark_delivered_form(
+    State(state): State<AppState>,
+    UrlPath(tracking): UrlPath<String>,
+) -> Response {
+    if !Store::is_valid_tracking_number(&tracking) {
+        return not_found();
+    }
+    let parcel = match state.store.load(&tracking) {
+        Ok(Some(parcel)) => parcel,
+        Ok(None) => return not_found(),
+        Err(e) => return internal_error("loading parcel", e),
+    };
+    let now = Utc::now();
+    let update = crate::parcel::StatusUpdate {
+        status: DeliveryStatus::Delivered,
+        description: None,
+        location: None,
+        expected_arrival: None,
+        delivered_at: Some(now),
+        source: "manual".into(),
+        pickup_code: None,
+        pickup_available_from: None,
+        pickup_available_through: None,
+    };
+    let merged = crate::parcel::apply_update(&parcel, &update, now);
+    if let Err(e) = state.store.write(&parcel.path, &merged) {
+        return internal_error("saving parcel", e);
+    }
+    let target = state.url(&format!("/parcel/{}", parcel.tracking_number));
+    (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response()
+}
+
+/// A "Mark as delivered" button on the detail page. Omitted once the
+/// parcel is already in a terminal state -- nothing to override.
+fn mark_delivered_button(state: &AppState, parcel: &Parcel) -> String {
+    if parcel.effective_status().is_final() {
+        return String::new();
+    }
+    format!(
+        "<form method=\"post\" action=\"{}\" class=\"mark-delivered\">\
+         <button type=\"submit\">Mark as delivered</button>\
+         </form>\n",
+        escape(&state.url(&format!("/parcel/{}/delivered", parcel.tracking_number))),
+    )
 }
 
 /// Fields on the settings form. Each credentialed carrier surfaces a
@@ -2413,6 +2470,83 @@ mod tests {
         )
         .unwrap();
         assert!(record.get("deliveryPostalCode").is_none());
+    }
+
+    #[tokio::test]
+    async fn detail_offers_a_mark_as_delivered_button() {
+        let tmp = populated_dir();
+        let (status, body) = get(tmp.path(), "/parcel/TQ123GB").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("Mark as delivered"), "{body}");
+        assert!(
+            body.contains("action=\"/parcel/TQ123GB/delivered\""),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn detail_hides_the_button_once_delivered() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("DONE1.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "DONE1",
+                "deliveryStatus": "Delivered",
+                "receivedAt": "2026-08-20T09:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let (_, body) = get(tmp.path(), "/parcel/DONE1").await;
+        assert!(!body.contains("Mark as delivered"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn mark_delivered_stamps_status_and_records_manual_source() {
+        let tmp = populated_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/parcel/TQ123GB/delivered")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            response.headers().get("location").unwrap(),
+            "/parcel/TQ123GB"
+        );
+
+        let record: Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("TQ123GB.json")).unwrap())
+                .unwrap();
+        assert_eq!(record["deliveryStatus"], "Delivered");
+        assert!(
+            record.get("actualDeliveryTime").is_some(),
+            "delivery time stamped: {record}"
+        );
+        let last = record["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["deliveryStatus"], "Delivered");
+        assert_eq!(last["source"], "manual");
+    }
+
+    #[tokio::test]
+    async fn mark_delivered_is_a_not_found_for_an_unknown_parcel() {
+        let tmp = populated_dir();
+        let response = router(test_state(tmp.path()))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/parcel/NOPE/delivered")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
     /// Fetch a URL and return (status, body) -- test helper mirroring
