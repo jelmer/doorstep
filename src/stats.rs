@@ -7,11 +7,12 @@ use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Datelike, Utc};
 use serde::Serialize;
+use utoipa::ToSchema;
 
 use crate::parcel::{DeliveryStatus, Parcel};
 
 /// A single row of a labelled count, sortable in the order the UI wants.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Bucket {
     pub label: String,
     pub count: usize,
@@ -19,14 +20,14 @@ pub struct Bucket {
 
 /// A month with its delivery count. The label is `YYYY-MM` so it sorts
 /// lexicographically the same way it sorts chronologically.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct MonthCount {
     pub month: String,
     pub count: usize,
 }
 
 /// Time-to-delivery stats over parcels that were delivered.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct DeliveryTime {
     /// How many delivered parcels contributed a measurable duration.
     pub sample: usize,
@@ -38,7 +39,7 @@ pub struct DeliveryTime {
     pub max_days: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Stats {
     pub total: usize,
     pub active: usize,

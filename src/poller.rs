@@ -151,10 +151,10 @@ async fn fetch_native(
             });
         };
         carrier
-            .track_with_postcode(&parcel.tracking_number, postcode)
+            .track_with_postcode(parcel.tracking_number.as_str(), postcode)
             .await
     } else {
-        carrier.track(&parcel.tracking_number).await
+        carrier.track(parcel.tracking_number.as_str()).await
     };
     let now = Utc::now();
     match &lookup {
@@ -199,7 +199,7 @@ async fn run_aggregators_for_parcel(
         return native;
     }
     let query = AggregatorQuery {
-        tracking_number: &parcel.tracking_number,
+        tracking_number: parcel.tracking_number.as_str(),
         carrier_hint: Some(carrier_id),
         postcode: parcel.postcode.as_deref(),
     };
@@ -215,7 +215,7 @@ async fn run_aggregators_for_parcel(
                     1,
                     now,
                 );
-                let Some(outcome) = results.remove(&parcel.tracking_number) else {
+                let Some(outcome) = results.remove(parcel.tracking_number.as_str()) else {
                     continue;
                 };
                 if let AggregatorOutcome::Data(update) = outcome {
@@ -401,7 +401,10 @@ impl Poller {
                 NativeOutcome::Fetched | NativeOutcome::CarrierNotConfigured
             );
             if include {
-                pending.insert(parcel.tracking_number.clone(), (parcel, fetch.update));
+                pending.insert(
+                    parcel.tracking_number.as_str().to_string(),
+                    (parcel, fetch.update),
+                );
             }
             tokio::time::sleep(REQUEST_SPACING).await;
         }
@@ -469,7 +472,7 @@ impl Poller {
                         return None;
                     }
                     Some(QuerySpec {
-                        tracking_number: parcel.tracking_number.clone(),
+                        tracking_number: parcel.tracking_number.as_str().to_string(),
                         carrier_hint: carrier_id.to_string(),
                         postcode: parcel.postcode.clone(),
                     })
@@ -655,7 +658,11 @@ mod tests {
         }
 
         fn record(&self, tracking: &str) -> Value {
-            self.store.load(tracking).unwrap().unwrap().raw
+            self.store
+                .load(&crate::parcel::TrackingNumber::try_new(tracking).unwrap())
+                .unwrap()
+                .unwrap()
+                .raw
         }
 
         /// Fixtures carry fixed dates, so don't let them age out.
