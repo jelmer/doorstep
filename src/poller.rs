@@ -69,8 +69,10 @@ pub async fn refresh_parcel(
     carriers: &Registry,
     parcel: &Parcel,
     default_postcode: Option<&str>,
+    call_stats: &crate::call_stats::CallStats,
 ) -> anyhow::Result<RefreshOutcome> {
-    let NativeFetch { outcome, update } = fetch_native(carriers, parcel, default_postcode).await?;
+    let NativeFetch { outcome, update } =
+        fetch_native(carriers, parcel, default_postcode, call_stats).await?;
     // The outcome short-circuits before we ever reached a carrier, so
     // there is no aggregator pass to add to it.
     match outcome {
@@ -86,7 +88,7 @@ pub async fn refresh_parcel(
         }
         NativeOutcome::PostcodeRequired => return Ok(RefreshOutcome::PostcodeRequired),
     }
-    let enriched = run_aggregators_for_parcel(carriers, parcel, update.clone()).await;
+    let enriched = run_aggregators_for_parcel(carriers, parcel, update.clone(), call_stats).await;
     apply_refresh(store, parcel, enriched.or(update))
 }
 
@@ -105,10 +107,15 @@ struct NativeFetch {
 /// Ask the native carrier for a parcel, if there is one and it is
 /// polled. Returns the outcome classification alongside any update, so
 /// the caller can decide whether to fall through to aggregators.
+///
+/// Records the call against `call_stats` so the stats page can show
+/// which carriers are being reached. A "no record yet" from a carrier
+/// counts as a successful call: the carrier answered.
 async fn fetch_native(
     carriers: &Registry,
     parcel: &Parcel,
     default_postcode: Option<&str>,
+    call_stats: &crate::call_stats::CallStats,
 ) -> anyhow::Result<NativeFetch> {
     let Some(carrier_id) = parcel.carrier_id.as_deref() else {
         debug!(tracking = %parcel.tracking_number, "no carrier id; skipping");
@@ -145,13 +152,22 @@ async fn fetch_native(
         };
         carrier
             .track_with_postcode(&parcel.tracking_number, postcode)
-            .await?
+            .await
     } else {
-        carrier.track(&parcel.tracking_number).await?
+        carrier.track(&parcel.tracking_number).await
     };
+    let now = Utc::now();
+    match &lookup {
+        Ok(_) => {
+            call_stats.record_success(carrier_id, crate::call_stats::SourceKind::Carrier, 1, now)
+        }
+        Err(_) => {
+            call_stats.record_failure(carrier_id, crate::call_stats::SourceKind::Carrier, 1, now)
+        }
+    }
     Ok(NativeFetch {
         outcome: NativeOutcome::Fetched,
-        update: lookup,
+        update: lookup?,
     })
 }
 
@@ -167,6 +183,7 @@ async fn run_aggregators_for_parcel(
     carriers: &Registry,
     parcel: &Parcel,
     native: Option<StatusUpdate>,
+    call_stats: &crate::call_stats::CallStats,
 ) -> Option<StatusUpdate> {
     if native.is_some() {
         return native;
@@ -188,8 +205,16 @@ async fn run_aggregators_for_parcel(
     };
     let mut current = native;
     for agg in aggregators {
-        match agg.fetch_many(&[query]).await {
+        let result = agg.fetch_many(&[query]).await;
+        let now = Utc::now();
+        match result {
             Ok(mut results) => {
+                call_stats.record_success(
+                    agg.id(),
+                    crate::call_stats::SourceKind::Aggregator,
+                    1,
+                    now,
+                );
                 let Some(outcome) = results.remove(&parcel.tracking_number) else {
                     continue;
                 };
@@ -199,12 +224,20 @@ async fn run_aggregators_for_parcel(
                     break;
                 }
             }
-            Err(e) => warn!(
-                tracking = %parcel.tracking_number,
-                aggregator = agg.id(),
-                error = %e,
-                "aggregator failed"
-            ),
+            Err(e) => {
+                call_stats.record_failure(
+                    agg.id(),
+                    crate::call_stats::SourceKind::Aggregator,
+                    1,
+                    now,
+                );
+                warn!(
+                    tracking = %parcel.tracking_number,
+                    aggregator = agg.id(),
+                    error = %e,
+                    "aggregator failed"
+                );
+            }
         }
     }
     current
@@ -246,6 +279,7 @@ pub struct Poller {
     interval: Duration,
     default_postcode: Option<String>,
     stale_after_days: i64,
+    call_stats: crate::call_stats::CallStats,
 }
 
 impl Poller {
@@ -256,6 +290,7 @@ impl Poller {
             interval,
             default_postcode: None,
             stale_after_days: crate::config::DEFAULT_STALE_AFTER_DAYS,
+            call_stats: crate::call_stats::CallStats::new(),
         }
     }
 
@@ -269,6 +304,14 @@ impl Poller {
     /// Postcode to try for records that lack one; see [`refresh_parcel`].
     pub fn with_default_postcode(mut self, postcode: Option<String>) -> Self {
         self.default_postcode = postcode;
+        self
+    }
+
+    /// Share this poller's counters with other callers (the manual
+    /// refresh button, the stats page). All reads and writes go
+    /// through the same underlying map.
+    pub fn with_call_stats(mut self, call_stats: crate::call_stats::CallStats) -> Self {
+        self.call_stats = call_stats;
         self
     }
 
@@ -326,24 +369,30 @@ impl Poller {
         // at all) stay out of the map.
         let mut pending: HashMap<String, (Parcel, Option<StatusUpdate>)> = HashMap::new();
         for parcel in active {
-            let fetch =
-                match fetch_native(&carriers, &parcel, self.default_postcode.as_deref()).await {
-                    Ok(fetch) => fetch,
-                    Err(e) => {
-                        warn!(
-                            tracking = %parcel.tracking_number,
-                            error = %e,
-                            "native carrier failed"
-                        );
-                        // A native failure doesn't rule out aggregators,
-                        // so keep the parcel in the pending map with no
-                        // native update.
-                        NativeFetch {
-                            outcome: NativeOutcome::Fetched,
-                            update: None,
-                        }
+            let fetch = match fetch_native(
+                &carriers,
+                &parcel,
+                self.default_postcode.as_deref(),
+                &self.call_stats,
+            )
+            .await
+            {
+                Ok(fetch) => fetch,
+                Err(e) => {
+                    warn!(
+                        tracking = %parcel.tracking_number,
+                        error = %e,
+                        "native carrier failed"
+                    );
+                    // A native failure doesn't rule out aggregators,
+                    // so keep the parcel in the pending map with no
+                    // native update.
+                    NativeFetch {
+                        outcome: NativeOutcome::Fetched,
+                        update: None,
                     }
-                };
+                }
+            };
             // Parcels whose carrier needs a postcode we don't have,
             // or that have no carrier id at all, are dropped from the
             // round: aggregators wouldn't know what to ask for either.
@@ -439,9 +488,26 @@ impl Poller {
                         postcode: s.postcode.as_deref(),
                     })
                     .collect();
-                let results = match aggregator.fetch_many(&queries).await {
-                    Ok(r) => r,
+                let batch_parcels = queries.len() as u64;
+                let result = aggregator.fetch_many(&queries).await;
+                let now = Utc::now();
+                let results = match result {
+                    Ok(r) => {
+                        self.call_stats.record_success(
+                            aggregator_id,
+                            crate::call_stats::SourceKind::Aggregator,
+                            batch_parcels,
+                            now,
+                        );
+                        r
+                    }
                     Err(e) => {
+                        self.call_stats.record_failure(
+                            aggregator_id,
+                            crate::call_stats::SourceKind::Aggregator,
+                            batch_parcels,
+                            now,
+                        );
                         warn!(
                             aggregator = aggregator_id,
                             error = %e,
