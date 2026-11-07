@@ -714,42 +714,72 @@ fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Stri
     };
 
     let registered = carriers.get(carrier_id).is_some();
+    let aggregator = carriers
+        .aggregators_for(carrier_id)
+        .first()
+        .map(|a| a.id().to_string());
     let mut out = String::new();
 
     let note = match info.method {
         PollMethod::DirectApi { .. } if registered => format!(
-            "<p class=\"polling\">Polled {} direct from the {} API.</p>\n",
+            "<p class=\"polling\">Polled {} direct from the {} API{}.</p>\n",
             escape(&every(state.poll_interval).to_lowercase()),
             escape(info.label),
+            aggregator_suffix(aggregator.as_deref()),
         ),
         PollMethod::ConsumerEndpoint if registered => format!(
-            "<p class=\"polling\">Polled {} via {}'s consumer-site endpoint.</p>\n",
+            "<p class=\"polling\">Polled {} via {}'s consumer-site endpoint{}.</p>\n",
             escape(&every(state.poll_interval).to_lowercase()),
             escape(info.label),
+            aggregator_suffix(aggregator.as_deref()),
         ),
-        PollMethod::DirectApi { docs_url, .. } => format!(
-            "<p class=\"polling\">Status from email only. Not polled: no {} credentials \
-             configured. <a href=\"{}\">Add them in settings</a> or see \
-             <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">where to get \
-             them</a>.</p>\n",
-            escape(info.label),
-            escape(&state.url("/settings")),
-            u = escape(docs_url),
-        ),
+        PollMethod::DirectApi { docs_url, .. } => match &aggregator {
+            Some(agg) => format!(
+                "<p class=\"polling\">Polled {} via {} as a fallback. \
+                 <a href=\"{s}\">Add {} credentials</a> for a direct feed, \
+                 or see <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">\
+                 where to get them</a>.</p>\n",
+                escape(&every(state.poll_interval).to_lowercase()),
+                escape(agg),
+                escape(info.label),
+                s = escape(&state.url("/settings")),
+                u = escape(docs_url),
+            ),
+            None => format!(
+                "<p class=\"polling\">Status from email only. Not polled: no {} credentials \
+                 configured. <a href=\"{}\">Add them in settings</a> or see \
+                 <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">where to get \
+                 them</a>.</p>\n",
+                escape(info.label),
+                escape(&state.url("/settings")),
+                u = escape(docs_url),
+            ),
+        },
         PollMethod::ConsumerEndpoint => format!(
             "<p class=\"polling\">Status from email only. Not polled: the {} client failed \
              to start.</p>\n",
             escape(info.label),
         ),
-        PollMethod::NotPolled { reason } => format!(
-            "<p class=\"polling\">Status from email only. Not polled: {}.</p>\n",
-            escape(reason),
-        ),
+        PollMethod::NotPolled { reason } => match &aggregator {
+            Some(agg) => format!(
+                "<p class=\"polling\">Polled {} via {}: no native {} API ({}).</p>\n",
+                escape(&every(state.poll_interval).to_lowercase()),
+                escape(agg),
+                escape(info.label),
+                escape(reason),
+            ),
+            None => format!(
+                "<p class=\"polling\">Status from email only. Not polled: {}.</p>\n",
+                escape(reason),
+            ),
+        },
     };
     out.push_str(&note);
 
     // Terminal parcels stay put: their state will not change again.
-    if registered && parcel.is_active() {
+    // Aggregator-only parcels count as pollable too, hence the second
+    // branch here.
+    if parcel.is_active() && (registered || aggregator.is_some()) {
         out.push_str(&format!(
             "<form method=\"post\" action=\"{}\" class=\"refresh\">\
              <button type=\"submit\">Refresh from carrier</button>\
@@ -758,6 +788,13 @@ fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Stri
         ));
     }
     out
+}
+
+fn aggregator_suffix(aggregator: Option<&str>) -> String {
+    match aggregator {
+        Some(id) => format!(", enriched via {}", escape(id)),
+        None => String::new(),
+    }
 }
 
 /// Render a poll interval as "Every 30 minutes" and the like.
@@ -1473,6 +1510,9 @@ pub struct SettingsFormFields {
     #[serde(default)]
     usps_secret: String,
 
+    #[serde(default)]
+    track17_secret: String,
+
     /// Set to the carrier's key (e.g. `"dhl"`) by the button the user
     /// clicked. Empty when they clicked the main Save button.
     #[serde(default)]
@@ -1512,6 +1552,7 @@ async fn settings_submit(
         ups: field_to_update("ups", remove, &form.ups_client_id, &form.ups_secret),
         fedex: field_to_update("fedex", remove, &form.fedex_client_id, &form.fedex_secret),
         usps: field_to_update("usps", remove, &form.usps_client_id, &form.usps_secret),
+        track17: field_to_update("track17", remove, "", &form.track17_secret),
     };
 
     let updated = {
@@ -1607,9 +1648,65 @@ fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> St
     ] {
         body.push_str(&carrier_credentialed(key, carrier_id, state));
     }
+    body.push_str(&aggregator_fieldset(
+        "track17",
+        "17track",
+        "https://api.17track.net/",
+        "Covers 2000+ carriers; stands in for parcels whose carrier \
+         has no native client. One quota per new tracking number; \
+         lookups are free.",
+        &snap.track17,
+    ));
     body.push_str("<p><button type=\"submit\">Save settings</button></p>\n");
     body.push_str("</form>\n");
     body
+}
+
+/// Render a fieldset for an aggregator. Aggregators have no entry in
+/// the `CARRIERS` table (they are not carriers) and use an API key
+/// rather than paired credentials, so they get their own renderer.
+fn aggregator_fieldset(
+    key: &str,
+    label: &str,
+    docs_url: &str,
+    blurb: &str,
+    state: &crate::settings::CarrierState,
+) -> String {
+    let status = if state.configured {
+        "configured"
+    } else {
+        "not configured"
+    };
+    let mut out = format!(
+        "<fieldset>\n<legend>{} <span class=\"meta\">({})</span></legend>\n\
+         <p class=\"meta\">{}</p>\n\
+         <p class=\"meta\">API key: \
+         <a href=\"{}\" rel=\"noopener noreferrer\" target=\"_blank\">{}</a></p>\n",
+        escape(label),
+        escape(status),
+        escape(blurb),
+        escape(docs_url),
+        escape(docs_url),
+    );
+    let secret_hint = if state.secret_present {
+        "leave blank to keep the current key"
+    } else {
+        "required to enable this aggregator"
+    };
+    out.push_str(&format!(
+        "<p><label>API key <span class=\"meta\">({})</span><br>\
+         <input type=\"password\" name=\"{key}_secret\" value=\"\" autocomplete=\"new-password\">\
+         </label></p>\n",
+        escape(secret_hint),
+    ));
+    if state.configured {
+        out.push_str(&format!(
+            "<p><button type=\"submit\" name=\"remove\" value=\"{key}\" \
+             formnovalidate>Remove API key</button></p>\n"
+        ));
+    }
+    out.push_str("</fieldset>\n");
+    out
 }
 
 /// Render a fieldset for a credentialed carrier: optional client id,
@@ -3251,6 +3348,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn detail_covers_an_unpolled_carrier_via_an_aggregator() {
+        // Evri has no native API, but with an aggregator registered
+        // the page says "polled via 17track" and offers a refresh.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("H04QIA0087232593.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "H04QIA0087232593",
+                "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "evri", "name": "Evri"},
+                "receivedAt": "2026-08-29T09:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let state = state_with_aggregator(tmp.path(), "17track");
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/parcel/H04QIA0087232593")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("Polled every hour via 17track"), "{body}");
+        assert!(body.contains("Refresh from carrier"), "{body}");
+    }
+
+    /// Build an AppState whose registry has no native carrier but one
+    /// aggregator covering everything. Used to test the "aggregator
+    /// steps in" branches of the detail panel.
+    fn state_with_aggregator(dir: &std::path::Path, aggregator_id: &'static str) -> AppState {
+        use crate::carriers::{Aggregator, AggregatorOutcome, AggregatorQuery, CoveredCarriers};
+
+        struct StubAgg(&'static str);
+        #[async_trait::async_trait]
+        impl Aggregator for StubAgg {
+            fn id(&self) -> &str {
+                self.0
+            }
+            fn batch_size(&self) -> usize {
+                10
+            }
+            async fn fetch_many<'a>(
+                &self,
+                _: &[AggregatorQuery<'a>],
+            ) -> anyhow::Result<std::collections::HashMap<String, AggregatorOutcome>> {
+                Ok(std::collections::HashMap::new())
+            }
+        }
+
+        let mut registry = Registry::new();
+        registry.insert_aggregator(Box::new(StubAgg(aggregator_id)), CoveredCarriers::All);
+        AppState {
+            store: Arc::new(Store::new(dir.to_path_buf())),
+            carriers: crate::carriers::shared(registry),
+            base_path: String::new(),
+            retain_days: 90,
+            stale_after_days: 365,
+            default_postcode: None,
+            receipts_dir: None,
+            poll_interval: std::time::Duration::from_secs(3600),
+            config: None,
+        }
+    }
+
+    #[tokio::test]
     async fn detail_names_an_unrecognised_carrier() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(
@@ -4300,9 +4467,10 @@ mod tests {
         assert!(body.contains("autocomplete=\"off\">\n"), "{body}");
         // Firefox ignores autocomplete=off on password fields, so each
         // secret needs new-password to stay out of the password manager.
+        // Five credentialed carriers plus one aggregator (17track).
         assert_eq!(
             body.matches("autocomplete=\"new-password\"").count(),
-            5,
+            6,
             "{body}"
         );
         // Client IDs sit next to a password field; without an opt-out

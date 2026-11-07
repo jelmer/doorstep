@@ -64,9 +64,24 @@ pub fn build_registry(config: &crate::config::Config) -> Result<Registry> {
     registry.insert(Box::new(dpd::Dpd::new()?));
     registry.insert(Box::new(gls::Gls::new()?));
     registry.insert(Box::new(postnl::PostNl::new()?));
+
+    // Aggregators: configured independently of carriers, they cover
+    // many carriers behind one API. 17track advertises "All" so it
+    // stands in for every carrier the registry does not have a native
+    // client for.
+    if let Some(cfg) = &config.track17 {
+        let key = crate::config::read_secret(&cfg.api_key_file)?;
+        registry.insert_aggregator(
+            Box::new(aggregators::track17::Track17::new(key)?),
+            CoveredCarriers::All,
+        );
+    }
+
     Ok(registry)
 }
 
+pub mod aggregator;
+pub mod aggregators;
 pub mod dhl;
 pub mod dpd;
 pub mod fedex;
@@ -76,6 +91,8 @@ pub mod postnl;
 pub mod royal_mail;
 pub mod ups;
 pub mod usps;
+
+pub use aggregator::{Aggregator, AggregatorOutcome, AggregatorQuery, CoveredCarriers};
 
 /// How a carrier's status gets refreshed, and what that needs.
 ///
@@ -302,10 +319,12 @@ pub trait Carrier: Send + Sync {
     }
 }
 
-/// The set of carriers configured with credentials.
+/// The set of carriers configured with credentials, plus any
+/// aggregators that cover multiple carriers.
 #[derive(Default)]
 pub struct Registry {
     carriers: HashMap<String, Box<dyn Carrier>>,
+    aggregators: Vec<(Box<dyn Aggregator>, CoveredCarriers)>,
 }
 
 impl Registry {
@@ -317,6 +336,10 @@ impl Registry {
         self.carriers.insert(carrier.id().to_string(), carrier);
     }
 
+    pub fn insert_aggregator(&mut self, aggregator: Box<dyn Aggregator>, covers: CoveredCarriers) {
+        self.aggregators.push((aggregator, covers));
+    }
+
     pub fn get(&self, carrier_id: &str) -> Option<&dyn Carrier> {
         self.carriers
             .get(canonical_id(carrier_id))
@@ -324,13 +347,45 @@ impl Registry {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.carriers.is_empty()
+        self.carriers.is_empty() && self.aggregators.is_empty()
     }
 
     pub fn ids(&self) -> Vec<&str> {
         let mut ids: Vec<&str> = self.carriers.keys().map(String::as_str).collect();
         ids.sort_unstable();
         ids
+    }
+
+    /// Aggregators that would answer for a parcel whose canonical
+    /// carrier id is `carrier_id`. Order is stable and matches
+    /// insertion order, so fallback priority is predictable.
+    pub fn aggregators_for(&self, carrier_id: &str) -> Vec<&dyn Aggregator> {
+        let key = canonical_id(carrier_id);
+        self.aggregators
+            .iter()
+            .filter(|(_, covers)| covers.covers(key))
+            .map(|(a, _)| a.as_ref())
+            .collect()
+    }
+
+    /// Ids of every registered aggregator, sorted.
+    pub fn aggregator_ids(&self) -> Vec<&str> {
+        let mut ids: Vec<&str> = self.aggregators.iter().map(|(a, _)| a.id()).collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// Look an aggregator up by id.
+    pub fn aggregator(&self, id: &str) -> Option<&dyn Aggregator> {
+        self.aggregators
+            .iter()
+            .find(|(a, _)| a.id() == id)
+            .map(|(a, _)| a.as_ref())
+    }
+
+    /// True when at least one aggregator is registered.
+    pub fn has_aggregators(&self) -> bool {
+        !self.aggregators.is_empty()
     }
 }
 
@@ -389,6 +444,9 @@ mod tests {
             [usps]
             client_id = "us"
             client_secret_file = "{s}"
+
+            [track17]
+            api_key_file = "{s}"
             "#,
             dir = tmp.path().display(),
             s = secret.display(),
@@ -548,6 +606,66 @@ mod tests {
         registry.insert(Box::new(Stub("dhl")));
         registry.insert(Box::new(Stub("dhl")));
         assert_eq!(registry.ids(), vec!["dhl"]);
+    }
+
+    struct StubAggregator(&'static str);
+
+    #[async_trait::async_trait]
+    impl Aggregator for StubAggregator {
+        fn id(&self) -> &str {
+            self.0
+        }
+        fn batch_size(&self) -> usize {
+            10
+        }
+        async fn fetch_many<'a>(
+            &self,
+            _: &[AggregatorQuery<'a>],
+        ) -> Result<HashMap<String, AggregatorOutcome>> {
+            Ok(HashMap::new())
+        }
+    }
+
+    #[test]
+    fn aggregators_are_offered_for_every_carrier_when_covers_is_all() {
+        let mut registry = Registry::new();
+        registry.insert_aggregator(Box::new(StubAggregator("t17")), CoveredCarriers::All);
+        assert_eq!(registry.aggregators_for("evri").len(), 1);
+        assert_eq!(registry.aggregators_for("royal-mail").len(), 1);
+        assert!(registry.has_aggregators());
+        assert_eq!(registry.aggregator_ids(), vec!["t17"]);
+    }
+
+    #[test]
+    fn aggregators_with_a_carrier_set_are_offered_only_for_those() {
+        let mut registry = Registry::new();
+        registry.insert_aggregator(
+            Box::new(StubAggregator("some-eu-service")),
+            CoveredCarriers::Set(vec!["evri".into(), "yodel".into()]),
+        );
+        assert_eq!(registry.aggregators_for("evri").len(), 1);
+        assert!(registry.aggregators_for("royal-mail").is_empty());
+    }
+
+    #[test]
+    fn aggregators_see_hermes_as_evri() {
+        // Carrier lookup canonicalises before matching, so an
+        // aggregator advertising evri should answer for a hermes
+        // parcel too.
+        let mut registry = Registry::new();
+        registry.insert_aggregator(
+            Box::new(StubAggregator("t17")),
+            CoveredCarriers::Set(vec!["evri".into()]),
+        );
+        assert_eq!(registry.aggregators_for("hermes").len(), 1);
+    }
+
+    #[test]
+    fn a_registry_with_only_aggregators_is_not_empty() {
+        let mut registry = Registry::new();
+        registry.insert_aggregator(Box::new(StubAggregator("t17")), CoveredCarriers::All);
+        assert!(!registry.is_empty());
+        assert_eq!(registry.ids(), Vec::<&str>::new());
     }
 
     #[tokio::test]

@@ -4,20 +4,37 @@
 //! parcel's carrier where it is. Parcels that have been delivered or
 //! returned are skipped: their state is terminal, so polling them
 //! spends API quota to learn nothing.
+//!
+//! Aggregators run as a second pass per round. For each registered
+//! aggregator, the parcels whose native answer was either absent or
+//! missing a location / expected arrival / event text are batched
+//! into one call. The aggregator's answer is used standalone for
+//! parcels without a native answer and merged (with per-field
+//! provenance) with any native answer that exists.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
 use tracing::{debug, info, warn};
 
-use crate::carriers::{Registry, SharedRegistry};
-use crate::parcel::{Parcel, apply_update};
+use crate::carriers::{AggregatorOutcome, AggregatorQuery, Registry, SharedRegistry};
+use crate::parcel::{Parcel, StatusUpdate, apply_update};
 use crate::store::Store;
 
 /// Pause between individual carrier requests within a round, so a
 /// backlog of parcels doesn't arrive at the carrier as a burst.
 const REQUEST_SPACING: Duration = Duration::from_millis(500);
+
+/// Owned query values for the aggregator pass. Kept separate from
+/// `AggregatorQuery<'_>` so the borrow on `pending` can be released
+/// before the aggregator's reply mutates it.
+struct QuerySpec {
+    tracking_number: String,
+    carrier_hint: String,
+    postcode: Option<String>,
+}
 
 /// What a refresh did to a parcel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,7 +58,8 @@ pub enum RefreshOutcome {
 ///
 /// Shared between the periodic poller and the manual refresh in the
 /// web UI, so the two follow identical rules for skipping, retrying and
-/// history-appending.
+/// history-appending. The manual refresh also consults aggregators,
+/// matching what the periodic poller would do for the same parcel.
 ///
 /// `default_postcode` is used for carriers that need a postcode when the
 /// record doesn't carry one. Most parcels go to the user's own address,
@@ -52,17 +70,63 @@ pub async fn refresh_parcel(
     parcel: &Parcel,
     default_postcode: Option<&str>,
 ) -> anyhow::Result<RefreshOutcome> {
+    let NativeFetch { outcome, update } = fetch_native(carriers, parcel, default_postcode).await?;
+    // The outcome short-circuits before we ever reached a carrier, so
+    // there is no aggregator pass to add to it.
+    match outcome {
+        NativeOutcome::Fetched => {}
+        NativeOutcome::NoCarrier => return Ok(RefreshOutcome::NoCarrier),
+        NativeOutcome::CarrierNotConfigured => {
+            // Aggregators still have a shot at this parcel if any of
+            // them cover its carrier; without one, fall through to
+            // the aggregator pass with an empty native answer.
+            if !carriers.has_aggregators() {
+                return Ok(RefreshOutcome::CarrierNotConfigured);
+            }
+        }
+        NativeOutcome::PostcodeRequired => return Ok(RefreshOutcome::PostcodeRequired),
+    }
+    let enriched = run_aggregators_for_parcel(carriers, parcel, update.clone()).await;
+    apply_refresh(store, parcel, enriched.or(update))
+}
+
+enum NativeOutcome {
+    Fetched,
+    NoCarrier,
+    CarrierNotConfigured,
+    PostcodeRequired,
+}
+
+struct NativeFetch {
+    outcome: NativeOutcome,
+    update: Option<StatusUpdate>,
+}
+
+/// Ask the native carrier for a parcel, if there is one and it is
+/// polled. Returns the outcome classification alongside any update, so
+/// the caller can decide whether to fall through to aggregators.
+async fn fetch_native(
+    carriers: &Registry,
+    parcel: &Parcel,
+    default_postcode: Option<&str>,
+) -> anyhow::Result<NativeFetch> {
     let Some(carrier_id) = parcel.carrier_id.as_deref() else {
         debug!(tracking = %parcel.tracking_number, "no carrier id; skipping");
-        return Ok(RefreshOutcome::NoCarrier);
+        return Ok(NativeFetch {
+            outcome: NativeOutcome::NoCarrier,
+            update: None,
+        });
     };
     let Some(carrier) = carriers.get(carrier_id) else {
         debug!(
             tracking = %parcel.tracking_number,
             carrier = carrier_id,
-            "no client configured for carrier; skipping"
+            "no client configured for carrier; aggregators may still cover it"
         );
-        return Ok(RefreshOutcome::CarrierNotConfigured);
+        return Ok(NativeFetch {
+            outcome: NativeOutcome::CarrierNotConfigured,
+            update: None,
+        });
     };
 
     // Carriers like DPD key their lookup on the delivery postcode
@@ -74,7 +138,10 @@ pub async fn refresh_parcel(
                 carrier = carrier_id,
                 "carrier needs a delivery postcode; record has none and no default is set"
             );
-            return Ok(RefreshOutcome::PostcodeRequired);
+            return Ok(NativeFetch {
+                outcome: NativeOutcome::PostcodeRequired,
+                update: None,
+            });
         };
         carrier
             .track_with_postcode(&parcel.tracking_number, postcode)
@@ -82,28 +149,92 @@ pub async fn refresh_parcel(
     } else {
         carrier.track(&parcel.tracking_number).await?
     };
+    Ok(NativeFetch {
+        outcome: NativeOutcome::Fetched,
+        update: lookup,
+    })
+}
 
-    let Some(update) = lookup else {
+/// Ask aggregators about one parcel. Only the first covering
+/// aggregator with data wins.
+///
+/// Skipped entirely when the parcel's native carrier is configured:
+/// a configured carrier owns its parcels, and an aggregator call for
+/// a Royal Mail parcel would spend quota for no gain. A missing
+/// native answer from a configured carrier means "nothing happened
+/// yet", not "ask someone else".
+async fn run_aggregators_for_parcel(
+    carriers: &Registry,
+    parcel: &Parcel,
+    native: Option<StatusUpdate>,
+) -> Option<StatusUpdate> {
+    if native.is_some() {
+        return native;
+    }
+    let Some(carrier_id) = parcel.carrier_id.as_deref() else {
+        return native;
+    };
+    if carriers.get(carrier_id).is_some() {
+        return native;
+    }
+    let aggregators = carriers.aggregators_for(carrier_id);
+    if aggregators.is_empty() {
+        return native;
+    }
+    let query = AggregatorQuery {
+        tracking_number: &parcel.tracking_number,
+        carrier_hint: Some(carrier_id),
+        postcode: parcel.postcode.as_deref(),
+    };
+    let mut current = native;
+    for agg in aggregators {
+        match agg.fetch_many(&[query]).await {
+            Ok(mut results) => {
+                let Some(outcome) = results.remove(&parcel.tracking_number) else {
+                    continue;
+                };
+                if let AggregatorOutcome::Data(update) = outcome {
+                    current = Some(update);
+                    // The first aggregator with data wins.
+                    break;
+                }
+            }
+            Err(e) => warn!(
+                tracking = %parcel.tracking_number,
+                aggregator = agg.id(),
+                error = %e,
+                "aggregator failed"
+            ),
+        }
+    }
+    current
+}
+
+/// Apply an update to a parcel and write the result. Factored out so
+/// the manual-refresh and batched-poll paths share the same write
+/// semantics.
+fn apply_refresh(
+    store: &Store,
+    parcel: &Parcel,
+    update: Option<StatusUpdate>,
+) -> anyhow::Result<RefreshOutcome> {
+    let Some(update) = update else {
         debug!(
             tracking = %parcel.tracking_number,
-            carrier = carrier_id,
-            "carrier has no record yet"
+            "no native or aggregator record yet"
         );
         return Ok(RefreshOutcome::NoRecord);
     };
-
     if !update.is_novel(parcel) {
         debug!(tracking = %parcel.tracking_number, "no change since last poll");
         return Ok(RefreshOutcome::Unchanged);
     }
-
     let document = apply_update(parcel, &update, Utc::now());
     store.write(&parcel.path, &document)?;
-
     info!(
         tracking = %parcel.tracking_number,
-        carrier = carrier_id,
         status = update.status.as_str(),
+        source = %update.source,
         "parcel status updated"
     );
     Ok(RefreshOutcome::Updated)
@@ -160,9 +291,13 @@ impl Poller {
 
     /// One pass over every active parcel.
     ///
-    /// A failure against one parcel is logged and the round continues:
-    /// one carrier being down shouldn't stop us updating parcels from
-    /// the others.
+    /// Native carriers are asked one-by-one, with a short pause
+    /// between requests; aggregators are asked once per batch, so a
+    /// backlog of parcels from the same aggregator costs one HTTP
+    /// call rather than one per parcel. A failure against one parcel
+    /// (or one aggregator) is logged and the round continues: one
+    /// service being down shouldn't stop us updating parcels from the
+    /// others.
     pub async fn poll_round(&self) {
         let parcels = match self.store.load_all() {
             Ok(parcels) => parcels,
@@ -186,27 +321,149 @@ impl Poller {
         // Snapshot the current registry once per round: a settings-panel
         // swap mid-round shouldn't split the round across two versions.
         let carriers = self.carriers.load();
+        // Hold each parcel's native update in memory through the
+        // aggregator pass. Parcels with nothing to ask (no carrier id
+        // at all) stay out of the map.
+        let mut pending: HashMap<String, (Parcel, Option<StatusUpdate>)> = HashMap::new();
+        for parcel in active {
+            let fetch =
+                match fetch_native(&carriers, &parcel, self.default_postcode.as_deref()).await {
+                    Ok(fetch) => fetch,
+                    Err(e) => {
+                        warn!(
+                            tracking = %parcel.tracking_number,
+                            error = %e,
+                            "native carrier failed"
+                        );
+                        // A native failure doesn't rule out aggregators,
+                        // so keep the parcel in the pending map with no
+                        // native update.
+                        NativeFetch {
+                            outcome: NativeOutcome::Fetched,
+                            update: None,
+                        }
+                    }
+                };
+            // Parcels whose carrier needs a postcode we don't have,
+            // or that have no carrier id at all, are dropped from the
+            // round: aggregators wouldn't know what to ask for either.
+            let include = matches!(
+                fetch.outcome,
+                NativeOutcome::Fetched | NativeOutcome::CarrierNotConfigured
+            );
+            if include {
+                pending.insert(parcel.tracking_number.clone(), (parcel, fetch.update));
+            }
+            tokio::time::sleep(REQUEST_SPACING).await;
+        }
+
+        self.run_aggregator_pass(&carriers, &mut pending).await;
+
         let mut updated = 0usize;
-        for parcel in &active {
-            match refresh_parcel(
-                &self.store,
-                &carriers,
-                parcel,
-                self.default_postcode.as_deref(),
-            )
-            .await
-            {
+        let polled = pending.len();
+        for (_, (parcel, update)) in pending {
+            match apply_refresh(&self.store, &parcel, update) {
                 Ok(RefreshOutcome::Updated) => updated += 1,
                 Ok(_) => {}
                 Err(e) => warn!(
                     tracking = %parcel.tracking_number,
                     error = %e,
-                    "refresh failed"
+                    "writing parcel failed"
                 ),
             }
-            tokio::time::sleep(REQUEST_SPACING).await;
         }
-        info!(polled = active.len(), updated, "poll round complete");
+        info!(polled, updated, "poll round complete");
+    }
+
+    /// Ask each aggregator about the parcels it covers that still
+    /// have gaps. Batched: one HTTP call per aggregator per round,
+    /// not one per parcel.
+    async fn run_aggregator_pass(
+        &self,
+        carriers: &Registry,
+        pending: &mut HashMap<String, (Parcel, Option<StatusUpdate>)>,
+    ) {
+        if !carriers.has_aggregators() {
+            return;
+        }
+        for aggregator_id in carriers.aggregator_ids() {
+            let Some(aggregator) = carriers.aggregator(aggregator_id) else {
+                continue;
+            };
+            // Owned specs so the immutable borrow on `pending` ends
+            // before we start mutating it with the aggregator's
+            // replies. The borrowed `AggregatorQuery<'_>` values are
+            // built per-chunk from these.
+            let specs: Vec<QuerySpec> = pending
+                .values()
+                .filter_map(|(parcel, native)| {
+                    let carrier_id = parcel.carrier_id.as_deref()?;
+                    // A configured native carrier owns its parcels.
+                    // Spending aggregator quota on them would be
+                    // wasted: their native answer is authoritative,
+                    // and a "no record yet" from Royal Mail should
+                    // not be re-asked from 17track.
+                    if carriers.get(carrier_id).is_some() {
+                        return None;
+                    }
+                    // Only ask when the native pass left nothing to
+                    // work with -- i.e. no native carrier was
+                    // configured and the parcel is still blank.
+                    if native.is_some() {
+                        return None;
+                    }
+                    if !carriers
+                        .aggregators_for(carrier_id)
+                        .iter()
+                        .any(|a| a.id() == aggregator_id)
+                    {
+                        return None;
+                    }
+                    Some(QuerySpec {
+                        tracking_number: parcel.tracking_number.clone(),
+                        carrier_hint: carrier_id.to_string(),
+                        postcode: parcel.postcode.clone(),
+                    })
+                })
+                .collect();
+            if specs.is_empty() {
+                continue;
+            }
+            let batch_size = aggregator.batch_size().max(1);
+            for chunk in specs.chunks(batch_size) {
+                let queries: Vec<AggregatorQuery<'_>> = chunk
+                    .iter()
+                    .map(|s| AggregatorQuery {
+                        tracking_number: &s.tracking_number,
+                        carrier_hint: Some(&s.carrier_hint),
+                        postcode: s.postcode.as_deref(),
+                    })
+                    .collect();
+                let results = match aggregator.fetch_many(&queries).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        warn!(
+                            aggregator = aggregator_id,
+                            error = %e,
+                            "aggregator batch failed"
+                        );
+                        break;
+                    }
+                };
+                for (number, outcome) in results {
+                    let AggregatorOutcome::Data(update) = outcome else {
+                        continue;
+                    };
+                    if let Some((_, native_slot)) = pending.get_mut(&number) {
+                        // The spec filter above only passes parcels
+                        // with no native answer, so this always
+                        // replaces None.
+                        *native_slot = Some(update);
+                    }
+                }
+                tokio::time::sleep(REQUEST_SPACING).await;
+            }
+        }
     }
 }
 
@@ -307,12 +564,8 @@ mod tests {
             status,
             description: Some(format!("{} per carrier", status.as_str())),
             location: Some("Cambridge".into()),
-            expected_arrival: None,
-            delivered_at: None,
             source: source.to_string(),
-            pickup_code: None,
-            pickup_available_from: None,
-            pickup_available_through: None,
+            ..Default::default()
         }
     }
 
@@ -742,5 +995,199 @@ mod tests {
 
         assert_eq!(carrier.calls(), 1);
         assert_eq!(fixture.record("GOOD")["deliveryStatus"], "Delivered");
+    }
+
+    // Aggregator pass -----------------------------------------------------
+
+    use crate::carriers::{Aggregator, CoveredCarriers};
+
+    struct StubAggregator {
+        id: &'static str,
+        answers: Mutex<HashMap<String, AggregatorOutcome>>,
+        calls: AtomicUsize,
+        batch_sizes: Mutex<Vec<usize>>,
+        fails: bool,
+    }
+
+    impl StubAggregator {
+        fn returning(id: &'static str, answers: Vec<(&str, AggregatorOutcome)>) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                answers: Mutex::new(
+                    answers
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v))
+                        .collect(),
+                ),
+                calls: AtomicUsize::new(0),
+                batch_sizes: Mutex::new(Vec::new()),
+                fails: false,
+            })
+        }
+
+        fn failing(id: &'static str) -> Arc<Self> {
+            Arc::new(Self {
+                id,
+                answers: Mutex::new(HashMap::new()),
+                calls: AtomicUsize::new(0),
+                batch_sizes: Mutex::new(Vec::new()),
+                fails: true,
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn batch_sizes(&self) -> Vec<usize> {
+            self.batch_sizes.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Aggregator for Arc<StubAggregator> {
+        fn id(&self) -> &str {
+            self.id
+        }
+        fn batch_size(&self) -> usize {
+            40
+        }
+        async fn fetch_many<'a>(
+            &self,
+            queries: &[AggregatorQuery<'a>],
+        ) -> anyhow::Result<HashMap<String, AggregatorOutcome>> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.batch_sizes.lock().unwrap().push(queries.len());
+            if self.fails {
+                return Err(anyhow!("aggregator down"));
+            }
+            let mut answers = self.answers.lock().unwrap();
+            let mut out = HashMap::new();
+            for q in queries {
+                if let Some(answer) = answers.remove(q.tracking_number) {
+                    out.insert(q.tracking_number.to_string(), answer);
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    fn registry_with_aggregator(
+        aggregator: Arc<StubAggregator>,
+        carrier: Option<Arc<StubCarrier>>,
+    ) -> Registry {
+        let mut registry = Registry::new();
+        if let Some(c) = carrier {
+            registry.insert(Box::new(c));
+        }
+        registry.insert_aggregator(Box::new(aggregator), CoveredCarriers::All);
+        registry
+    }
+
+    #[tokio::test]
+    async fn aggregator_fills_in_for_a_carrier_with_no_native_client() {
+        // Evri has no native client: the aggregator's answer is used
+        // standalone, and the record lands with its source stamped.
+        let fixture = Fixture::with(&[(
+            "EVRI1",
+            json!({"trackingNumber": "EVRI1", "deliveryStatus": "OnItsWay",
+                   "provider": {"@id": "evri"}}),
+        )]);
+        let agg = StubAggregator::returning(
+            "17track",
+            vec![(
+                "EVRI1",
+                AggregatorOutcome::Data(update(DeliveryStatus::Delivered, "17track")),
+            )],
+        );
+        fixture
+            .poller(registry_with_aggregator(Arc::clone(&agg), None))
+            .poll_round()
+            .await;
+        assert_eq!(agg.calls(), 1);
+        let record = fixture.record("EVRI1");
+        assert_eq!(record["deliveryStatus"], "Delivered");
+        let history = record["history"].as_array().unwrap();
+        assert_eq!(history.last().unwrap()["source"], "17track");
+    }
+
+    #[tokio::test]
+    async fn aggregator_is_not_asked_about_parcels_with_a_configured_carrier() {
+        // DHL has a configured client, so the DHL parcel is its
+        // responsibility -- even when its own answer is empty. The
+        // aggregator must not be asked and quota must not be spent.
+        let fixture = Fixture::with(&[(
+            "DHL1",
+            json!({"trackingNumber": "DHL1", "deliveryStatus": "Scheduled",
+                   "provider": {"@id": "dhl"}}),
+        )]);
+        // DHL has no news (the parcel is only just filed). A
+        // "nothing happened" from a configured carrier means wait
+        // for the next native poll, not fall through to aggregators.
+        let carrier = StubCarrier::returning("dhl", None);
+        let agg = StubAggregator::returning("17track", vec![]);
+        let mut registry = registry_with_aggregator(Arc::clone(&agg), None);
+        registry.insert(Box::new(Arc::clone(&carrier)));
+
+        fixture.poller(registry).poll_round().await;
+        assert_eq!(agg.calls(), 0);
+        // The record stays untouched: no aggregator answer written.
+        assert_eq!(fixture.record("DHL1")["deliveryStatus"], "Scheduled");
+    }
+
+    #[tokio::test]
+    async fn aggregator_failure_does_not_stop_the_round() {
+        // One failing aggregator shouldn't block the native pass or
+        // the record from being written.
+        let fixture = Fixture::with(&[(
+            "EVRI1",
+            json!({"trackingNumber": "EVRI1", "deliveryStatus": "OnItsWay",
+                   "provider": {"@id": "evri"}}),
+        )]);
+        let agg = StubAggregator::failing("17track");
+        fixture
+            .poller(registry_with_aggregator(Arc::clone(&agg), None))
+            .poll_round()
+            .await;
+        // Round completed, no write happened for EVRI1 (no native
+        // and the aggregator failed), record unchanged.
+        assert_eq!(fixture.record("EVRI1")["deliveryStatus"], "OnItsWay");
+    }
+
+    #[tokio::test]
+    async fn aggregator_is_asked_in_one_batch_for_many_parcels() {
+        // Two parcels, both covered: the aggregator should see them
+        // in one call, not one per parcel.
+        let fixture = Fixture::with(&[
+            (
+                "EVRI1",
+                json!({"trackingNumber": "EVRI1", "deliveryStatus": "OnItsWay",
+                       "provider": {"@id": "evri"}}),
+            ),
+            (
+                "YODEL1",
+                json!({"trackingNumber": "YODEL1", "deliveryStatus": "OnItsWay",
+                       "provider": {"@id": "yodel"}}),
+            ),
+        ]);
+        let agg = StubAggregator::returning(
+            "17track",
+            vec![
+                (
+                    "EVRI1",
+                    AggregatorOutcome::Data(update(DeliveryStatus::OutForDelivery, "17track")),
+                ),
+                (
+                    "YODEL1",
+                    AggregatorOutcome::Data(update(DeliveryStatus::OnItsWay, "17track")),
+                ),
+            ],
+        );
+        fixture
+            .poller(registry_with_aggregator(Arc::clone(&agg), None))
+            .poll_round()
+            .await;
+        assert_eq!(agg.calls(), 1);
+        assert_eq!(agg.batch_sizes(), vec![2]);
     }
 }

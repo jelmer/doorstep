@@ -150,6 +150,8 @@ pub struct Config {
     pub fedex: Option<FedexConfig>,
     #[serde(default)]
     pub usps: Option<UspsConfig>,
+    #[serde(default)]
+    pub track17: Option<Track17Config>,
 
     #[serde(default)]
     pub user: UserConfig,
@@ -209,6 +211,16 @@ pub struct FedexConfig {
 pub struct UspsConfig {
     pub client_id: String,
     pub client_secret_file: PathBuf,
+}
+
+/// 17track Tracking API v2.2. One access token, paid by number quota;
+/// covers 2000+ carriers via one API. Used as a fallback for carriers
+/// without a native client, and to enrich native answers with location
+/// / ETA / event text.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Track17Config {
+    pub api_key_file: PathBuf,
 }
 
 impl Config {
@@ -375,6 +387,7 @@ mod tests {
         assert_eq!(config.retain_days, 90);
         assert_eq!(config.base_path, "");
         assert!(config.dhl.is_none());
+        assert!(config.track17.is_none());
         assert_eq!(config.poll_interval(), Duration::from_secs(3600));
     }
 
@@ -406,6 +419,9 @@ mod tests {
             [usps]
             client_id = "us-id"
             client_secret_file = "/etc/doorstep/us.secret"
+
+            [track17]
+            api_key_file = "/etc/doorstep/t17.key"
             "#,
         );
         let config = config.unwrap();
@@ -422,6 +438,10 @@ mod tests {
         assert_eq!(config.ups.unwrap().client_id, "ups-id".to_string());
         assert_eq!(config.fedex.unwrap().client_id, "fx-id".to_string());
         assert_eq!(config.usps.unwrap().client_id, "us-id".to_string());
+        assert_eq!(
+            config.track17.unwrap().api_key_file,
+            PathBuf::from("/etc/doorstep/t17.key")
+        );
     }
 
     #[test]

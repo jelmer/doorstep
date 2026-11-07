@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 /// Where a parcel is in its journey. Mirrors schema.org's
 /// `DeliveryEvent` vocabulary, which is what extractors emit into
 /// `deliveryStatus`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
 pub enum DeliveryStatus {
     Scheduled,
     OnItsWay,
@@ -26,6 +26,9 @@ pub enum DeliveryStatus {
     Delivered,
     Returned,
     Problem,
+    /// The default: no carrier has said anything new, so leave the
+    /// record's existing status alone.
+    #[default]
     Unknown,
 }
 
@@ -454,7 +457,7 @@ impl Parcel {
 
 /// A status update from a carrier poll, ready to be merged into a
 /// record.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StatusUpdate {
     pub status: DeliveryStatus,
     pub description: Option<String>,
@@ -1177,14 +1180,8 @@ mod tests {
     fn update(status: DeliveryStatus) -> StatusUpdate {
         StatusUpdate {
             status,
-            description: None,
-            location: None,
-            expected_arrival: None,
-            delivered_at: None,
             source: "royal-mail".into(),
-            pickup_code: None,
-            pickup_available_from: None,
-            pickup_available_through: None,
+            ..Default::default()
         }
     }
 
