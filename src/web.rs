@@ -714,42 +714,72 @@ fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Stri
     };
 
     let registered = carriers.get(carrier_id).is_some();
+    let aggregator = carriers
+        .aggregators_for(carrier_id)
+        .first()
+        .map(|a| a.id().to_string());
     let mut out = String::new();
 
     let note = match info.method {
         PollMethod::DirectApi { .. } if registered => format!(
-            "<p class=\"polling\">Polled {} direct from the {} API.</p>\n",
+            "<p class=\"polling\">Polled {} direct from the {} API{}.</p>\n",
             escape(&every(state.poll_interval).to_lowercase()),
             escape(info.label),
+            aggregator_suffix(aggregator.as_deref()),
         ),
         PollMethod::ConsumerEndpoint if registered => format!(
-            "<p class=\"polling\">Polled {} via {}'s consumer-site endpoint.</p>\n",
+            "<p class=\"polling\">Polled {} via {}'s consumer-site endpoint{}.</p>\n",
             escape(&every(state.poll_interval).to_lowercase()),
             escape(info.label),
+            aggregator_suffix(aggregator.as_deref()),
         ),
-        PollMethod::DirectApi { docs_url, .. } => format!(
-            "<p class=\"polling\">Status from email only. Not polled: no {} credentials \
-             configured. <a href=\"{}\">Add them in settings</a> or see \
-             <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">where to get \
-             them</a>.</p>\n",
-            escape(info.label),
-            escape(&state.url("/settings")),
-            u = escape(docs_url),
-        ),
+        PollMethod::DirectApi { docs_url, .. } => match &aggregator {
+            Some(agg) => format!(
+                "<p class=\"polling\">Polled {} via {} as a fallback. \
+                 <a href=\"{s}\">Add {} credentials</a> for a direct feed, \
+                 or see <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">\
+                 where to get them</a>.</p>\n",
+                escape(&every(state.poll_interval).to_lowercase()),
+                escape(agg),
+                escape(info.label),
+                s = escape(&state.url("/settings")),
+                u = escape(docs_url),
+            ),
+            None => format!(
+                "<p class=\"polling\">Status from email only. Not polled: no {} credentials \
+                 configured. <a href=\"{}\">Add them in settings</a> or see \
+                 <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">where to get \
+                 them</a>.</p>\n",
+                escape(info.label),
+                escape(&state.url("/settings")),
+                u = escape(docs_url),
+            ),
+        },
         PollMethod::ConsumerEndpoint => format!(
             "<p class=\"polling\">Status from email only. Not polled: the {} client failed \
              to start.</p>\n",
             escape(info.label),
         ),
-        PollMethod::NotPolled { reason } => format!(
-            "<p class=\"polling\">Status from email only. Not polled: {}.</p>\n",
-            escape(reason),
-        ),
+        PollMethod::NotPolled { reason } => match &aggregator {
+            Some(agg) => format!(
+                "<p class=\"polling\">Polled {} via {}: no native {} API ({}).</p>\n",
+                escape(&every(state.poll_interval).to_lowercase()),
+                escape(agg),
+                escape(info.label),
+                escape(reason),
+            ),
+            None => format!(
+                "<p class=\"polling\">Status from email only. Not polled: {}.</p>\n",
+                escape(reason),
+            ),
+        },
     };
     out.push_str(&note);
 
     // Terminal parcels stay put: their state will not change again.
-    if registered && parcel.is_active() {
+    // Aggregator-only parcels count as pollable too, hence the second
+    // branch here.
+    if parcel.is_active() && (registered || aggregator.is_some()) {
         out.push_str(&format!(
             "<form method=\"post\" action=\"{}\" class=\"refresh\">\
              <button type=\"submit\">Refresh from carrier</button>\
@@ -758,6 +788,13 @@ fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Stri
         ));
     }
     out
+}
+
+fn aggregator_suffix(aggregator: Option<&str>) -> String {
+    match aggregator {
+        Some(id) => format!(", enriched via {}", escape(id)),
+        None => String::new(),
+    }
 }
 
 /// Render a poll interval as "Every 30 minutes" and the like.
@@ -3248,6 +3285,76 @@ mod tests {
         );
         assert!(body.contains("developer.royalmail.net"), "{body}");
         assert!(!body.contains("Refresh from carrier"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_covers_an_unpolled_carrier_via_an_aggregator() {
+        // Evri has no native API, but with an aggregator registered
+        // the page says "polled via 17track" and offers a refresh.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("H04QIA0087232593.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "H04QIA0087232593",
+                "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "evri", "name": "Evri"},
+                "receivedAt": "2026-08-29T09:00:00Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let state = state_with_aggregator(tmp.path(), "17track");
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/parcel/H04QIA0087232593")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("Polled every hour via 17track"), "{body}");
+        assert!(body.contains("Refresh from carrier"), "{body}");
+    }
+
+    /// Build an AppState whose registry has no native carrier but one
+    /// aggregator covering everything. Used to test the "aggregator
+    /// steps in" branches of the detail panel.
+    fn state_with_aggregator(dir: &std::path::Path, aggregator_id: &'static str) -> AppState {
+        use crate::carriers::{Aggregator, AggregatorOutcome, AggregatorQuery, CoveredCarriers};
+
+        struct StubAgg(&'static str);
+        #[async_trait::async_trait]
+        impl Aggregator for StubAgg {
+            fn id(&self) -> &str {
+                self.0
+            }
+            fn batch_size(&self) -> usize {
+                10
+            }
+            async fn fetch_many<'a>(
+                &self,
+                _: &[AggregatorQuery<'a>],
+            ) -> anyhow::Result<std::collections::HashMap<String, AggregatorOutcome>> {
+                Ok(std::collections::HashMap::new())
+            }
+        }
+
+        let mut registry = Registry::new();
+        registry.insert_aggregator(Box::new(StubAgg(aggregator_id)), CoveredCarriers::All);
+        AppState {
+            store: Arc::new(Store::new(dir.to_path_buf())),
+            carriers: crate::carriers::shared(registry),
+            base_path: String::new(),
+            retain_days: 90,
+            stale_after_days: 365,
+            default_postcode: None,
+            receipts_dir: None,
+            poll_interval: std::time::Duration::from_secs(3600),
+            config: None,
+        }
     }
 
     #[tokio::test]
