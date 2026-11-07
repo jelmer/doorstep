@@ -87,7 +87,10 @@ impl AppState {
     }
 
     /// One parcel, with its contents filled in from receipts.
-    fn load_parcel(&self, tracking_number: &str) -> Result<Option<Parcel>> {
+    fn load_parcel(
+        &self,
+        tracking_number: &crate::parcel::TrackingNumber,
+    ) -> Result<Option<Parcel>> {
         let Some(mut parcel) = self.store.load(tracking_number)? else {
             return Ok(None);
         };
@@ -408,9 +411,9 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
             Some(url) => format!(
                 "<a href=\"{}\" rel=\"noopener noreferrer\">{}</a>",
                 escape(&url),
-                escape(&parcel.tracking_number),
+                escape(parcel.tracking_number.as_str()),
             ),
-            None => escape(&parcel.tracking_number),
+            None => escape(parcel.tracking_number.as_str()),
         };
         let row_class = if overdue { " class=\"overdue\"" } else { "" };
         // Data attributes let the client-side filter narrow rows without
@@ -575,6 +578,9 @@ async fn parcel_detail(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,
 ) -> Response {
+    let Ok(tracking) = crate::parcel::TrackingNumber::try_new(tracking) else {
+        return not_found();
+    };
     let parcel = match state.load_parcel(&tracking) {
         Ok(Some(parcel)) => parcel,
         Ok(None) => return not_found(),
@@ -606,9 +612,12 @@ async fn parcel_detail(
         Some(url) => body.push_str(&format!(
             "<dt>Tracking number</dt><dd><a href=\"{}\" rel=\"noopener noreferrer\">{}</a></dd>\n",
             escape(&url),
-            escape(&parcel.tracking_number),
+            escape(parcel.tracking_number.as_str()),
         )),
-        None => body.push_str(&definition("Tracking number", &parcel.tracking_number)),
+        None => body.push_str(&definition(
+            "Tracking number",
+            parcel.tracking_number.as_str(),
+        )),
     }
     body.push_str(&definition("Carrier", parcel.carrier_label()));
     if let Some(merchant) = &parcel.merchant {
@@ -744,7 +753,7 @@ async fn parcel_detail(
         escape(&state.url(&format!("/api/parcel/{}", parcel.tracking_number)))
     ));
 
-    Html(page(&parcel.tracking_number, &body)).into_response()
+    Html(page(parcel.tracking_number.as_str(), &body)).into_response()
 }
 
 /// A small line saying where this parcel's status comes from, plus a
@@ -954,25 +963,28 @@ async fn add_form(State(state): State<AppState>) -> Response {
 }
 
 async fn add_submit(State(state): State<AppState>, Form(form): Form<AddParcelForm>) -> Response {
-    let tracking = form.tracking_number.trim().to_string();
-    if !Store::is_valid_tracking_number(&tracking) {
-        return (
-            StatusCode::BAD_REQUEST,
-            Html(page(
-                "Add parcel",
-                &render_add_form(
-                    &state,
-                    Some(&form),
-                    Some(
-                        "Tracking number is required and may only contain letters, digits, \
-                         '-' and '_'.",
-                    ),
-                ),
-            )),
-        )
-            .into_response();
-    }
-    let document = build_parcel_document(&tracking, &form, Utc::now());
+    let tracking =
+        match crate::parcel::TrackingNumber::try_new(form.tracking_number.trim().to_string()) {
+            Ok(t) => t,
+            Err(_) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Html(page(
+                        "Add parcel",
+                        &render_add_form(
+                            &state,
+                            Some(&form),
+                            Some(
+                                "Tracking number is required and may only contain letters, digits, \
+                             '-' and '_'.",
+                            ),
+                        ),
+                    )),
+                )
+                    .into_response();
+            }
+        };
+    let document = build_parcel_document(tracking.as_str(), &form, Utc::now());
     match state.store.create(&tracking, &document) {
         Ok(true) => {
             let location = state.url(&format!("/parcel/{tracking}"));
@@ -990,7 +1002,7 @@ async fn add_submit(State(state): State<AppState>, Form(form): Form<AddParcelFor
             )),
         )
             .into_response(),
-        Err(e) => api_internal_error("saving parcel", &tracking, e),
+        Err(e) => api_internal_error("saving parcel", tracking.as_str(), e),
     }
 }
 
@@ -1117,7 +1129,7 @@ fn carrier_field(selected: &str) -> String {
 /// The JSON summary of a parcel, for the API views.
 #[derive(Serialize, ToSchema)]
 pub struct ParcelSummary {
-    tracking_number: String,
+    tracking_number: crate::parcel::TrackingNumber,
     status: DeliveryStatus,
     carrier: String,
     description: Option<String>,
@@ -1454,6 +1466,9 @@ fn months_chart(months: &[crate::stats::MonthCount]) -> String {
     tag = "parcels",
 )]
 async fn api_parcel(State(state): State<AppState>, UrlPath(tracking): UrlPath<String>) -> Response {
+    let Ok(tracking) = crate::parcel::TrackingNumber::try_new(tracking) else {
+        return not_found();
+    };
     match state.store.load(&tracking) {
         Ok(Some(parcel)) => Json(parcel.raw).into_response(),
         Ok(None) => not_found(),
@@ -1490,9 +1505,10 @@ async fn api_put_parcel(
     headers: HeaderMap,
     Json(mut document): Json<Value>,
 ) -> Response {
-    if !Store::is_valid_tracking_number(&tracking) {
-        return api_bad_request(&format!("invalid tracking number {tracking:?}"));
-    }
+    let tracking = match crate::parcel::TrackingNumber::try_new(tracking) {
+        Ok(t) => t,
+        Err(e) => return api_bad_request(&format!("invalid tracking number: {e}")),
+    };
     let create_only = match headers.get(header::IF_NONE_MATCH).map(|v| v.as_bytes()) {
         None => false,
         Some(b"*") => true,
@@ -1505,15 +1521,19 @@ async fn api_put_parcel(
         None => return api_bad_request("body must be a JSON object"),
     };
     match obj.get("trackingNumber") {
-        Some(Value::String(s)) if s == &tracking => {}
+        Some(Value::String(s)) if s.as_str() == tracking.as_str() => {}
         Some(Value::String(s)) => {
             return api_bad_request(&format!(
-                "trackingNumber {s:?} in body does not match URL {tracking:?}"
+                "trackingNumber {s:?} in body does not match URL {:?}",
+                tracking.as_str()
             ));
         }
         Some(_) => return api_bad_request("trackingNumber must be a string"),
         None => {
-            obj.insert("trackingNumber".into(), Value::String(tracking.clone()));
+            obj.insert(
+                "trackingNumber".into(),
+                Value::String(tracking.as_str().to_string()),
+            );
         }
     }
     if create_only {
@@ -1524,13 +1544,13 @@ async fn api_put_parcel(
                 Json(json!({ "error": "parcel already exists" })),
             )
                 .into_response(),
-            Err(e) => api_internal_error("creating parcel", &tracking, e),
+            Err(e) => api_internal_error("creating parcel", tracking.as_str(), e),
         };
     }
     match state.store.save(&tracking, &document) {
         Ok(SaveOutcome::Created) => (StatusCode::CREATED, Json(document)).into_response(),
         Ok(SaveOutcome::Replaced) => (StatusCode::OK, Json(document)).into_response(),
-        Err(e) => api_internal_error("saving parcel", &tracking, e),
+        Err(e) => api_internal_error("saving parcel", tracking.as_str(), e),
     }
 }
 
@@ -1554,13 +1574,14 @@ async fn api_delete_parcel(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,
 ) -> Response {
-    if !Store::is_valid_tracking_number(&tracking) {
-        return api_bad_request(&format!("invalid tracking number {tracking:?}"));
-    }
+    let tracking = match crate::parcel::TrackingNumber::try_new(tracking) {
+        Ok(t) => t,
+        Err(e) => return api_bad_request(&format!("invalid tracking number: {e}")),
+    };
     match state.store.delete(&tracking) {
         Ok(true) => StatusCode::NO_CONTENT.into_response(),
         Ok(false) => api_not_found(),
-        Err(e) => api_internal_error("deleting parcel", &tracking, e),
+        Err(e) => api_internal_error("deleting parcel", tracking.as_str(), e),
     }
 }
 
@@ -1584,13 +1605,14 @@ async fn api_refresh_parcel(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,
 ) -> Response {
-    if !Store::is_valid_tracking_number(&tracking) {
-        return api_bad_request(&format!("invalid tracking number {tracking:?}"));
-    }
+    let tracking = match crate::parcel::TrackingNumber::try_new(tracking) {
+        Ok(t) => t,
+        Err(e) => return api_bad_request(&format!("invalid tracking number: {e}")),
+    };
     let parcel = match state.store.load(&tracking) {
         Ok(Some(parcel)) => parcel,
         Ok(None) => return api_not_found(),
-        Err(e) => return api_internal_error("loading parcel", &tracking, e),
+        Err(e) => return api_internal_error("loading parcel", tracking.as_str(), e),
     };
     let carriers = state.carriers.load();
     let outcome = match refresh_parcel(
@@ -1603,18 +1625,20 @@ async fn api_refresh_parcel(
     .await
     {
         Ok(outcome) => outcome,
-        Err(e) => return api_internal_error("refreshing parcel", &tracking, e),
+        Err(e) => return api_internal_error("refreshing parcel", tracking.as_str(), e),
     };
     let reloaded = match state.store.load(&tracking) {
         Ok(Some(parcel)) => parcel,
         Ok(None) => {
             return api_internal_error(
                 "reloading parcel after refresh",
-                &tracking,
+                tracking.as_str(),
                 anyhow::anyhow!("parcel disappeared during refresh"),
             );
         }
-        Err(e) => return api_internal_error("reloading parcel after refresh", &tracking, e),
+        Err(e) => {
+            return api_internal_error("reloading parcel after refresh", tracking.as_str(), e);
+        }
     };
     Json(json!({
         "outcome": refresh_outcome_slug(outcome),
@@ -1630,9 +1654,9 @@ async fn refresh_form(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,
 ) -> Response {
-    if !Store::is_valid_tracking_number(&tracking) {
+    let Ok(tracking) = crate::parcel::TrackingNumber::try_new(tracking) else {
         return not_found();
-    }
+    };
     let parcel = match state.store.load(&tracking) {
         Ok(Some(parcel)) => parcel,
         Ok(None) => return not_found(),
@@ -1670,9 +1694,9 @@ async fn postcode_form(
     UrlPath(tracking): UrlPath<String>,
     Form(form): Form<PostcodeForm>,
 ) -> Response {
-    if !Store::is_valid_tracking_number(&tracking) {
+    let Ok(tracking) = crate::parcel::TrackingNumber::try_new(tracking) else {
         return not_found();
-    }
+    };
     let trimmed = form.postcode.trim();
     if trimmed.is_empty() {
         return (
@@ -1715,9 +1739,9 @@ async fn mark_delivered_form(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,
 ) -> Response {
-    if !Store::is_valid_tracking_number(&tracking) {
+    let Ok(tracking) = crate::parcel::TrackingNumber::try_new(tracking) else {
         return not_found();
-    }
+    };
     let parcel = match state.store.load(&tracking) {
         Ok(Some(parcel)) => parcel,
         Ok(None) => return not_found(),

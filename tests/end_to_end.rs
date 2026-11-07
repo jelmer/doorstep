@@ -188,7 +188,10 @@ async fn polling_moves_a_parcel_from_current_to_previous() {
     .await;
 
     // The record on disk now says delivered, with the poll recorded.
-    let record = store.load("TQ123GB").unwrap().unwrap();
+    let record = store
+        .load(&doorstep::parcel::TrackingNumber::try_new("TQ123GB").unwrap())
+        .unwrap()
+        .unwrap();
     assert_eq!(record.status, DeliveryStatus::Delivered);
     assert_eq!(record.events.len(), 2);
     assert_eq!(record.events[1].source.as_deref(), Some("royal-mail"));
@@ -221,9 +224,17 @@ async fn a_second_poll_after_delivery_changes_nothing() {
     .with_stale_after_days(100_000);
 
     poller.poll_round().await;
-    let after_first = store.load("TQ123GB").unwrap().unwrap().raw;
+    let after_first = store
+        .load(&doorstep::parcel::TrackingNumber::try_new("TQ123GB").unwrap())
+        .unwrap()
+        .unwrap()
+        .raw;
     poller.poll_round().await;
-    let after_second = store.load("TQ123GB").unwrap().unwrap().raw;
+    let after_second = store
+        .load(&doorstep::parcel::TrackingNumber::try_new("TQ123GB").unwrap())
+        .unwrap()
+        .unwrap()
+        .raw;
 
     assert_eq!(after_first, after_second, "terminal parcel must not churn");
 }

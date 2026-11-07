@@ -12,9 +12,114 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use utoipa::ToSchema;
+
+/// A parcel's carrier-assigned tracking number.
+///
+/// The invariant: ASCII alphanumerics, hyphens and underscores only, and
+/// never empty. That rule is what makes a tracking number safe to drop
+/// into a filename or URL path; constructing a `TrackingNumber` moves
+/// the check up front so later code can treat the value as trusted.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, ToSchema)]
+#[schema(
+    value_type = String,
+    format = "tracking-number",
+    pattern = r"^[A-Za-z0-9_-]+$",
+    example = "1Z999AA10123456784",
+)]
+pub struct TrackingNumber(String);
+
+/// Rejection returned by `TrackingNumber::try_new`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InvalidTrackingNumber {
+    Empty,
+    BadChar(char),
+}
+
+impl std::fmt::Display for InvalidTrackingNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("tracking number is empty"),
+            Self::BadChar(c) => {
+                write!(f, "tracking number contains invalid character {c:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for InvalidTrackingNumber {}
+
+impl TrackingNumber {
+    /// Construct a tracking number, validating the format. Rejects
+    /// empty strings and anything outside `[A-Za-z0-9_-]`.
+    pub fn try_new(raw: impl Into<String>) -> std::result::Result<Self, InvalidTrackingNumber> {
+        let s = raw.into();
+        if s.is_empty() {
+            return Err(InvalidTrackingNumber::Empty);
+        }
+        if let Some(c) = s
+            .chars()
+            .find(|c| !(c.is_ascii_alphanumeric() || *c == '-' || *c == '_'))
+        {
+            return Err(InvalidTrackingNumber::BadChar(c));
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for TrackingNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for TrackingNumber {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::borrow::Borrow<str> for TrackingNumber {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<str> for TrackingNumber {
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+impl PartialEq<&str> for TrackingNumber {
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl std::str::FromStr for TrackingNumber {
+    type Err = InvalidTrackingNumber;
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        Self::try_new(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for TrackingNumber {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::try_new(s).map_err(serde::de::Error::custom)
+    }
+}
 
 /// Where a parcel is in its journey. Mirrors schema.org's
 /// `DeliveryEvent` vocabulary, which is what extractors emit into
@@ -133,7 +238,7 @@ impl ExpectedArrival {
 #[derive(Debug, Clone)]
 pub struct Parcel {
     pub path: PathBuf,
-    pub tracking_number: String,
+    pub tracking_number: TrackingNumber,
     pub carrier_id: Option<String>,
     pub carrier_name: Option<String>,
     pub status: DeliveryStatus,
@@ -241,9 +346,11 @@ impl Parcel {
 
         // mailsift keys the file by trackingNumber, falling back to
         // identifier; mirror that so we agree on the dedup key.
-        let tracking_number = str_field(obj, "trackingNumber")
+        let tracking_raw = str_field(obj, "trackingNumber")
             .or_else(|| str_field(obj, "identifier"))
             .with_context(|| format!("parcel {} has no trackingNumber", path.display()))?;
+        let tracking_number = TrackingNumber::try_new(tracking_raw)
+            .with_context(|| format!("parcel {}", path.display()))?;
 
         let provider = obj.get("provider").and_then(Value::as_object);
         let carrier_id = provider.and_then(|p| str_field(p, "@id"));
@@ -411,7 +518,7 @@ impl Parcel {
         let carrier = self.carrier_id.as_deref()?;
         crate::tracking_url::tracking_url_for(
             carrier,
-            &self.tracking_number,
+            self.tracking_number.as_str(),
             self.postcode.as_deref(),
         )
     }
@@ -438,7 +545,7 @@ impl Parcel {
     pub fn order_key(&self) -> &str {
         self.order_number
             .as_deref()
-            .unwrap_or(&self.tracking_number)
+            .unwrap_or(self.tracking_number.as_str())
     }
 
     /// The latest event's pickup info, when any. Wraps a lookup that
@@ -726,6 +833,30 @@ mod tests {
 
     fn parcel_from(value: Value) -> Parcel {
         Parcel::from_value(PathBuf::from("/parcels/TQ1.json"), value).unwrap()
+    }
+
+    #[test]
+    fn tracking_number_accepts_valid_characters() {
+        assert!(TrackingNumber::try_new("TQ123GB").is_ok());
+        assert!(TrackingNumber::try_new("1Z-999_A").is_ok());
+        assert!(TrackingNumber::try_new("a").is_ok());
+    }
+
+    #[test]
+    fn tracking_number_rejects_empty_and_traversal_attempts() {
+        assert_eq!(
+            TrackingNumber::try_new(""),
+            Err(InvalidTrackingNumber::Empty)
+        );
+        for evil in ["../secret", "a/b", "..", "x/../../y", "a.json"] {
+            assert!(
+                matches!(
+                    TrackingNumber::try_new(evil),
+                    Err(InvalidTrackingNumber::BadChar(_)),
+                ),
+                "expected {evil:?} to be rejected"
+            );
+        }
     }
 
     #[test]
