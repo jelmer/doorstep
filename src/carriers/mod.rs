@@ -57,11 +57,12 @@ pub fn build_registry(config: &crate::config::Config) -> Result<Registry> {
     if let Some(cfg) = &config.usps {
         registry.insert(Box::new(usps::Usps::new(cfg)?));
     }
-    // DPD and PostNL need no credentials -- their consumer-site
+    // DPD, GLS and PostNL need no credentials -- their consumer-site
     // endpoints answer unauthenticated. Register them unconditionally;
     // parcels for a carrier that isn't in the record are ignored, so
     // an idle client here costs nothing.
     registry.insert(Box::new(dpd::Dpd::new()?));
+    registry.insert(Box::new(gls::Gls::new()?));
     registry.insert(Box::new(postnl::PostNl::new()?));
     Ok(registry)
 }
@@ -69,6 +70,7 @@ pub fn build_registry(config: &crate::config::Config) -> Result<Registry> {
 pub mod dhl;
 pub mod dpd;
 pub mod fedex;
+pub mod gls;
 pub mod oauth;
 pub mod postnl;
 pub mod royal_mail;
@@ -167,6 +169,11 @@ pub const CARRIERS: &[CarrierInfo] = &[
     CarrierInfo {
         id: "dpd",
         label: "DPD",
+        method: PollMethod::ConsumerEndpoint,
+    },
+    CarrierInfo {
+        id: "gls",
+        label: "GLS",
         method: PollMethod::ConsumerEndpoint,
     },
     CarrierInfo {

@@ -32,6 +32,7 @@ pub const KNOWN_CARRIERS: &[(&str, &str)] = &[
     ("dpd", "DPD"),
     ("evri", "Evri"),
     ("fedex", "FedEx"),
+    ("gls", "GLS"),
     ("parcelforce", "Parcelforce"),
     ("postnl", "PostNL"),
     ("royal-mail", "Royal Mail"),
@@ -86,6 +87,19 @@ pub fn tracking_url_for(
             format!("https://www.royalmail.com/track-your-item#/tracking-results/{enc}")
         }
         "dpd" => format!("https://www.dpd.co.uk/service/tracking?parcel={enc}"),
+        "gls" => {
+            // GLS keys its public page on the 11-digit parcel number;
+            // tracking mails sometimes quote 12 digits (with a check
+            // digit) that the page would otherwise reject.
+            let number = gls_tracking_number(tracking);
+            if number.is_empty() {
+                return None;
+            }
+            format!(
+                "https://www.gls-pakete.de/sendungsverfolgung?match={}",
+                encode(&number)
+            )
+        }
         "postnl" => {
             // PostNL's tracker keys on `<barcode>-<country>-<postcode>`
             // and shows a "packet not found" page without it. Better to
@@ -124,6 +138,17 @@ pub fn tracking_url_for(
 /// Mirrors the `Carrier::needs_postcode` split on the poller side.
 pub fn carrier_needs_postcode(carrier_id: &str) -> bool {
     matches!(carrier_id, "postnl")
+}
+
+/// GLS parcel number as the public page expects it: 11 ASCII digits.
+/// A 12-digit form carries a check digit that the page rejects.
+fn gls_tracking_number(raw: &str) -> String {
+    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
+    if digits.len() == 12 {
+        digits[..11].to_string()
+    } else {
+        digits
+    }
 }
 
 /// Alphanumerics uppercased, spacing removed. Matches the shape the
@@ -165,6 +190,7 @@ mod tests {
         for (carrier, number, postcode) in [
             ("royal-mail", "YT123278152GB", None),
             ("dpd", "15976979782045", None),
+            ("gls", "12345678901", None),
             ("postnl", "3SOPKZ664212625", Some("3533TK")),
             ("evri", "T03IZA0005407734", None),
             ("parcelforce", "JD6120457", None),
@@ -200,6 +226,22 @@ mod tests {
         assert_eq!(
             tracking_url_for("ups", "1ZW1677X6800407139", None).unwrap(),
             "https://www.ups.com/track?tracknum=1ZW1677X6800407139"
+        );
+    }
+
+    #[test]
+    fn gls_uses_the_eleven_digit_parcel_number() {
+        // A plain 11-digit number is used as-is.
+        assert_eq!(
+            tracking_url_for("gls", "12345678901", None).unwrap(),
+            "https://www.gls-pakete.de/sendungsverfolgung?match=12345678901"
+        );
+        // A 12-digit form (parcel number plus check digit, as GLS
+        // tracking mails quote) is trimmed back to 11 so the page
+        // doesn't bounce the search.
+        assert_eq!(
+            tracking_url_for("gls", "123456789012", None).unwrap(),
+            "https://www.gls-pakete.de/sendungsverfolgung?match=12345678901"
         );
     }
 
