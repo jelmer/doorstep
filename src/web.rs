@@ -19,6 +19,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tracing::error;
+use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::carriers::{PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
@@ -95,8 +96,45 @@ impl AppState {
     }
 }
 
+/// The OpenAPI document describing doorstep's JSON API. Served as JSON
+/// at `/api/openapi.json`; with the `swagger-ui` cargo feature on,
+/// Swagger UI picks it up at `/swagger-ui`.
+#[derive(OpenApi)]
+#[openapi(
+    info(
+        title = "doorstep",
+        description = "Dashboard and carrier-tracking poller for mailsift's parcel records.",
+    ),
+    paths(
+        api_parcels,
+        api_stats,
+        api_parcel,
+        api_put_parcel,
+        api_delete_parcel,
+        api_refresh_parcel,
+    ),
+    components(schemas(
+        ApiError,
+        crate::parcel::DeliveryStatus,
+        crate::parcel::ExpectedArrival,
+        crate::parcel::Item,
+        crate::stats::Bucket,
+        crate::stats::DeliveryTime,
+        crate::stats::MonthCount,
+        crate::stats::Stats,
+        ParcelList,
+        ParcelSummary,
+        PickupSummary,
+        RefreshResponse,
+    )),
+    tags(
+        (name = "parcels", description = "Parcels and their status"),
+    ),
+)]
+pub struct ApiDoc;
+
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/", get(index))
         .route("/stats", get(stats_page))
         .route("/add", get(add_form).post(add_submit))
@@ -125,8 +163,23 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/parcel/:tracking/refresh",
             axum::routing::post(api_refresh_parcel),
-        )
-        .with_state(state)
+        );
+
+    #[cfg(not(feature = "swagger-ui"))]
+    let router = router.route("/api/openapi.json", get(openapi_json));
+
+    #[cfg(feature = "swagger-ui")]
+    let router = router.merge(
+        utoipa_swagger_ui::SwaggerUi::new("/swagger-ui")
+            .url("/api/openapi.json", ApiDoc::openapi()),
+    );
+
+    router.with_state(state)
+}
+
+#[cfg(not(feature = "swagger-ui"))]
+async fn openapi_json() -> Response {
+    Json(ApiDoc::openapi()).into_response()
 }
 
 /// Normalise a `--base-path`: empty or `/` means no prefix, otherwise
@@ -168,7 +221,8 @@ fn partition(
 
 /// Query-string fields the index page accepts for search and filter.
 /// Both are optional; missing fields mean no filter of that kind.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
 #[serde(default)]
 pub struct IndexQuery {
     /// Free-text search matched against tracking number, description,
@@ -1061,8 +1115,8 @@ fn carrier_field(selected: &str) -> String {
 }
 
 /// The JSON summary of a parcel, for the API views.
-#[derive(Serialize)]
-struct ParcelSummary {
+#[derive(Serialize, ToSchema)]
+pub struct ParcelSummary {
     tracking_number: String,
     status: DeliveryStatus,
     carrier: String,
@@ -1081,12 +1135,37 @@ struct ParcelSummary {
 }
 
 /// Where and until when a parcel can be collected, for the API views.
-#[derive(Serialize)]
-struct PickupSummary {
+#[derive(Serialize, ToSchema)]
+pub struct PickupSummary {
     location: Option<String>,
     code: Option<String>,
     available_from: Option<String>,
     available_through: Option<String>,
+}
+
+/// JSON body returned by `GET /api/parcels`: parcels split into those in
+/// flight (`current`) and those delivered, returned or gone quiet
+/// (`previous`).
+#[derive(Serialize, ToSchema)]
+pub struct ParcelList {
+    pub current: Vec<ParcelSummary>,
+    pub previous: Vec<ParcelSummary>,
+}
+
+/// JSON body returned by `POST /api/parcel/:tracking/refresh`: how the
+/// manual poll went and the record as it stands afterwards.
+#[derive(Serialize, ToSchema)]
+pub struct RefreshResponse {
+    /// One of `updated`, `unchanged`, `no-carrier-client` or `no-carrier`.
+    pub outcome: String,
+    /// The parcel record as written to disk after the refresh.
+    pub parcel: serde_json::Value,
+}
+
+/// A JSON error payload, the shape the API returns on 4xx and 5xx.
+#[derive(Serialize, ToSchema)]
+pub struct ApiError {
+    pub error: String,
 }
 
 impl ParcelSummary {
@@ -1114,6 +1193,17 @@ impl ParcelSummary {
     }
 }
 
+/// List every parcel on disk, partitioned into in-flight and finished.
+#[utoipa::path(
+    get,
+    path = "/api/parcels",
+    params(IndexQuery),
+    responses(
+        (status = 200, description = "Parcels split by status", body = ParcelList),
+        (status = 500, description = "Reading parcels failed", body = ApiError),
+    ),
+    tag = "parcels",
+)]
 async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQuery>) -> Response {
     let parcels = match state.load_parcels() {
         Ok(parcels) => parcels,
@@ -1128,13 +1218,23 @@ async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQue
             .map(|p| ParcelSummary::new(p, now, state.stale_after_days))
             .collect::<Vec<_>>()
     };
-    Json(json!({
-        "current": summarise(&current),
-        "previous": summarise(&previous),
-    }))
+    Json(ParcelList {
+        current: summarise(&current),
+        previous: summarise(&previous),
+    })
     .into_response()
 }
 
+/// Aggregate figures across every parcel on disk.
+#[utoipa::path(
+    get,
+    path = "/api/stats",
+    responses(
+        (status = 200, description = "Stats across every parcel", body = Stats),
+        (status = 500, description = "Reading parcels failed", body = ApiError),
+    ),
+    tag = "parcels",
+)]
 async fn api_stats(State(state): State<AppState>) -> Response {
     let parcels = match state.load_parcels() {
         Ok(parcels) => parcels,
@@ -1340,6 +1440,19 @@ fn months_chart(months: &[crate::stats::MonthCount]) -> String {
 
 /// The full on-disk record, so callers can see fields doorstep's own
 /// model doesn't model.
+#[utoipa::path(
+    get,
+    path = "/api/parcel/{tracking}",
+    params(
+        ("tracking" = String, Path, description = "Tracking number"),
+    ),
+    responses(
+        (status = 200, description = "The raw parcel record", body = serde_json::Value),
+        (status = 404, description = "No parcel with that tracking number"),
+        (status = 500, description = "Reading the parcel failed", body = ApiError),
+    ),
+    tag = "parcels",
+)]
 async fn api_parcel(State(state): State<AppState>, UrlPath(tracking): UrlPath<String>) -> Response {
     match state.store.load(&tracking) {
         Ok(Some(parcel)) => Json(parcel.raw).into_response(),
@@ -1355,6 +1468,22 @@ async fn api_parcel(State(state): State<AppState>, UrlPath(tracking): UrlPath<St
 /// With `If-None-Match: *` the record is only ever created: a request
 /// for a tracking number that already has one is refused with 412
 /// rather than replacing it.
+#[utoipa::path(
+    put,
+    path = "/api/parcel/{tracking}",
+    params(
+        ("tracking" = String, Path, description = "Tracking number"),
+    ),
+    request_body(content = serde_json::Value, description = "Parcel record as schema.org JSON"),
+    responses(
+        (status = 200, description = "Existing record replaced", body = serde_json::Value),
+        (status = 201, description = "New record created", body = serde_json::Value),
+        (status = 400, description = "Invalid body or tracking number", body = ApiError),
+        (status = 412, description = "If-None-Match: * on an existing record", body = ApiError),
+        (status = 500, description = "Writing the record failed", body = ApiError),
+    ),
+    tag = "parcels",
+)]
 async fn api_put_parcel(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,
@@ -1407,6 +1536,20 @@ async fn api_put_parcel(
 
 /// Remove a parcel record. Missing is 404, not idempotent-silent, so
 /// callers can tell the difference between "gone" and "never there".
+#[utoipa::path(
+    delete,
+    path = "/api/parcel/{tracking}",
+    params(
+        ("tracking" = String, Path, description = "Tracking number"),
+    ),
+    responses(
+        (status = 204, description = "Record removed"),
+        (status = 400, description = "Invalid tracking number", body = ApiError),
+        (status = 404, description = "No parcel with that tracking number", body = ApiError),
+        (status = 500, description = "Deleting the record failed", body = ApiError),
+    ),
+    tag = "parcels",
+)]
 async fn api_delete_parcel(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,
@@ -1423,6 +1566,20 @@ async fn api_delete_parcel(
 
 /// Poll the carrier for this parcel right now, without waiting for the
 /// next scheduled round. On success returns the updated JSON record.
+#[utoipa::path(
+    post,
+    path = "/api/parcel/{tracking}/refresh",
+    params(
+        ("tracking" = String, Path, description = "Tracking number"),
+    ),
+    responses(
+        (status = 200, description = "Carrier polled and record updated", body = RefreshResponse),
+        (status = 400, description = "Invalid tracking number", body = ApiError),
+        (status = 404, description = "No parcel with that tracking number", body = ApiError),
+        (status = 500, description = "Refreshing the record failed", body = ApiError),
+    ),
+    tag = "parcels",
+)]
 async fn api_refresh_parcel(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,

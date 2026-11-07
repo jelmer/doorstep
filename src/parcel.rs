@@ -14,11 +14,12 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::Serialize;
 use serde_json::{Map, Value};
+use utoipa::ToSchema;
 
 /// Where a parcel is in its journey. Mirrors schema.org's
 /// `DeliveryEvent` vocabulary, which is what extractors emit into
 /// `deliveryStatus`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Default, ToSchema)]
 pub enum DeliveryStatus {
     Scheduled,
     OnItsWay,
@@ -103,7 +104,7 @@ impl DeliveryStatus {
 /// day (DPD's "between 12:42 and 13:42"); keeping the two variants
 /// apart means the UI can show the time when there is one without
 /// guessing from a magic midnight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(untagged)]
 pub enum ExpectedArrival {
     Date(NaiveDate),
@@ -163,7 +164,7 @@ pub struct Parcel {
 }
 
 /// One product in a parcel, from a schema.org `Product`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Item {
     pub name: String,
     pub url: Option<String>,
