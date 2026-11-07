@@ -8,6 +8,7 @@
 //! polling the carriers' own tracking APIs, merging what it learns
 //! back into the same files.
 
+pub mod call_stats;
 pub mod carriers;
 pub mod config;
 pub mod parcel;

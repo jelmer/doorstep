@@ -93,6 +93,7 @@ fn state(dir: &std::path::Path) -> AppState {
         receipts_dir: None,
         poll_interval: std::time::Duration::from_secs(3600),
         config: None,
+        call_stats: doorstep::call_stats::CallStats::new(),
     }
 }
 

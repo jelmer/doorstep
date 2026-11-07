@@ -74,10 +74,15 @@ async fn main() -> Result<()> {
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty());
 
+    // Shared across the poller and the web layer so the stats page
+    // sees the same tally the background round is updating.
+    let call_stats = doorstep::call_stats::CallStats::new();
+
     if args.poll_once {
         Poller::new(store, carriers, config.poll_interval())
             .with_default_postcode(default_postcode)
             .with_stale_after_days(config.stale_after_days)
+            .with_call_stats(call_stats)
             .poll_round()
             .await;
         return Ok(());
@@ -93,6 +98,7 @@ async fn main() -> Result<()> {
         receipts_dir: config.receipts_dir.clone(),
         poll_interval: config.poll_interval(),
         config: Some(Arc::new(std::sync::Mutex::new(config.clone()))),
+        call_stats: call_stats.clone(),
     };
 
     let listen = args.listen.unwrap_or_else(|| config.listen.clone());
@@ -103,7 +109,8 @@ async fn main() -> Result<()> {
 
     let poller = Poller::new(store, carriers, config.poll_interval())
         .with_default_postcode(default_postcode)
-        .with_stale_after_days(config.stale_after_days);
+        .with_stale_after_days(config.stale_after_days)
+        .with_call_stats(call_stats);
     // Both tasks stop on ctrl-c; whichever returns first ends the
     // process, and the other is dropped with it.
     tokio::select! {

@@ -57,6 +57,10 @@ pub struct AppState {
     /// unset. The settings handler rebuilds the carrier registry on
     /// each successful save and swaps it into `carriers`.
     pub config: Option<Arc<std::sync::Mutex<Config>>>,
+    /// Per-source API-call counters, shared with the poller so the
+    /// stats page can show whether carriers and aggregators are
+    /// actually being reached.
+    pub call_stats: crate::call_stats::CallStats,
 }
 
 impl AppState {
@@ -814,6 +818,31 @@ fn every(interval: std::time::Duration) -> String {
     }
 }
 
+/// Render a positive elapsed time as "5 minutes ago". A negative
+/// duration (clock skew, or the "last call" happens to be in the
+/// future) renders as "just now" rather than a confusing "-5 seconds
+/// ago".
+fn time_ago(delta: chrono::Duration) -> String {
+    let secs = delta.num_seconds();
+    if secs < 10 {
+        return "just now".into();
+    }
+    let (n, unit) = if secs >= 86_400 {
+        (secs / 86_400, "day")
+    } else if secs >= 3_600 {
+        (secs / 3_600, "hour")
+    } else if secs >= 60 {
+        (secs / 60, "minute")
+    } else {
+        (secs, "second")
+    };
+    if n == 1 {
+        format!("1 {unit} ago")
+    } else {
+        format!("{n} {unit}s ago")
+    }
+}
+
 fn item_entry(item: &Item) -> String {
     let image = item
         .image
@@ -1120,10 +1149,20 @@ async fn stats_page(State(state): State<AppState>) -> Response {
         Err(e) => return internal_error("loading parcels", e),
     };
     let stats = Stats::compute(&parcels, Utc::now(), state.stale_after_days);
-    Html(page("Statistics", &render_stats(&state, &stats))).into_response()
+    let calls = state.call_stats.snapshot();
+    Html(page(
+        "Statistics",
+        &render_stats(&state, &stats, &calls, Utc::now()),
+    ))
+    .into_response()
 }
 
-fn render_stats(state: &AppState, stats: &Stats) -> String {
+fn render_stats(
+    state: &AppState,
+    stats: &Stats,
+    calls: &[crate::call_stats::SourceCounts],
+    now: DateTime<Utc>,
+) -> String {
     let mut body = format!(
         "<p><a href=\"{}\">&larr; All parcels</a></p>\n<h1>Statistics</h1>\n",
         escape(&state.url("/")),
@@ -1170,7 +1209,86 @@ fn render_stats(state: &AppState, stats: &Stats) -> String {
         );
     }
 
+    body.push_str("<h2>API calls since startup</h2>\n");
+    body.push_str(&api_call_table(calls, now));
+
     body
+}
+
+/// One row of the API-call table as the stats page needs it. Carried
+/// out of `api_call_rows` as plain data so tests assert against
+/// structured values instead of HTML.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApiCallRow {
+    /// Display label: a carrier's `CARRIERS` label when known,
+    /// otherwise the id. Aggregators use the id directly.
+    label: String,
+    kind: crate::call_stats::SourceKind,
+    calls: u64,
+    parcels: u64,
+    failures: u64,
+    /// Humanised "N minutes ago" or "-" when there's no timestamp.
+    last_called: String,
+}
+
+/// Turn raw counter snapshots into display rows. Pure function: no
+/// escaping, no HTML; the renderer below handles both.
+fn api_call_rows(
+    calls: &[crate::call_stats::SourceCounts],
+    now: DateTime<Utc>,
+) -> Vec<ApiCallRow> {
+    calls
+        .iter()
+        .map(|c| {
+            let label = match c.kind {
+                crate::call_stats::SourceKind::Carrier => crate::carriers::info_for(&c.id)
+                    .map(|info| info.label.to_string())
+                    .unwrap_or_else(|| c.id.clone()),
+                crate::call_stats::SourceKind::Aggregator => c.id.clone(),
+            };
+            let last_called = c
+                .last_called
+                .map(|t| time_ago(now.signed_duration_since(t)))
+                .unwrap_or_else(|| "-".to_string());
+            ApiCallRow {
+                label,
+                kind: c.kind,
+                calls: c.calls,
+                parcels: c.parcels,
+                failures: c.failures,
+                last_called,
+            }
+        })
+        .collect()
+}
+
+/// Render the per-source call-counter table. HTML-only; the row shape
+/// is produced by `api_call_rows` for testability.
+fn api_call_table(calls: &[crate::call_stats::SourceCounts], now: DateTime<Utc>) -> String {
+    if calls.is_empty() {
+        return String::from(
+            "<p class=\"empty\">No calls recorded yet. The first poll \
+             round runs within the poll interval of startup.</p>\n",
+        );
+    }
+    let mut out = String::from(
+        "<table>\n<thead><tr><th>Source</th><th>Kind</th>\
+         <th>Calls</th><th>Parcels</th><th>Failures</th>\
+         <th>Last call</th></tr></thead>\n<tbody>\n",
+    );
+    for row in api_call_rows(calls, now) {
+        out.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+            escape(&row.label),
+            escape(row.kind.label()),
+            row.calls,
+            row.parcels,
+            row.failures,
+            escape(&row.last_called),
+        ));
+    }
+    out.push_str("</tbody>\n</table>\n");
+    out
 }
 
 fn count_table(buckets: &[crate::stats::Bucket], label: &str) -> String {
@@ -1323,6 +1441,7 @@ async fn api_refresh_parcel(
         &carriers,
         &parcel,
         state.default_postcode.as_deref(),
+        &state.call_stats,
     )
     .await
     {
@@ -1368,6 +1487,7 @@ async fn refresh_form(
         &carriers,
         &parcel,
         state.default_postcode.as_deref(),
+        &state.call_stats,
     )
     .await
     {
@@ -2232,6 +2352,7 @@ mod tests {
             receipts_dir: None,
             poll_interval: std::time::Duration::from_secs(3600),
             config: None,
+            call_stats: crate::call_stats::CallStats::new(),
         }
     }
 
@@ -3414,6 +3535,7 @@ mod tests {
             receipts_dir: None,
             poll_interval: std::time::Duration::from_secs(3600),
             config: None,
+            call_stats: crate::call_stats::CallStats::new(),
         }
     }
 
@@ -3484,6 +3606,7 @@ mod tests {
             receipts_dir: None,
             poll_interval: std::time::Duration::from_secs(3600),
             config: None,
+            call_stats: crate::call_stats::CallStats::new(),
         }
     }
 
@@ -4259,6 +4382,110 @@ mod tests {
         );
     }
 
+    #[test]
+    fn api_call_rows_are_empty_when_no_calls_have_been_recorded() {
+        let now = DateTime::parse_from_rfc3339("2026-11-07T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(api_call_rows(&[], now), Vec::<ApiCallRow>::new());
+    }
+
+    #[test]
+    fn api_call_rows_label_carriers_from_the_carriers_table_and_aggregators_by_id() {
+        // The CallStats snapshot carries the source id; the row
+        // builder turns a known carrier id into its display label
+        // (so "Royal Mail", not "royal-mail") and leaves an
+        // aggregator id as-is.
+        let now = DateTime::parse_from_rfc3339("2026-11-07T18:05:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let two_minutes_earlier = DateTime::parse_from_rfc3339("2026-11-07T18:03:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let calls = vec![
+            crate::call_stats::SourceCounts {
+                id: "royal-mail".into(),
+                kind: crate::call_stats::SourceKind::Carrier,
+                calls: 4,
+                parcels: 4,
+                failures: 0,
+                last_called: Some(two_minutes_earlier),
+            },
+            crate::call_stats::SourceCounts {
+                id: "17track".into(),
+                kind: crate::call_stats::SourceKind::Aggregator,
+                calls: 1,
+                parcels: 3,
+                failures: 2,
+                last_called: Some(two_minutes_earlier),
+            },
+        ];
+        let rows = api_call_rows(&calls, now);
+        assert_eq!(
+            rows,
+            vec![
+                ApiCallRow {
+                    label: "Royal Mail".into(),
+                    kind: crate::call_stats::SourceKind::Carrier,
+                    calls: 4,
+                    parcels: 4,
+                    failures: 0,
+                    last_called: "2 minutes ago".into(),
+                },
+                ApiCallRow {
+                    label: "17track".into(),
+                    kind: crate::call_stats::SourceKind::Aggregator,
+                    calls: 1,
+                    parcels: 3,
+                    failures: 2,
+                    last_called: "2 minutes ago".into(),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn api_call_rows_fall_back_to_the_id_for_an_unknown_carrier() {
+        // A source id that isn't in CARRIERS (an unusual case:
+        // probably a rename in flight). Rather than lose it, render
+        // the raw id -- more useful than hiding the row.
+        let now = DateTime::parse_from_rfc3339("2026-11-07T18:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let rows = api_call_rows(
+            &[crate::call_stats::SourceCounts {
+                id: "moon-post".into(),
+                kind: crate::call_stats::SourceKind::Carrier,
+                calls: 1,
+                parcels: 1,
+                failures: 0,
+                last_called: None,
+            }],
+            now,
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label, "moon-post");
+        assert_eq!(rows[0].last_called, "-");
+    }
+
+    #[test]
+    fn time_ago_rounds_down_and_handles_edges() {
+        use chrono::Duration;
+        assert_eq!(time_ago(Duration::seconds(0)), "just now");
+        assert_eq!(time_ago(Duration::seconds(9)), "just now");
+        assert_eq!(time_ago(Duration::seconds(10)), "10 seconds ago");
+        assert_eq!(time_ago(Duration::seconds(59)), "59 seconds ago");
+        assert_eq!(time_ago(Duration::seconds(60)), "1 minute ago");
+        assert_eq!(time_ago(Duration::seconds(125)), "2 minutes ago");
+        assert_eq!(time_ago(Duration::seconds(3600)), "1 hour ago");
+        assert_eq!(time_ago(Duration::seconds(7_200)), "2 hours ago");
+        assert_eq!(time_ago(Duration::seconds(86_400)), "1 day ago");
+        assert_eq!(time_ago(Duration::seconds(172_800)), "2 days ago");
+        // A clock in the future rolls back to "just now" rather than
+        // a negative count.
+        assert_eq!(time_ago(Duration::seconds(-5)), "just now");
+    }
+
     #[tokio::test]
     async fn a_missing_receipts_dir_is_an_error() {
         let (tmp, mut state) = receipts_dirs();
@@ -4412,6 +4639,7 @@ mod tests {
             receipts_dir: None,
             poll_interval: std::time::Duration::from_secs(3600),
             config: Some(Arc::new(std::sync::Mutex::new(config))),
+            call_stats: crate::call_stats::CallStats::new(),
         };
         (state, config_path)
     }
