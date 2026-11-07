@@ -1510,6 +1510,9 @@ pub struct SettingsFormFields {
     #[serde(default)]
     usps_secret: String,
 
+    #[serde(default)]
+    track17_secret: String,
+
     /// Set to the carrier's key (e.g. `"dhl"`) by the button the user
     /// clicked. Empty when they clicked the main Save button.
     #[serde(default)]
@@ -1549,6 +1552,7 @@ async fn settings_submit(
         ups: field_to_update("ups", remove, &form.ups_client_id, &form.ups_secret),
         fedex: field_to_update("fedex", remove, &form.fedex_client_id, &form.fedex_secret),
         usps: field_to_update("usps", remove, &form.usps_client_id, &form.usps_secret),
+        track17: field_to_update("track17", remove, "", &form.track17_secret),
     };
 
     let updated = {
@@ -1644,9 +1648,65 @@ fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> St
     ] {
         body.push_str(&carrier_credentialed(key, carrier_id, state));
     }
+    body.push_str(&aggregator_fieldset(
+        "track17",
+        "17track",
+        "https://api.17track.net/",
+        "Covers 2000+ carriers; stands in for parcels whose carrier \
+         has no native client. One quota per new tracking number; \
+         lookups are free.",
+        &snap.track17,
+    ));
     body.push_str("<p><button type=\"submit\">Save settings</button></p>\n");
     body.push_str("</form>\n");
     body
+}
+
+/// Render a fieldset for an aggregator. Aggregators have no entry in
+/// the `CARRIERS` table (they are not carriers) and use an API key
+/// rather than paired credentials, so they get their own renderer.
+fn aggregator_fieldset(
+    key: &str,
+    label: &str,
+    docs_url: &str,
+    blurb: &str,
+    state: &crate::settings::CarrierState,
+) -> String {
+    let status = if state.configured {
+        "configured"
+    } else {
+        "not configured"
+    };
+    let mut out = format!(
+        "<fieldset>\n<legend>{} <span class=\"meta\">({})</span></legend>\n\
+         <p class=\"meta\">{}</p>\n\
+         <p class=\"meta\">API key: \
+         <a href=\"{}\" rel=\"noopener noreferrer\" target=\"_blank\">{}</a></p>\n",
+        escape(label),
+        escape(status),
+        escape(blurb),
+        escape(docs_url),
+        escape(docs_url),
+    );
+    let secret_hint = if state.secret_present {
+        "leave blank to keep the current key"
+    } else {
+        "required to enable this aggregator"
+    };
+    out.push_str(&format!(
+        "<p><label>API key <span class=\"meta\">({})</span><br>\
+         <input type=\"password\" name=\"{key}_secret\" value=\"\" autocomplete=\"new-password\">\
+         </label></p>\n",
+        escape(secret_hint),
+    ));
+    if state.configured {
+        out.push_str(&format!(
+            "<p><button type=\"submit\" name=\"remove\" value=\"{key}\" \
+             formnovalidate>Remove API key</button></p>\n"
+        ));
+    }
+    out.push_str("</fieldset>\n");
+    out
 }
 
 /// Render a fieldset for a credentialed carrier: optional client id,
@@ -4407,9 +4467,10 @@ mod tests {
         assert!(body.contains("autocomplete=\"off\">\n"), "{body}");
         // Firefox ignores autocomplete=off on password fields, so each
         // secret needs new-password to stay out of the password manager.
+        // Five credentialed carriers plus one aggregator (17track).
         assert_eq!(
             body.matches("autocomplete=\"new-password\"").count(),
-            5,
+            6,
             "{body}"
         );
         // Client IDs sit next to a password field; without an opt-out

@@ -64,10 +64,24 @@ pub fn build_registry(config: &crate::config::Config) -> Result<Registry> {
     registry.insert(Box::new(dpd::Dpd::new()?));
     registry.insert(Box::new(gls::Gls::new()?));
     registry.insert(Box::new(postnl::PostNl::new()?));
+
+    // Aggregators: configured independently of carriers, they cover
+    // many carriers behind one API. 17track advertises "All" so it
+    // stands in for every carrier the registry does not have a native
+    // client for.
+    if let Some(cfg) = &config.track17 {
+        let key = crate::config::read_secret(&cfg.api_key_file)?;
+        registry.insert_aggregator(
+            Box::new(aggregators::track17::Track17::new(key)?),
+            CoveredCarriers::All,
+        );
+    }
+
     Ok(registry)
 }
 
 pub mod aggregator;
+pub mod aggregators;
 pub mod dhl;
 pub mod dpd;
 pub mod fedex;
@@ -430,6 +444,9 @@ mod tests {
             [usps]
             client_id = "us"
             client_secret_file = "{s}"
+
+            [track17]
+            api_key_file = "{s}"
             "#,
             dir = tmp.path().display(),
             s = secret.display(),

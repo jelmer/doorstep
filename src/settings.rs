@@ -52,6 +52,12 @@ impl CarrierUpdate {
 }
 
 /// The full set of carrier edits from one settings-form submission.
+///
+/// Aggregators (17track etc.) share the carrier-credential shape: a
+/// single API-key secret file, no client id, on-or-off via a config
+/// section's presence. They are kept as first-class fields here so a
+/// future second aggregator gets its own named slot instead of a
+/// generic map.
 #[derive(Debug, Clone, Default)]
 pub struct SettingsForm {
     pub royal_mail: CarrierUpdate,
@@ -59,6 +65,7 @@ pub struct SettingsForm {
     pub ups: CarrierUpdate,
     pub fedex: CarrierUpdate,
     pub usps: CarrierUpdate,
+    pub track17: CarrierUpdate,
 }
 
 /// Apply a settings-form submission to the on-disk config and return
@@ -123,6 +130,14 @@ pub fn apply(config: &Config, form: &SettingsForm) -> Result<Config> {
         &secrets_dir,
         "usps",
         SecretField::ClientSecretFile,
+    )?;
+    apply_credentialed(
+        &mut doc,
+        "track17",
+        &form.track17,
+        &secrets_dir,
+        "track17",
+        SecretField::ApiKeyFile,
     )?;
 
     write_atomic(path, doc.to_string().as_bytes())
@@ -325,6 +340,7 @@ pub fn snapshot(config: &Config) -> Snapshot {
                 .as_ref()
                 .map(|c| (&c.client_id, &c.client_secret_file)),
         ),
+        track17: snapshot_key_only(config.track17.as_ref().map(|c| &c.api_key_file)),
         secrets_dir: config.secrets_dir(),
     }
 }
@@ -336,6 +352,7 @@ pub struct Snapshot {
     pub ups: CarrierState,
     pub fedex: CarrierState,
     pub usps: CarrierState,
+    pub track17: CarrierState,
     pub secrets_dir: Option<PathBuf>,
 }
 
@@ -377,6 +394,40 @@ mod tests {
     fn config_from(dir: &Path, body: &str) -> Config {
         let path = write_config(dir, body);
         Config::load(&path).unwrap()
+    }
+
+    #[test]
+    fn saving_a_track17_api_key_writes_the_file_and_adds_the_section() {
+        // 17track is an aggregator but goes through the same
+        // single-secret code path as DHL; this test exists to catch a
+        // future refactor that forgets the track17 wiring.
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = tmp.path().join("secrets");
+        let config = config_from(
+            tmp.path(),
+            &format!(
+                "parcels_dir = \"PARCELS_DIR\"\nsecrets_dir = \"{}\"\n",
+                secrets.display()
+            ),
+        );
+
+        let form = SettingsForm {
+            track17: CarrierUpdate {
+                secret: "t17-key".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let updated = apply(&config, &form).unwrap();
+
+        let track17 = updated.track17.unwrap();
+        assert!(track17.api_key_file.is_file());
+        assert_eq!(
+            fs::read_to_string(&track17.api_key_file).unwrap().trim(),
+            "t17-key"
+        );
+        let reloaded = fs::read_to_string(&config.source).unwrap();
+        assert!(reloaded.contains("[track17]"), "got: {reloaded}");
     }
 
     #[test]

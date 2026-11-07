@@ -96,10 +96,19 @@ stale_after_days = 30
 # client_id = "..."
 # client_secret_file = "/etc/doorstep/usps.secret"
 
-# DPD UK and PostNL need no credentials: they use unauthenticated
+# DPD UK, GLS and PostNL need no credentials: they use unauthenticated
 # consumer-site endpoints, and doorstep always polls them for parcels
-# whose provider matches. Both are undocumented and may break without
-# notice. DPD keys lookups on parcel number plus postcode; PostNL on
-# barcode plus postcode with the country assumed to be NL. Either way,
-# the lookup uses the record's `deliveryPostalCode`, falling back on
-# `[user] postcode`.
+# whose provider matches. All three are undocumented and may break
+# without notice. DPD keys lookups on parcel number plus postcode;
+# PostNL on barcode plus postcode with the country assumed to be NL;
+# GLS works with just the number but returns history when a postcode
+# is on file. The lookup uses the record's `deliveryPostalCode`,
+# falling back on `[user] postcode`.
+
+# 17track aggregator. Covers 2000+ carriers behind one API; used as a
+# fallback for parcels whose carrier has no native client (Evri,
+# Yodel, Parcelforce, bol.com, ...) and to fill in location / ETA /
+# event text when a native answer lacks them. Each new tracking
+# number costs one quota at registration; lookups are free.
+# [track17]
+# api_key_file = "/etc/doorstep/track17.key"
