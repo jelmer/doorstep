@@ -168,11 +168,23 @@ delivery is history, not uncertainty.
 | PUT | `/api/parcel/<tracking>` | Create or replace the record; body is the parcel JSON |
 | DELETE | `/api/parcel/<tracking>` | Remove the record |
 | POST | `/api/parcel/<tracking>/refresh` | Poll the carrier now instead of waiting for the next round |
+| GET | `/api/parcel/<tracking>/summary` | One parcel as it appears in `/api/parcels` |
+| POST | `/api/parcel/<tracking>/delivered` | Mark the parcel delivered by hand |
+| PUT | `/api/parcel/<tracking>/postcode` | Set the delivery postcode; body is `{"postcode": "..."}` |
 
 A parcel in `/api/parcels` that is waiting at a locker or parcel shop
 has a `pickup` object with its `location`, collection `code`,
 `available_from` and `available_through`, each of which may be null.
 `pickup` itself is null for a parcel that is not waiting to be collected.
+
+Each parcel also says how it is kept up to date: `polling` is an object
+whose `state` is one of `api`, `consumer_endpoint`, `aggregator`,
+`no_credentials`, `client_failed`, `not_polled` or `unknown_carrier`,
+with the details the detail page shows for that case, or null when the
+record names no carrier. `can_refresh`, `can_mark_delivered` and
+`needs_postcode` say which of the actions on the detail page apply.
+`stale` is set when `status` is `Unknown` only because the parcel went
+quiet, with the record's own status in `recorded_status`.
 
 Both `/` and `/api/parcels` accept `?q=<text>` for a case-insensitive
 substring match against the tracking number, description, carrier and

@@ -115,6 +115,9 @@ impl AppState {
         api_put_parcel,
         api_delete_parcel,
         api_refresh_parcel,
+        api_parcel_summary,
+        api_mark_delivered,
+        api_set_postcode,
     ),
     components(schemas(
         ApiError,
@@ -128,6 +131,8 @@ impl AppState {
         ParcelList,
         ParcelSummary,
         PickupSummary,
+        Polling,
+        PostcodeBody,
         RefreshResponse,
     )),
     tags(
@@ -166,6 +171,15 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/parcel/:tracking/refresh",
             axum::routing::post(api_refresh_parcel),
+        )
+        .route("/api/parcel/:tracking/summary", get(api_parcel_summary))
+        .route(
+            "/api/parcel/:tracking/delivered",
+            axum::routing::post(api_mark_delivered),
+        )
+        .route(
+            "/api/parcel/:tracking/postcode",
+            axum::routing::put(api_set_postcode),
         );
 
     #[cfg(not(feature = "swagger-ui"))]
@@ -653,15 +667,9 @@ async fn parcel_detail(
             &polled.format("%Y-%m-%d %H:%M").to_string(),
         ));
     }
-    if parcel.tracking_url().is_none()
-        && parcel
-            .carrier_id
-            .as_deref()
-            .is_some_and(crate::tracking_url::carrier_needs_postcode)
-        && parcel.postcode.is_none()
-    {
-        // The tracking template needs a postcode we don't have. Prompt
-        // for one inline rather than link to a "not found" page.
+    if needs_postcode(&parcel) {
+        // Prompt for the postcode inline rather than link to a "not
+        // found" page.
         let default = state.default_postcode.as_deref().unwrap_or("");
         body.push_str(&format!(
             "<dt>Track</dt><dd>\
@@ -759,94 +767,95 @@ async fn parcel_detail(
 /// A small line saying where this parcel's status comes from, plus a
 /// refresh when one would do something.
 ///
-/// The three cases a user needs told apart: a carrier we poll, a
-/// carrier we could poll but which has no credentials configured, and
-/// a carrier we cannot poll at all. Previously the refresh button
-/// simply vanished for the latter two, which made a missing API key
-/// look identical to a carrier with no API.
-///
 /// Everything stays on the page and readable -- this is reference
 /// detail, not a headline, so it is set small rather than trimmed or
 /// tucked into a tooltip.
 fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> String {
-    let Some(carrier_id) = parcel.carrier_id.as_deref() else {
+    let Some(polling) = polling_status(state, carriers, parcel) else {
         return String::new();
     };
-    let Some(info) = info_for(carrier_id) else {
-        return format!(
+    let every_interval =
+        |secs: u64| escape(&every(std::time::Duration::from_secs(secs)).to_lowercase());
+    let note = match &polling {
+        Polling::Api {
+            carrier,
+            interval_secs,
+            aggregator,
+        } => format!(
+            "<p class=\"polling\">Polled {} direct from the {} API{}.</p>\n",
+            every_interval(*interval_secs),
+            escape(carrier),
+            aggregator_suffix(aggregator.as_deref()),
+        ),
+        Polling::ConsumerEndpoint {
+            carrier,
+            interval_secs,
+            aggregator,
+        } => format!(
+            "<p class=\"polling\">Polled {} via {}'s consumer-site endpoint{}.</p>\n",
+            every_interval(*interval_secs),
+            escape(carrier),
+            aggregator_suffix(aggregator.as_deref()),
+        ),
+        Polling::Aggregator {
+            carrier,
+            interval_secs,
+            aggregator,
+            reason: _,
+            credentials_url: Some(docs_url),
+        } => format!(
+            "<p class=\"polling\">Polled {} via {} as a fallback. \
+             <a href=\"{s}\">Add {} credentials</a> for a direct feed, \
+             or see <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">\
+             where to get them</a>.</p>\n",
+            every_interval(*interval_secs),
+            escape(aggregator),
+            escape(carrier),
+            s = escape(&state.url("/settings")),
+            u = escape(docs_url),
+        ),
+        Polling::Aggregator {
+            carrier,
+            interval_secs,
+            aggregator,
+            reason,
+            credentials_url: None,
+        } => format!(
+            "<p class=\"polling\">Polled {} via {}: no native {} API ({}).</p>\n",
+            every_interval(*interval_secs),
+            escape(aggregator),
+            escape(carrier),
+            escape(reason.as_deref().unwrap_or("")),
+        ),
+        Polling::NoCredentials {
+            carrier,
+            credentials_url,
+        } => format!(
+            "<p class=\"polling\">Status from email only. Not polled: no {} credentials \
+             configured. <a href=\"{}\">Add them in settings</a> or see \
+             <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">where to get \
+             them</a>.</p>\n",
+            escape(carrier),
+            escape(&state.url("/settings")),
+            u = escape(credentials_url),
+        ),
+        Polling::ClientFailed { carrier } => format!(
+            "<p class=\"polling\">Status from email only. Not polled: the {} client failed \
+             to start.</p>\n",
+            escape(carrier),
+        ),
+        Polling::NotPolled { reason, .. } => format!(
+            "<p class=\"polling\">Status from email only. Not polled: {}.</p>\n",
+            escape(reason),
+        ),
+        Polling::UnknownCarrier { carrier_id } => format!(
             "<p class=\"polling\">Status from email only: {} is not a carrier doorstep \
              knows about.</p>\n",
             escape(carrier_id),
-        );
+        ),
     };
-
-    let registered = carriers.get(carrier_id).is_some();
-    let aggregator = carriers
-        .aggregators_for(carrier_id)
-        .first()
-        .map(|a| a.id().to_string());
-    let mut out = String::new();
-
-    let note = match info.method {
-        PollMethod::DirectApi { .. } if registered => format!(
-            "<p class=\"polling\">Polled {} direct from the {} API{}.</p>\n",
-            escape(&every(state.poll_interval).to_lowercase()),
-            escape(info.label),
-            aggregator_suffix(aggregator.as_deref()),
-        ),
-        PollMethod::ConsumerEndpoint if registered => format!(
-            "<p class=\"polling\">Polled {} via {}'s consumer-site endpoint{}.</p>\n",
-            escape(&every(state.poll_interval).to_lowercase()),
-            escape(info.label),
-            aggregator_suffix(aggregator.as_deref()),
-        ),
-        PollMethod::DirectApi { docs_url, .. } => match &aggregator {
-            Some(agg) => format!(
-                "<p class=\"polling\">Polled {} via {} as a fallback. \
-                 <a href=\"{s}\">Add {} credentials</a> for a direct feed, \
-                 or see <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">\
-                 where to get them</a>.</p>\n",
-                escape(&every(state.poll_interval).to_lowercase()),
-                escape(agg),
-                escape(info.label),
-                s = escape(&state.url("/settings")),
-                u = escape(docs_url),
-            ),
-            None => format!(
-                "<p class=\"polling\">Status from email only. Not polled: no {} credentials \
-                 configured. <a href=\"{}\">Add them in settings</a> or see \
-                 <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">where to get \
-                 them</a>.</p>\n",
-                escape(info.label),
-                escape(&state.url("/settings")),
-                u = escape(docs_url),
-            ),
-        },
-        PollMethod::ConsumerEndpoint => format!(
-            "<p class=\"polling\">Status from email only. Not polled: the {} client failed \
-             to start.</p>\n",
-            escape(info.label),
-        ),
-        PollMethod::NotPolled { reason } => match &aggregator {
-            Some(agg) => format!(
-                "<p class=\"polling\">Polled {} via {}: no native {} API ({}).</p>\n",
-                escape(&every(state.poll_interval).to_lowercase()),
-                escape(agg),
-                escape(info.label),
-                escape(reason),
-            ),
-            None => format!(
-                "<p class=\"polling\">Status from email only. Not polled: {}.</p>\n",
-                escape(reason),
-            ),
-        },
-    };
-    out.push_str(&note);
-
-    // Terminal parcels stay put: their state will not change again.
-    // Aggregator-only parcels count as pollable too, hence the second
-    // branch here.
-    if parcel.is_active() && (registered || aggregator.is_some()) {
+    let mut out = note;
+    if can_refresh(carriers, parcel) {
         out.push_str(&format!(
             "<form method=\"post\" action=\"{}\" class=\"refresh\">\
              <button type=\"submit\">Refresh from carrier</button>\
@@ -855,6 +864,118 @@ fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Stri
         ));
     }
     out
+}
+
+/// How a parcel's status is kept current. The detail page renders it
+/// as a sentence; the API returns it as is.
+///
+/// The cases a user needs told apart: a carrier we poll, a carrier we
+/// could poll but which has no credentials configured, and a carrier we
+/// cannot poll at all. Previously the refresh button simply vanished
+/// for the latter two, which made a missing API key look identical to
+/// a carrier with no API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Polling {
+    /// Polled from the carrier's own API.
+    Api {
+        carrier: String,
+        interval_secs: u64,
+        /// An aggregator that adds to what the carrier says.
+        aggregator: Option<String>,
+    },
+    /// Polled through the unauthenticated endpoint behind the carrier's
+    /// consumer site.
+    ConsumerEndpoint {
+        carrier: String,
+        interval_secs: u64,
+        aggregator: Option<String>,
+    },
+    /// Polled through a tracking aggregator, for want of a direct route.
+    Aggregator {
+        carrier: String,
+        interval_secs: u64,
+        aggregator: String,
+        /// Why the carrier has no API of its own, when it has none.
+        reason: Option<String>,
+        /// Where to get credentials for a direct feed, when the carrier
+        /// has an API that is not configured.
+        credentials_url: Option<String>,
+    },
+    /// The carrier has an API, but no credentials are configured.
+    NoCredentials {
+        carrier: String,
+        credentials_url: String,
+    },
+    /// The carrier needs no credentials, but its client failed to start.
+    ClientFailed { carrier: String },
+    /// There is no usable route to the carrier.
+    NotPolled { carrier: String, reason: String },
+    /// The record names a carrier doorstep does not know.
+    UnknownCarrier { carrier_id: String },
+}
+
+/// How `parcel` is polled; None when its record names no carrier.
+fn polling_status(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Option<Polling> {
+    let carrier_id = parcel.carrier_id.as_deref()?;
+    let Some(info) = info_for(carrier_id) else {
+        return Some(Polling::UnknownCarrier {
+            carrier_id: carrier_id.to_string(),
+        });
+    };
+    let registered = carriers.get(carrier_id).is_some();
+    let aggregator = carriers
+        .aggregators_for(carrier_id)
+        .first()
+        .map(|a| a.id().to_string());
+    let carrier = info.label.to_string();
+    let interval_secs = state.poll_interval.as_secs();
+    Some(match (info.method, aggregator) {
+        (PollMethod::DirectApi { .. }, aggregator) if registered => Polling::Api {
+            carrier,
+            interval_secs,
+            aggregator,
+        },
+        (PollMethod::ConsumerEndpoint, aggregator) if registered => Polling::ConsumerEndpoint {
+            carrier,
+            interval_secs,
+            aggregator,
+        },
+        (PollMethod::DirectApi { docs_url, .. }, Some(aggregator)) => Polling::Aggregator {
+            carrier,
+            interval_secs,
+            aggregator,
+            reason: None,
+            credentials_url: Some(docs_url.to_string()),
+        },
+        (PollMethod::DirectApi { docs_url, .. }, None) => Polling::NoCredentials {
+            carrier,
+            credentials_url: docs_url.to_string(),
+        },
+        (PollMethod::ConsumerEndpoint, _) => Polling::ClientFailed { carrier },
+        (PollMethod::NotPolled { reason }, Some(aggregator)) => Polling::Aggregator {
+            carrier,
+            interval_secs,
+            aggregator,
+            reason: Some(reason.to_string()),
+            credentials_url: None,
+        },
+        (PollMethod::NotPolled { reason }, None) => Polling::NotPolled {
+            carrier,
+            reason: reason.to_string(),
+        },
+    })
+}
+
+/// Whether polling the carrier now could tell us anything. Terminal
+/// parcels stay put: their state will not change again. Aggregator-only
+/// parcels count as pollable too.
+fn can_refresh(carriers: &Registry, parcel: &Parcel) -> bool {
+    let Some(carrier_id) = parcel.carrier_id.as_deref() else {
+        return false;
+    };
+    parcel.is_active()
+        && (carriers.get(carrier_id).is_some() || !carriers.aggregators_for(carrier_id).is_empty())
 }
 
 fn aggregator_suffix(aggregator: Option<&str>) -> String {
@@ -1144,6 +1265,31 @@ pub struct ParcelSummary {
     last_polled: Option<String>,
     /// Set while the parcel is waiting at a pickup point.
     pickup: Option<PickupSummary>,
+    /// Start of the carrier's delivery window: a date, or a local date
+    /// and time.
+    expected_arrival_from: Option<ExpectedArrival>,
+    /// End of the carrier's delivery window.
+    expected_arrival_until: Option<ExpectedArrival>,
+    /// When a carrier or a mail last said anything about the parcel.
+    last_activity: Option<String>,
+    /// Whether the parcel has had no news for long enough that `status`
+    /// is shown as unknown.
+    stale: bool,
+    /// The status the record gives, before staleness is taken into account.
+    recorded_status: DeliveryStatus,
+    /// The items in the parcel, with links and pictures where known.
+    item_details: Vec<Item>,
+    /// How the parcel's status is kept current; null when the record
+    /// names no carrier.
+    polling: Option<Polling>,
+    /// Whether `POST /api/parcel/{tracking}/refresh` could learn anything.
+    can_refresh: bool,
+    /// Whether the parcel is not yet delivered or returned, so marking it
+    /// delivered would change something.
+    can_mark_delivered: bool,
+    /// Whether the carrier needs a delivery postcode the record lacks to
+    /// build a tracking link.
+    needs_postcode: bool,
 }
 
 /// Where and until when a parcel can be collected, for the API views.
@@ -1181,7 +1327,8 @@ pub struct ApiError {
 }
 
 impl ParcelSummary {
-    fn new(parcel: &Parcel, now: DateTime<Utc>, stale_after_days: i64) -> Self {
+    fn new(parcel: &Parcel, now: DateTime<Utc>, state: &AppState, carriers: &Registry) -> Self {
+        let stale_after_days = state.stale_after_days;
         Self {
             tracking_number: parcel.tracking_number.clone(),
             status: parcel.display_status(now, stale_after_days),
@@ -1201,8 +1348,29 @@ impl ParcelSummary {
                 available_from: event.pickup_available_from.map(|t| t.to_rfc3339()),
                 available_through: event.pickup_available_through.map(|t| t.to_rfc3339()),
             }),
+            expected_arrival_from: parcel.expected_arrival_from,
+            expected_arrival_until: parcel.expected_arrival_until,
+            last_activity: parcel.last_activity().map(|t| t.to_rfc3339()),
+            stale: parcel.is_stale(now, stale_after_days),
+            recorded_status: parcel.effective_status(),
+            item_details: parcel.items.clone(),
+            polling: polling_status(state, carriers, parcel),
+            can_refresh: can_refresh(carriers, parcel),
+            can_mark_delivered: !parcel.effective_status().is_final(),
+            needs_postcode: needs_postcode(parcel),
         }
     }
+}
+
+/// Whether the carrier's tracking link needs a postcode the record does
+/// not have.
+fn needs_postcode(parcel: &Parcel) -> bool {
+    parcel.tracking_url().is_none()
+        && parcel
+            .carrier_id
+            .as_deref()
+            .is_some_and(crate::tracking_url::carrier_needs_postcode)
+        && parcel.postcode.is_none()
 }
 
 /// List every parcel on disk, partitioned into in-flight and finished.
@@ -1224,10 +1392,11 @@ async fn api_parcels(State(state): State<AppState>, Query(query): Query<IndexQue
     let now = Utc::now();
     let filtered = apply_filter(parcels, &query, now, state.stale_after_days);
     let (current, previous) = partition(filtered, state.retain_days, state.stale_after_days, now);
+    let carriers = state.carriers.load();
     let summarise = |parcels: &[Parcel]| {
         parcels
             .iter()
-            .map(|p| ParcelSummary::new(p, now, state.stale_after_days))
+            .map(|p| ParcelSummary::new(p, now, &state, &carriers))
             .collect::<Vec<_>>()
     };
     Json(ParcelList {
@@ -1345,10 +1514,7 @@ struct ApiCallRow {
 
 /// Turn raw counter snapshots into display rows. Pure function: no
 /// escaping, no HTML; the renderer below handles both.
-fn api_call_rows(
-    calls: &[crate::call_stats::SourceCounts],
-    now: DateTime<Utc>,
-) -> Vec<ApiCallRow> {
+fn api_call_rows(calls: &[crate::call_stats::SourceCounts], now: DateTime<Utc>) -> Vec<ApiCallRow> {
     calls
         .iter()
         .map(|c| {
@@ -1605,15 +1771,11 @@ async fn api_refresh_parcel(
     State(state): State<AppState>,
     UrlPath(tracking): UrlPath<String>,
 ) -> Response {
-    let tracking = match crate::parcel::TrackingNumber::try_new(tracking) {
-        Ok(t) => t,
-        Err(e) => return api_bad_request(&format!("invalid tracking number: {e}")),
+    let parcel = match api_load(&state, tracking, false) {
+        Ok(parcel) => parcel,
+        Err(response) => return *response,
     };
-    let parcel = match state.store.load(&tracking) {
-        Ok(Some(parcel)) => parcel,
-        Ok(None) => return api_not_found(),
-        Err(e) => return api_internal_error("loading parcel", tracking.as_str(), e),
-    };
+    let tracking = parcel.tracking_number.clone();
     let carriers = state.carriers.load();
     let outcome = match refresh_parcel(
         &state.store,
@@ -1713,17 +1875,7 @@ async fn postcode_form(
         Ok(None) => return not_found(),
         Err(e) => return internal_error("loading parcel", e),
     };
-    let mut document = parcel.raw.clone();
-    match document.as_object_mut() {
-        Some(obj) => {
-            obj.insert(
-                "deliveryPostalCode".into(),
-                Value::String(trimmed.to_string()),
-            );
-        }
-        None => return internal_error("parcel record", anyhow::anyhow!("not a JSON object")),
-    }
-    if let Err(e) = state.store.write(&parcel.path, &document) {
+    if let Err(e) = set_postcode(&state.store, &parcel, trimmed) {
         return internal_error("saving parcel", e);
     }
     let target = state.url(&format!("/parcel/{}", parcel.tracking_number));
@@ -1747,7 +1899,32 @@ async fn mark_delivered_form(
         Ok(None) => return not_found(),
         Err(e) => return internal_error("loading parcel", e),
     };
-    let now = Utc::now();
+    if let Err(e) = mark_delivered(&state.store, &parcel, Utc::now()) {
+        return internal_error("saving parcel", e);
+    }
+    let target = state.url(&format!("/parcel/{}", parcel.tracking_number));
+    (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response()
+}
+
+/// Record `postcode` as the parcel's delivery postcode, returning the
+/// record as written.
+fn set_postcode(store: &Store, parcel: &Parcel, postcode: &str) -> Result<Value> {
+    let mut document = parcel.raw.clone();
+    document
+        .as_object_mut()
+        .context("parcel record is not a JSON object")?
+        .insert(
+            "deliveryPostalCode".into(),
+            Value::String(postcode.to_string()),
+        );
+    store.write(&parcel.path, &document)?;
+    Ok(document)
+}
+
+/// Mark the parcel delivered at `now`, by hand, returning the record as
+/// written. The change is merged through `apply_update` with
+/// `source: "manual"` so the history shows where it came from.
+fn mark_delivered(store: &Store, parcel: &Parcel, now: DateTime<Utc>) -> Result<Value> {
     let update = crate::parcel::StatusUpdate {
         status: DeliveryStatus::Delivered,
         description: None,
@@ -1759,12 +1936,110 @@ async fn mark_delivered_form(
         pickup_available_from: None,
         pickup_available_through: None,
     };
-    let merged = crate::parcel::apply_update(&parcel, &update, now);
-    if let Err(e) = state.store.write(&parcel.path, &merged) {
-        return internal_error("saving parcel", e);
+    let merged = crate::parcel::apply_update(parcel, &update, now);
+    store.write(&parcel.path, &merged)?;
+    Ok(merged)
+}
+
+/// One parcel's summary: the same shape as an entry of
+/// `GET /api/parcels`, without listing every parcel to find it.
+#[utoipa::path(
+    get,
+    path = "/api/parcel/{tracking}/summary",
+    params(
+        ("tracking" = String, Path, description = "Tracking number"),
+    ),
+    responses(
+        (status = 200, description = "The parcel's summary", body = ParcelSummary),
+        (status = 400, description = "Invalid tracking number", body = ApiError),
+        (status = 404, description = "No parcel with that tracking number", body = ApiError),
+        (status = 500, description = "Reading the parcel failed", body = ApiError),
+    ),
+    tag = "parcels",
+)]
+async fn api_parcel_summary(
+    State(state): State<AppState>,
+    UrlPath(tracking): UrlPath<String>,
+) -> Response {
+    let parcel = match api_load(&state, tracking, true) {
+        Ok(parcel) => parcel,
+        Err(response) => return *response,
+    };
+    let carriers = state.carriers.load();
+    Json(ParcelSummary::new(&parcel, Utc::now(), &state, &carriers)).into_response()
+}
+
+/// Mark a parcel as delivered by hand, for a parcel that has turned up
+/// but whose carrier never said so. Returns the record as written.
+#[utoipa::path(
+    post,
+    path = "/api/parcel/{tracking}/delivered",
+    params(
+        ("tracking" = String, Path, description = "Tracking number"),
+    ),
+    responses(
+        (status = 200, description = "The updated parcel record", body = serde_json::Value),
+        (status = 400, description = "Invalid tracking number", body = ApiError),
+        (status = 404, description = "No parcel with that tracking number", body = ApiError),
+        (status = 500, description = "Saving the record failed", body = ApiError),
+    ),
+    tag = "parcels",
+)]
+async fn api_mark_delivered(
+    State(state): State<AppState>,
+    UrlPath(tracking): UrlPath<String>,
+) -> Response {
+    let parcel = match api_load(&state, tracking, false) {
+        Ok(parcel) => parcel,
+        Err(response) => return *response,
+    };
+    let tracking = parcel.tracking_number.clone();
+    match mark_delivered(&state.store, &parcel, Utc::now()) {
+        Ok(record) => Json(record).into_response(),
+        Err(e) => api_internal_error("saving parcel", tracking.as_str(), e),
     }
-    let target = state.url(&format!("/parcel/{}", parcel.tracking_number));
-    (StatusCode::SEE_OTHER, [(header::LOCATION, target)]).into_response()
+}
+
+/// Body of `PUT /api/parcel/{tracking}/postcode`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct PostcodeBody {
+    postcode: String,
+}
+
+/// Set a parcel's delivery postcode, which some carriers need to build a
+/// tracking link or to be polled. Returns the record as written.
+#[utoipa::path(
+    put,
+    path = "/api/parcel/{tracking}/postcode",
+    params(
+        ("tracking" = String, Path, description = "Tracking number"),
+    ),
+    request_body = PostcodeBody,
+    responses(
+        (status = 200, description = "The updated parcel record", body = serde_json::Value),
+        (status = 400, description = "Invalid tracking number or empty postcode", body = ApiError),
+        (status = 404, description = "No parcel with that tracking number", body = ApiError),
+        (status = 500, description = "Saving the record failed", body = ApiError),
+    ),
+    tag = "parcels",
+)]
+async fn api_set_postcode(
+    State(state): State<AppState>,
+    UrlPath(tracking): UrlPath<String>,
+    Json(body): Json<PostcodeBody>,
+) -> Response {
+    let postcode = body.postcode.trim();
+    if postcode.is_empty() {
+        return api_bad_request("postcode must not be empty");
+    }
+    let parcel = match api_load(&state, tracking, false) {
+        Ok(parcel) => parcel,
+        Err(response) => return *response,
+    };
+    match set_postcode(&state.store, &parcel, postcode) {
+        Ok(record) => Json(record).into_response(),
+        Err(e) => api_internal_error("saving parcel", parcel.tracking_number.as_str(), e),
+    }
 }
 
 /// A "Mark as delivered" button on the detail page. Omitted once the
@@ -2082,6 +2357,33 @@ fn refresh_outcome_slug(outcome: RefreshOutcome) -> &'static str {
         RefreshOutcome::NoCarrier => "no_carrier",
         RefreshOutcome::CarrierNotConfigured => "carrier_not_configured",
         RefreshOutcome::PostcodeRequired => "postcode_required",
+    }
+}
+
+/// Load the parcel an API request names, or the error response to send:
+/// 400 for a malformed tracking number, 404 for one with no record.
+/// `with_receipts` fills in contents from order receipts, for views;
+/// leave it off when the record is about to be rewritten.
+fn api_load(
+    state: &AppState,
+    tracking: String,
+    with_receipts: bool,
+) -> Result<Parcel, Box<Response>> {
+    let tracking = crate::parcel::TrackingNumber::try_new(tracking)
+        .map_err(|e| Box::new(api_bad_request(&format!("invalid tracking number: {e}"))))?;
+    let loaded = if with_receipts {
+        state.load_parcel(&tracking)
+    } else {
+        state.store.load(&tracking)
+    };
+    match loaded {
+        Ok(Some(parcel)) => Ok(parcel),
+        Ok(None) => Err(Box::new(api_not_found())),
+        Err(e) => Err(Box::new(api_internal_error(
+            "loading parcel",
+            tracking.as_str(),
+            e,
+        ))),
     }
 }
 
@@ -5028,5 +5330,215 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    async fn call(
+        app: Router,
+        method: &str,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let request = Request::builder().method(method).uri(uri);
+        let request = match body {
+            Some(body) => request
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string())),
+            None => request.body(Body::empty()),
+        };
+        let response = app.oneshot(request.unwrap()).await.unwrap();
+        let status = response.status();
+        let text = body_string(response).await;
+        (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+    }
+
+    fn write_record(dir: &std::path::Path, record: Value) {
+        let tracking = record["trackingNumber"].as_str().unwrap().to_string();
+        std::fs::write(
+            dir.join(format!("{tracking}.json")),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn api_summary_describes_one_parcel() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_record(
+            tmp.path(),
+            json!({
+                "trackingNumber": "TQ123GB",
+                "deliveryStatus": "OutForDelivery",
+                "provider": {"@id": "royal-mail", "name": "Royal Mail"},
+                "receivedAt": "2026-08-29T09:00:00Z",
+                "expectedArrivalFrom": "2026-08-30T12:42:00",
+                "expectedArrivalUntil": "2026-08-30T13:42:00",
+                "itemShipped": [{"name": "Paperback", "url": "https://example.com/book"}]
+            }),
+        );
+        let app = router(state_with_carrier(tmp.path(), "royal-mail", None));
+        let (status, summary) = call(app, "GET", "/api/parcel/TQ123GB/summary", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["tracking_number"], "TQ123GB");
+        assert_eq!(summary["status"], "OutForDelivery");
+        assert_eq!(summary["recorded_status"], "OutForDelivery");
+        assert_eq!(summary["stale"], false);
+        assert_eq!(summary["expected_arrival_from"], "2026-08-30T12:42:00");
+        assert_eq!(summary["expected_arrival_until"], "2026-08-30T13:42:00");
+        assert_eq!(summary["last_activity"], "2026-08-29T09:00:00+00:00");
+        assert_eq!(
+            summary["item_details"],
+            json!([{"name": "Paperback", "url": "https://example.com/book", "image": null}])
+        );
+        assert_eq!(
+            summary["polling"],
+            json!({"state": "api", "carrier": "Royal Mail", "interval_secs": 3600, "aggregator": null})
+        );
+        assert_eq!(summary["can_refresh"], true);
+        assert_eq!(summary["can_mark_delivered"], true);
+        assert_eq!(summary["needs_postcode"], false);
+    }
+
+    #[tokio::test]
+    async fn api_summary_explains_a_stale_parcel() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_record(
+            tmp.path(),
+            json!({
+                "trackingNumber": "QUIET",
+                "deliveryStatus": "OnItsWay",
+                "receivedAt": "2020-01-01T09:00:00Z"
+            }),
+        );
+        let (status, summary) = call(
+            router(test_state(tmp.path())),
+            "GET",
+            "/api/parcel/QUIET/summary",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(summary["status"], "Unknown");
+        assert_eq!(summary["recorded_status"], "OnItsWay");
+        assert_eq!(summary["stale"], true);
+        assert_eq!(summary["polling"], Value::Null);
+        assert_eq!(summary["can_refresh"], false);
+    }
+
+    #[tokio::test]
+    async fn api_summary_flags_a_missing_postcode() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_record(
+            tmp.path(),
+            json!({
+                "trackingNumber": "3SABC",
+                "deliveryStatus": "OnItsWay",
+                "provider": {"@id": "postnl"}
+            }),
+        );
+        let (_, summary) = call(
+            router(test_state(tmp.path())),
+            "GET",
+            "/api/parcel/3SABC/summary",
+            None,
+        )
+        .await;
+        assert_eq!(summary["needs_postcode"], true);
+        assert_eq!(
+            summary["polling"],
+            json!({"state": "client_failed", "carrier": "PostNL"})
+        );
+    }
+
+    #[tokio::test]
+    async fn api_summary_of_a_missing_parcel_is_404() {
+        let tmp = populated_dir();
+        let (status, body) = call(
+            router(test_state(tmp.path())),
+            "GET",
+            "/api/parcel/NOPE/summary",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body, json!({"error": "no such parcel"}));
+    }
+
+    #[tokio::test]
+    async fn api_mark_delivered_records_a_manual_delivery() {
+        let tmp = populated_dir();
+        let (status, record) = call(
+            router(test_state(tmp.path())),
+            "POST",
+            "/api/parcel/TQ123GB/delivered",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(record["deliveryStatus"], "Delivered");
+        let last = record["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(last["deliveryStatus"], "Delivered");
+        assert_eq!(last["source"], "manual");
+        let on_disk: Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("TQ123GB.json")).unwrap())
+                .unwrap();
+        assert_eq!(on_disk, record);
+    }
+
+    #[tokio::test]
+    async fn api_mark_delivered_of_a_missing_parcel_is_404() {
+        let tmp = populated_dir();
+        let (status, _) = call(
+            router(test_state(tmp.path())),
+            "POST",
+            "/api/parcel/NOPE/delivered",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn api_set_postcode_writes_it_trimmed() {
+        let tmp = populated_dir();
+        let (status, record) = call(
+            router(test_state(tmp.path())),
+            "PUT",
+            "/api/parcel/TQ123GB/postcode",
+            Some(json!({"postcode": " NW1 6XE "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(record["deliveryPostalCode"], "NW1 6XE");
+        let on_disk: Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("TQ123GB.json")).unwrap())
+                .unwrap();
+        assert_eq!(on_disk, record);
+    }
+
+    #[tokio::test]
+    async fn api_set_postcode_rejects_an_empty_one() {
+        let tmp = populated_dir();
+        let (status, body) = call(
+            router(test_state(tmp.path())),
+            "PUT",
+            "/api/parcel/TQ123GB/postcode",
+            Some(json!({"postcode": "  "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body, json!({"error": "postcode must not be empty"}));
+    }
+
+    #[tokio::test]
+    async fn api_set_postcode_of_a_missing_parcel_is_404() {
+        let tmp = populated_dir();
+        let (status, _) = call(
+            router(test_state(tmp.path())),
+            "PUT",
+            "/api/parcel/NOPE/postcode",
+            Some(json!({"postcode": "NW1 6XE"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }
