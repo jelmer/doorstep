@@ -26,12 +26,13 @@
 //! a confidently wrong one.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono_tz::Tz;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
-use super::{Carrier, build_client, truncate};
+use super::{Carrier, build_client, from_local_time, truncate};
 use crate::parcel::{DeliveryStatus, StatusUpdate};
 
 const API_BASE: &str = "https://apis.track.dpd.co.uk/v1";
@@ -280,16 +281,14 @@ fn map_event_text(text: &str) -> DeliveryStatus {
         .map_or(DeliveryStatus::Unknown, |&(_, status)| status)
 }
 
-/// DPD's `eventDate` is an unzoned local timestamp.
-// TODO: interpret it as Europe/London rather than UTC; during BST the
-// result is an hour late.
+/// DPD's `eventDate` is an unzoned UK local timestamp.
 fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
         return Some(dt.with_timezone(&Utc));
     }
     for format in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(raw, format) {
-            return Utc.from_local_datetime(&naive).single();
+            return Some(from_local_time(naive, Tz::Europe__London));
         }
     }
     None
@@ -408,7 +407,7 @@ mod tests {
         assert_eq!(update.location.as_deref(), Some("DPD"));
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
-            "2026-10-01T12:34:00+00:00"
+            "2026-10-01T11:34:00+00:00"
         );
         assert_eq!(update.source, "dpd");
     }
@@ -432,9 +431,22 @@ mod tests {
 
     #[test]
     fn timestamp_formats() {
-        assert!(parse_timestamp("2026-08-28T14:22:00").is_some());
-        assert!(parse_timestamp("2026-08-28 14:22:00").is_some());
-        assert!(parse_timestamp("2026-08-28T14:22:00Z").is_some());
+        let ts = |raw| parse_timestamp(raw).map(|t| t.to_rfc3339());
+        let summer = Some("2026-08-28T13:22:00+00:00".to_string());
+        assert_eq!(ts("2026-08-28T14:22:00"), summer);
+        assert_eq!(ts("2026-08-28 14:22:00"), summer);
+        assert_eq!(
+            ts("2026-08-28T14:22"),
+            Some("2026-08-28T13:22:00+00:00".into())
+        );
+        assert_eq!(
+            ts("2026-12-28 14:22:00"),
+            Some("2026-12-28T14:22:00+00:00".into())
+        );
+        assert_eq!(
+            ts("2026-08-28T14:22:00Z"),
+            Some("2026-08-28T14:22:00+00:00".into())
+        );
         assert_eq!(parse_timestamp("garbage"), None);
     }
 }

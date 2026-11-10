@@ -6,6 +6,7 @@
 use std::fmt::Display;
 
 use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
 
 use crate::call_stats::{CallStats, SourceKind};
 use crate::parcel::{DeliveryStatus, Parcel};
@@ -15,9 +16,11 @@ pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 pub fn render(
     parcels: &[Parcel],
     now: DateTime<Utc>,
+    tz: Tz,
     stale_after_days: i64,
     call_stats: &CallStats,
 ) -> String {
+    let today = now.with_timezone(&tz).date_naive();
     let mut out = Exposition::default();
 
     out.family(
@@ -45,7 +48,7 @@ pub fn render(
         (
             "doorstep_parcels_overdue",
             "Parcels past their expected arrival date.",
-            parcels.iter().filter(|p| p.is_overdue(now)).count(),
+            parcels.iter().filter(|p| p.is_overdue(today)).count(),
         ),
         (
             "doorstep_parcels_stale",
@@ -209,7 +212,7 @@ mod tests {
             std::time::Duration::from_millis(2250),
         );
 
-        let out = render(&parcels, ts("2026-09-03T12:00:00Z"), 365, &calls);
+        let out = render(&parcels, ts("2026-09-03T12:00:00Z"), Tz::UTC, 365, &calls);
         assert_eq!(
             out,
             "\
@@ -256,7 +259,13 @@ doorstep_poll_last_round_duration_seconds 2.25
 
     #[test]
     fn nothing_recorded_yet_leaves_families_empty() {
-        let out = render(&[], ts("2026-09-03T12:00:00Z"), 365, &CallStats::new());
+        let out = render(
+            &[],
+            ts("2026-09-03T12:00:00Z"),
+            Tz::UTC,
+            365,
+            &CallStats::new(),
+        );
         assert_eq!(
             out.lines()
                 .filter(|l| !l.starts_with('#'))

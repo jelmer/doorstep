@@ -206,6 +206,7 @@ async fn main() -> Result<()> {
         config: Some(Arc::new(std::sync::Mutex::new(config.clone()))),
         call_stats: call_stats.clone(),
         geocoder: geocoder.clone(),
+        timezone: config.timezone(),
     };
 
     let listen = args.listen.unwrap_or_else(|| config.listen.clone());

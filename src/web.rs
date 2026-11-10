@@ -16,7 +16,8 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::{Form, Json, Router};
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tracing::error;
@@ -66,11 +67,22 @@ pub struct AppState {
     pub call_stats: crate::call_stats::CallStats,
     /// Location lookups for the map; `None` when `[map]` is disabled.
     pub geocoder: Option<Arc<Geocoder>>,
+    /// Zone the HTML pages show times in. The JSON API sticks to UTC.
+    pub timezone: Tz,
 }
 
 impl AppState {
     fn url(&self, path: &str) -> String {
         format!("{}{}", self.base_path, path)
+    }
+
+    fn format_time(&self, t: DateTime<Utc>, fmt: &str) -> String {
+        t.with_timezone(&self.timezone).format(fmt).to_string()
+    }
+
+    /// The user's date at `now`, which is what overdue is judged against.
+    fn today(&self, now: DateTime<Utc>) -> NaiveDate {
+        now.with_timezone(&self.timezone).date_naive()
     }
 
     /// The receipts index, reread per request like the parcels so new
@@ -424,8 +436,8 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
     );
     for parcel in parcels {
         let detail = state.url(&format!("/parcel/{}", parcel.tracking_number));
-        let overdue = parcel.is_overdue(now);
-        let expected = list_expected(parcel);
+        let overdue = parcel.is_overdue(state.today(now));
+        let expected = list_expected(parcel, state.timezone);
         let expected_cell = if overdue {
             format!(
                 "<td class=\"overdue\" title=\"Overdue\">{}</td>",
@@ -436,7 +448,7 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
         };
         let last = parcel
             .last_activity()
-            .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+            .map(|t| state.format_time(t, "%Y-%m-%d %H:%M"))
             .unwrap_or_else(|| "-".into());
         // The tracking number links straight to the carrier's own
         // page when we know one, since that's where you go to actually
@@ -481,13 +493,17 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
 }
 
 /// Text for the index's Expected column: the delivery time once the
-/// parcel has arrived, the promised date before that.
-fn list_expected(parcel: &Parcel) -> String {
+/// parcel has arrived, the promised date before that. The promised
+/// date is the carrier's own and is shown as is.
+fn list_expected(parcel: &Parcel, tz: Tz) -> String {
     let delivered = parcel
         .delivery_time()
         .filter(|_| parcel.effective_status() == DeliveryStatus::Delivered);
     match (delivered, parcel.expected_arrival) {
-        (Some(t), _) => format!("Delivered {}", t.format("%a %-d %b %H:%M")),
+        (Some(t), _) => format!(
+            "Delivered {}",
+            t.with_timezone(&tz).format("%a %-d %b %H:%M")
+        ),
         (None, Some(d)) => d.format("%a %-d %b").to_string(),
         (None, None) => "-".into(),
     }
@@ -679,7 +695,7 @@ async fn parcel_detail(
             parcel.expected_arrival_from,
             parcel.expected_arrival_until,
         );
-        if parcel.is_overdue(now) {
+        if parcel.is_overdue(state.today(now)) {
             body.push_str(&format!(
                 "<dt>Expected</dt><dd class=\"overdue\">{} <span class=\"badge overdue\">Overdue</span></dd>\n",
                 escape(&formatted),
@@ -691,13 +707,13 @@ async fn parcel_detail(
     if let Some(delivered) = parcel.delivery_time() {
         body.push_str(&definition(
             "Delivered",
-            &delivered.format("%Y-%m-%d %H:%M").to_string(),
+            &state.format_time(delivered, "%Y-%m-%d %H:%M"),
         ));
     }
     if let Some(polled) = parcel.last_polled {
         body.push_str(&definition(
             "Last polled",
-            &polled.format("%Y-%m-%d %H:%M").to_string(),
+            &state.format_time(polled, "%Y-%m-%d %H:%M"),
         ));
     }
     if needs_postcode(&parcel) {
@@ -732,13 +748,13 @@ async fn parcel_detail(
         if let Some(from) = pickup.pickup_available_from {
             body.push_str(&definition(
                 "Available from",
-                &from.format("%Y-%m-%d %H:%M").to_string(),
+                &state.format_time(from, "%Y-%m-%d %H:%M"),
             ));
         }
         if let Some(through) = pickup.pickup_available_through {
             body.push_str(&definition(
                 "Collect by",
-                &through.format("%Y-%m-%d %H:%M").to_string(),
+                &state.format_time(through, "%Y-%m-%d %H:%M"),
             ));
         }
         body.push_str("</dl>\n");
@@ -765,7 +781,7 @@ async fn parcel_detail(
         for event in parcel.events.iter().rev() {
             let when = event
                 .seen_at
-                .map(|t| t.format("%Y-%m-%d %H:%M").to_string())
+                .map(|t| state.format_time(t, "%Y-%m-%d %H:%M"))
                 .unwrap_or_else(|| "-".into());
             let detail = match (&event.description, &event.location) {
                 (Some(d), Some(l)) => format!("{d} ({l})"),
@@ -1093,7 +1109,8 @@ fn definition(term: &str, value: &str) -> String {
 
 /// Human-readable expected-arrival text. Shows a `12:42-13:42` window
 /// when the carrier gives one, a single time when only one end is
-/// known, and a bare date otherwise.
+/// known, and a bare date otherwise. These are the carrier's own dates
+/// and wall-clock times, so they are not converted to the display zone.
 fn format_expected_arrival(
     date: chrono::NaiveDate,
     from: Option<ExpectedArrival>,
@@ -1342,7 +1359,7 @@ impl ParcelSummary {
             items: parcel.items.iter().map(|i| i.name.clone()).collect(),
             tracking_url: parcel.tracking_url(),
             expected_arrival: parcel.expected_arrival.map(|d| d.to_string()),
-            overdue: parcel.is_overdue(now),
+            overdue: parcel.is_overdue(state.today(now)),
             delivered_at: parcel.delivery_time().map(|t| t.to_rfc3339()),
             last_polled: parcel.last_polled.map(|t| t.to_rfc3339()),
             pickup: parcel.pickup().map(|event| PickupSummary {
@@ -1424,7 +1441,13 @@ async fn api_stats(State(state): State<AppState>) -> Response {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
-    Json(Stats::compute(&parcels, Utc::now(), state.stale_after_days)).into_response()
+    Json(Stats::compute(
+        &parcels,
+        Utc::now(),
+        state.timezone,
+        state.stale_after_days,
+    ))
+    .into_response()
 }
 
 async fn metrics(State(state): State<AppState>) -> Response {
@@ -1435,6 +1458,7 @@ async fn metrics(State(state): State<AppState>) -> Response {
     let body = crate::metrics::render(
         &parcels,
         Utc::now(),
+        state.timezone,
         state.stale_after_days,
         &state.call_stats,
     );
@@ -1446,7 +1470,7 @@ async fn stats_page(State(state): State<AppState>) -> Response {
         Ok(parcels) => parcels,
         Err(e) => return internal_error("loading parcels", e),
     };
-    let stats = Stats::compute(&parcels, Utc::now(), state.stale_after_days);
+    let stats = Stats::compute(&parcels, Utc::now(), state.timezone, state.stale_after_days);
     let calls = state.call_stats.snapshot();
     Html(page(
         "Statistics",
@@ -3093,7 +3117,10 @@ mod tests {
             "expectedArrivalUntil": "2026-08-27",
             "actualDeliveryTime": "2026-08-28T14:05:00Z"
         }));
-        assert_eq!(list_expected(&delivered), "Delivered Fri 28 Aug 14:05");
+        assert_eq!(
+            list_expected(&delivered, Tz::UTC),
+            "Delivered Fri 28 Aug 14:05"
+        );
     }
 
     #[test]
@@ -3107,7 +3134,10 @@ mod tests {
                 {"deliveryStatus": "Delivered", "receivedAt": "2026-08-28T11:30:00Z"}
             ]
         }));
-        assert_eq!(list_expected(&delivered), "Delivered Fri 28 Aug 11:30");
+        assert_eq!(
+            list_expected(&delivered, Tz::UTC),
+            "Delivered Fri 28 Aug 11:30"
+        );
     }
 
     #[test]
@@ -3117,19 +3147,47 @@ mod tests {
             "deliveryStatus": "OnItsWay",
             "expectedArrivalUntil": "2026-08-31"
         }));
-        assert_eq!(list_expected(&in_transit), "Mon 31 Aug");
+        assert_eq!(list_expected(&in_transit, Tz::UTC), "Mon 31 Aug");
         let delivered_unknown_time = parcel(json!({
             "trackingNumber": "DONE3",
             "deliveryStatus": "Delivered",
             "expectedArrivalUntil": "2026-08-27"
         }));
-        assert_eq!(list_expected(&delivered_unknown_time), "Thu 27 Aug");
+        assert_eq!(
+            list_expected(&delivered_unknown_time, Tz::UTC),
+            "Thu 27 Aug"
+        );
         let returned = parcel(json!({
             "trackingNumber": "BACK1",
             "deliveryStatus": "Returned",
             "actualDeliveryTime": "2026-08-28T14:05:00Z"
         }));
-        assert_eq!(list_expected(&returned), "-");
+        assert_eq!(list_expected(&returned, Tz::UTC), "-");
+    }
+
+    #[test]
+    fn list_expected_shows_delivery_time_in_the_display_zone() {
+        let delivered = parcel(json!({
+            "trackingNumber": "DONE4",
+            "deliveryStatus": "Delivered",
+            "actualDeliveryTime": "2026-08-28T23:30:00Z"
+        }));
+        assert_eq!(
+            list_expected(&delivered, Tz::Europe__London),
+            "Delivered Sat 29 Aug 00:30"
+        );
+    }
+
+    #[test]
+    fn list_expected_does_not_shift_a_bare_date() {
+        let in_transit = parcel(json!({
+            "trackingNumber": "WAY2",
+            "deliveryStatus": "OnItsWay",
+            "expectedArrivalUntil": "2026-08-31"
+        }));
+        for tz in [Tz::Pacific__Kiritimati, Tz::America__Los_Angeles] {
+            assert_eq!(list_expected(&in_transit, tz), "Mon 31 Aug");
+        }
     }
 
     #[test]
@@ -3181,6 +3239,7 @@ mod tests {
             config: None,
             call_stats: crate::call_stats::CallStats::new(),
             geocoder: None,
+            timezone: chrono_tz::Tz::UTC,
         }
     }
 
@@ -3451,6 +3510,49 @@ mod tests {
         assert!(body.contains("Paperback"), "{body}");
     }
 
+    #[tokio::test]
+    async fn detail_page_shows_times_in_the_display_zone() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("TZ1.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "TZ1",
+                "deliveryStatus": "Delivered",
+                "actualDeliveryTime": "2026-03-29T12:00:00Z",
+                "lastPolledAt": "2026-03-29T12:30:00Z",
+                "history": [
+                    {"seen_at": "2026-03-28T12:00:00Z", "deliveryStatus": "OnItsWay",
+                     "availableFrom": "2026-03-28T08:00:00Z",
+                     "availableThrough": "2026-04-04T16:00:00Z"}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let state = AppState {
+            timezone: Tz::Europe__Amsterdam,
+            ..test_state(tmp.path())
+        };
+        let app = router(state);
+        let get = |uri: &str| Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let body = body_string(app.clone().oneshot(get("/parcel/TZ1")).await.unwrap()).await;
+        // Either side of the switch to summer time on 29 March.
+        for expected in [
+            "<dt>Delivered</dt><dd>2026-03-29 14:00</dd>",
+            "<dt>Last polled</dt><dd>2026-03-29 14:30</dd>",
+            "<dt>Available from</dt><dd>2026-03-28 09:00</dd>",
+            "<dt>Collect by</dt><dd>2026-04-04 18:00</dd>",
+            "<tr><td>2026-03-28 13:00</td>",
+        ] {
+            assert!(body.contains(expected), "{expected} not in {body}");
+        }
+
+        let summary = body_string(app.oneshot(get("/api/parcel/TZ1/summary")).await.unwrap()).await;
+        let summary: Value = serde_json::from_str(&summary).unwrap();
+        assert_eq!(summary["delivered_at"], "2026-03-29T12:00:00+00:00");
+        assert_eq!(summary["last_polled"], "2026-03-29T12:30:00+00:00");
+    }
+
     /// A parcels dir with one PostNL record, so we can exercise the
     /// "carrier needs a postcode" flow.
     fn postnl_dir(with_postcode: bool) -> tempfile::TempDir {
@@ -3683,6 +3785,7 @@ mod tests {
         AppState {
             base_path: "/ds".into(),
             geocoder: Some(Arc::new(geocoder)),
+            timezone: chrono_tz::Tz::UTC,
             ..test_state(&dir.join("parcels"))
         }
     }
@@ -4563,6 +4666,7 @@ mod tests {
             config: None,
             call_stats: crate::call_stats::CallStats::new(),
             geocoder: None,
+            timezone: chrono_tz::Tz::UTC,
         }
     }
 
@@ -4770,6 +4874,7 @@ mod tests {
             config: None,
             call_stats: crate::call_stats::CallStats::new(),
             geocoder: None,
+            timezone: chrono_tz::Tz::UTC,
         }
     }
 
@@ -5804,6 +5909,7 @@ mod tests {
             config: Some(Arc::new(std::sync::Mutex::new(config))),
             call_stats: crate::call_stats::CallStats::new(),
             geocoder: None,
+            timezone: chrono_tz::Tz::UTC,
         };
         (state, config_path)
     }
