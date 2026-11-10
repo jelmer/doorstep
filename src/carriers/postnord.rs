@@ -8,11 +8,12 @@
 //! it before they reach the log.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono_tz::Tz;
 use reqwest::Client;
 use serde::Deserialize;
 
-use super::{Carrier, build_client, truncate};
+use super::{Carrier, build_client, from_local_time, truncate};
 use crate::config::{PostNordConfig, read_secret};
 use crate::parcel::{DeliveryStatus, StatusUpdate};
 
@@ -268,26 +269,36 @@ fn map_status(code: &str) -> DeliveryStatus {
     }
 }
 
-/// PostNord timestamps carry no offset and are Nordic local time. As
-/// with DHL, treat them as UTC: an hour or two off beats dropping them.
+/// PostNord timestamps carry no offset and are Nordic local time.
+/// Sweden, Denmark and Norway share a zone and its summer time rules,
+/// so Stockholm time is right for all three. Finland is an hour ahead
+/// and its times come out an hour late.
+const LOCAL_ZONE: Tz = Tz::Europe__Stockholm;
+
+const NAIVE_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.f";
+
 fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
         return Some(dt.with_timezone(&Utc));
     }
-    NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f")
+    NaiveDateTime::parse_from_str(raw, NAIVE_FORMAT)
         .ok()
-        .and_then(|naive| Utc.from_local_datetime(&naive).single())
+        .map(|naive| from_local_time(naive, LOCAL_ZONE))
 }
 
+/// The date as the carrier wrote it, without converting to UTC first,
+/// which would move times near midnight to the wrong day.
 fn parse_date(raw: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .or_else(|_| NaiveDateTime::parse_from_str(raw, NAIVE_FORMAT).map(|dt| dt.date()))
+        .or_else(|_| DateTime::parse_from_rfc3339(raw).map(|dt| dt.date_naive()))
         .ok()
-        .or_else(|| parse_timestamp(raw).map(|dt| dt.date_naive()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::TimeZone;
 
     /// Trimmed from a real response for a letter from the Netherlands
     /// delivered in Denmark.
@@ -382,7 +393,7 @@ mod tests {
                 // From the delivery scan, not the later notification.
                 location: Some("Herning".to_string()),
                 expected_arrival: None,
-                delivered_at: Some(Utc.with_ymd_and_hms(2023, 3, 8, 10, 38, 33).unwrap()),
+                delivered_at: Some(Utc.with_ymd_and_hms(2023, 3, 8, 9, 38, 33).unwrap()),
                 source: "postnord".to_string(),
                 pickup_code: None,
                 pickup_available_from: None,
@@ -478,7 +489,14 @@ mod tests {
     fn timestamps_parse_with_and_without_offset() {
         assert_eq!(
             parse_timestamp("2023-03-08T10:38:33"),
-            Some(Utc.with_ymd_and_hms(2023, 3, 8, 10, 38, 33).unwrap())
+            Some(Utc.with_ymd_and_hms(2023, 3, 8, 9, 38, 33).unwrap())
+        );
+        assert_eq!(
+            parse_timestamp("2023-07-08T10:38:33.500"),
+            Some(
+                Utc.with_ymd_and_hms(2023, 7, 8, 8, 38, 33).unwrap()
+                    + chrono::Duration::milliseconds(500)
+            )
         );
         assert_eq!(
             parse_timestamp("2023-03-08T10:38:33+01:00"),
@@ -489,6 +507,13 @@ mod tests {
             parse_date("2026-11-12"),
             Some(NaiveDate::from_ymd_opt(2026, 11, 12).unwrap())
         );
+    }
+
+    #[test]
+    fn dates_are_not_moved_by_the_offset() {
+        let day = NaiveDate::from_ymd_opt(2026, 11, 12);
+        assert_eq!(parse_date("2026-11-12T00:30:00"), day);
+        assert_eq!(parse_date("2026-11-12T00:30:00+01:00"), day);
     }
 }
 

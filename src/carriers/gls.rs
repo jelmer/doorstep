@@ -20,7 +20,8 @@
 //! answers "no hit"), so we strip the twelfth before asking.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono_tz::Tz;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -28,7 +29,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Carrier, build_client, truncate};
+use super::{Carrier, build_client, from_local_time, truncate};
 use crate::parcel::{DeliveryStatus, StatusUpdate};
 
 const API_BASE: &str = "https://gls-group.com/app/service/open/rest/DE/de";
@@ -391,16 +392,14 @@ fn location_from(entry: &HistoryEntry) -> Option<String> {
 }
 
 /// GLS's history timestamps are local Europe/Berlin times without any
-/// offset. We parse them as UTC rather than carrying a timezone
-/// dependency; the display is at most an hour off.
-// TODO: interpret these as Europe/Berlin rather than UTC.
+/// offset.
 fn event_timestamp(entry: &HistoryEntry) -> Option<DateTime<Utc>> {
     let date = entry.date.as_deref()?;
     let time = entry.time.as_deref().unwrap_or("00:00:00");
     let combined = format!("{date} {time}");
     for format in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(&combined, format) {
-            return Utc.from_local_datetime(&naive).single();
+            return Some(from_local_time(naive, Tz::Europe__Berlin));
         }
     }
     None
@@ -578,9 +577,26 @@ mod tests {
         );
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
-            "2026-10-06T11:24:00+00:00"
+            "2026-10-06T09:24:00+00:00"
         );
         assert_eq!(update.source, "gls");
+    }
+
+    #[test]
+    fn event_times_are_berlin_time() {
+        let at = |date: &str, time: &str| {
+            let entry: HistoryEntry =
+                serde_json::from_value(serde_json::json!({"date": date, "time": time})).unwrap();
+            event_timestamp(&entry).map(|t| t.to_rfc3339())
+        };
+        assert_eq!(
+            at("2026-01-06", "11:24:00"),
+            Some("2026-01-06T10:24:00+00:00".into())
+        );
+        assert_eq!(
+            at("2026-07-06", "11:24"),
+            Some("2026-07-06T09:24:00+00:00".into())
+        );
     }
 
     #[test]
