@@ -22,7 +22,7 @@ use chrono_tz::Tz;
 use tracing::{debug, info, warn};
 
 use crate::carriers::{AggregatorOutcome, AggregatorQuery, Registry, SharedRegistry};
-use crate::geocode::Geocoder;
+use crate::geocode::{Geocoder, Place};
 use crate::parcel::{Parcel, StatusUpdate, apply_update, local_now};
 use crate::store::Store;
 
@@ -389,14 +389,12 @@ impl Poller {
             }
         };
         let now = Utc::now();
-        let locations: Vec<String> = parcels
+        let places: Vec<Place> = parcels
             .iter()
             .filter(|p| p.is_in_flight(now, self.stale_after_days))
-            .filter_map(|p| p.last_location().map(str::to_string))
+            .filter_map(|p| Place::for_event(p.last_located_event()?))
             .collect();
-        geocoder
-            .resolve_all(locations.iter().map(String::as_str))
-            .await;
+        geocoder.resolve_all(&places).await;
     }
 
     async fn poll_parcels(&self) -> anyhow::Result<()> {
@@ -536,7 +534,7 @@ impl Poller {
             }
             let batch_size = aggregator.batch_size().max(1);
             for chunk in specs.chunks(batch_size) {
-                let queries: Vec<AggregatorQuery<'_>> = chunk
+                let places: Vec<AggregatorQuery<'_>> = chunk
                     .iter()
                     .map(|s| AggregatorQuery {
                         tracking_number: &s.tracking_number,
@@ -544,8 +542,8 @@ impl Poller {
                         postcode: s.postcode.as_deref(),
                     })
                     .collect();
-                let batch_parcels = queries.len() as u64;
-                let result = aggregator.fetch_many(&queries).await;
+                let batch_parcels = places.len() as u64;
+                let result = aggregator.fetch_many(&places).await;
                 let now = Utc::now();
                 let results = match result {
                     Ok(r) => {
@@ -743,6 +741,7 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("GET"))
             .and(query_param("q", "Bonn"))
+            .and(query_param("countrycodes", "de"))
             .respond_with(
                 ResponseTemplate::new(200).set_body_json(json!([{"lat": "50.7", "lon": "7.1"}])),
             )
@@ -756,7 +755,8 @@ mod tests {
                     "trackingNumber": "TQ1",
                     "deliveryStatus": "OnItsWay",
                     "receivedAt": "2026-08-01T09:00:00Z",
-                    "history": [{"deliveryStatus": "OnItsWay", "location": "Bonn"}]
+                    "history": [{"deliveryStatus": "OnItsWay", "location": "Bonn",
+                                 "addressCountry": "DE"}]
                 }),
             ),
             (
@@ -786,14 +786,14 @@ mod tests {
             .await;
 
         assert_eq!(
-            geocoder.cached("Bonn"),
+            geocoder.cached(&Place::new("Bonn", Some("DE"))),
             crate::geocode::Lookup::Found(crate::geocode::Coordinates {
                 lat: 50.7,
                 lon: 7.1
             })
         );
         assert_eq!(
-            geocoder.cached("Berlin"),
+            geocoder.cached(&Place::new("Berlin", None)),
             crate::geocode::Lookup::Unresolved
         );
     }
@@ -1263,16 +1263,16 @@ mod tests {
         }
         async fn fetch_many<'a>(
             &self,
-            queries: &[AggregatorQuery<'a>],
+            places: &[AggregatorQuery<'a>],
         ) -> anyhow::Result<HashMap<String, AggregatorOutcome>> {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.batch_sizes.lock().unwrap().push(queries.len());
+            self.batch_sizes.lock().unwrap().push(places.len());
             if self.fails {
                 return Err(anyhow!("aggregator down"));
             }
             let mut answers = self.answers.lock().unwrap();
             let mut out = HashMap::new();
-            for q in queries {
+            for q in places {
                 if let Some(answer) = answers.remove(q.tracking_number) {
                     out.insert(q.tracking_number.to_string(), answer);
                 }

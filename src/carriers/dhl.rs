@@ -15,7 +15,7 @@ use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 
-use super::{Carrier, build_client, truncate};
+use super::{Carrier, build_client, country_code, truncate};
 use crate::config::{DhlConfig, read_secret};
 use crate::parcel::{DeliveryStatus, StatusUpdate};
 
@@ -144,6 +144,8 @@ struct Location {
 struct Address {
     #[serde(rename = "addressLocality")]
     address_locality: Option<String>,
+    #[serde(rename = "countryCode")]
+    country_code: Option<String>,
 }
 
 impl Shipment {
@@ -164,13 +166,14 @@ impl Shipment {
             })
             .flatten();
 
+        let address = current
+            .and_then(|e| e.location.as_ref())
+            .and_then(|l| l.address.as_ref());
         StatusUpdate {
             status,
             description: current.and_then(|e| e.description.clone().or_else(|| e.status.clone())),
-            location: current
-                .and_then(|e| e.location.as_ref())
-                .and_then(|l| l.address.as_ref())
-                .and_then(|a| a.address_locality.clone()),
+            location: address.and_then(|a| a.address_locality.clone()),
+            country: address.and_then(|a| country_code(a.country_code.as_deref())),
             expected_arrival: self
                 .estimated_time_of_delivery
                 .as_deref()
@@ -250,7 +253,7 @@ mod tests {
             r#"{"shipments":[{"id":"423475729485","service":"parcel-de",
                  "status":{"timestamp":"2019-08-30T08:59:00","statusCode":"delivered",
                    "status":"The shipment has been successfully delivered",
-                   "location":{"address":{"addressLocality":"Bonn"}}},
+                   "location":{"address":{"addressLocality":"Bonn","countryCode":"DE"}}},
                  "events":[{"timestamp":"2019-08-30T08:59:00","statusCode":"delivered"}]}]}"#,
         );
         assert_eq!(update.status, DeliveryStatus::Delivered);
@@ -259,6 +262,7 @@ mod tests {
             Some("The shipment has been successfully delivered")
         );
         assert_eq!(update.location.as_deref(), Some("Bonn"));
+        assert_eq!(update.country.as_deref(), Some("DE"));
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
             "2019-08-30T08:59:00+00:00"

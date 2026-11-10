@@ -20,7 +20,7 @@ use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use super::{Carrier, build_client, truncate};
+use super::{Carrier, build_client, country_code, truncate};
 use crate::config::{UspsConfig, read_secret};
 use crate::parcel::{DeliveryStatus, StatusUpdate};
 
@@ -184,6 +184,10 @@ struct TrackingEvent {
     gmt_timestamp: Option<String>,
     #[serde(rename = "eventCity")]
     event_city: Option<String>,
+    // TODO: domestic events may leave this empty; eventState or eventZIP
+    // could be used to infer the US for them.
+    #[serde(rename = "eventCountry")]
+    event_country: Option<String>,
 }
 
 impl From<TrackResponse> for StatusUpdate {
@@ -220,6 +224,10 @@ impl From<TrackResponse> for StatusUpdate {
                 .tracking_events
                 .first()
                 .and_then(|e| e.event_city.clone()),
+            country: response
+                .tracking_events
+                .first()
+                .and_then(|e| country_code(e.event_country.as_deref())),
             expected_arrival: response
                 .expected_delivery_timestamp
                 .as_deref()
@@ -310,11 +318,20 @@ mod tests {
         );
         assert_eq!(update.status, DeliveryStatus::OnItsWay);
         assert_eq!(update.location.as_deref(), Some("RICHMOND"));
+        assert_eq!(update.country, None);
         assert_eq!(update.delivered_at, None);
         assert_eq!(
             update.event_time.map(|t| t.to_rfc3339()).as_deref(),
             Some("2023-08-02T07:31:00+00:00")
         );
+    }
+
+    #[test]
+    fn event_country_is_kept_when_it_is_a_code() {
+        let update =
+            update_from(r#"{"trackingEvents":[{"eventCity":"LONDON","eventCountry":"GB"}]}"#);
+        assert_eq!(update.location.as_deref(), Some("LONDON"));
+        assert_eq!(update.country.as_deref(), Some("GB"));
     }
 
     #[test]

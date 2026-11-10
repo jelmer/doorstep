@@ -71,8 +71,9 @@ stale_after_days = 30
 
 # A map of parcels in transit at /map, placed where each was last
 # scanned. Off by default: carriers report locations as free text, so
-# turning this on sends those strings (depot and town names, not your
-# address) to a Nominatim geocoder. After each polling round, new
+# turning this on sends those strings (depot and town names, plus the
+# country code when the carrier gives one; not your address) to a
+# Nominatim geocoder. After each polling round, new
 # location strings are looked up at most once a second and the answers,
 # including "not found", are cached in cache_file so each is only ever
 # asked about once. The page itself loads Leaflet from unpkg.com and map

@@ -109,6 +109,9 @@ these have to be geocoded. That sends the location strings, though not
 your address or tracking numbers, to a
 [Nominatim](https://nominatim.org/) instance: the public one at
 nominatim.openstreetmap.org unless `nominatim_url` points elsewhere.
+When the carrier says which country a scan was in (DHL, UPS, FedEx,
+GLS and, for international events, USPS), the country code is sent too
+and the search is limited to that country.
 Following its usage policy, lookups happen after each polling round
 rather than when the page is viewed, at most one a second, and every
 answer is cached in `cache_file` (`$XDG_STATE_HOME/doorstep/geocode.json`

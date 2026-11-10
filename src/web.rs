@@ -25,7 +25,7 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::carriers::{CARRIERS, CarrierInfo, PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
-use crate::geocode::{Geocoder, Lookup};
+use crate::geocode::{Geocoder, Lookup, Place};
 use crate::parcel::{DeliveryStatus, ExpectedArrival, Item, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
 use crate::receipts::Receipts;
@@ -1536,14 +1536,19 @@ fn render_map(state: &AppState, geocoder: &Geocoder, parcels: &[Parcel]) -> Stri
     for parcel in parcels {
         let detail = state.url(&format!("/parcel/{}", parcel.tracking_number));
         let label = list_title(parcel).0;
-        let location = parcel.last_location();
-        let why = match location.map(|l| (l, geocoder.cached(l))) {
+        let place = parcel.last_located_event().and_then(Place::for_event);
+        let why = match place.as_ref().map(|p| (p, geocoder.cached(p))) {
             None => "No location reported",
             Some((_, Lookup::Unresolved)) => "Not looked up yet",
             Some((_, Lookup::NotFound)) => "Location not recognised",
-            Some((location, Lookup::Found(coords))) => {
+            Some((place, Lookup::Found(coords))) => {
                 let entry = MapParcel { label, url: detail };
-                match markers.iter_mut().find(|m| m.location == location) {
+                let location = place.location();
+                // The same name in two countries is two markers.
+                match markers
+                    .iter_mut()
+                    .find(|m| m.location == location && m.lat == coords.lat && m.lon == coords.lon)
+                {
                     Some(marker) => marker.parcels.push(entry),
                     None => markers.push(MapMarker {
                         lat: coords.lat,
@@ -1560,7 +1565,7 @@ fn render_map(state: &AppState, geocoder: &Geocoder, parcels: &[Parcel]) -> Stri
             escape(&detail),
             escape(&label),
             escape(parcel.carrier_label()),
-            escape(location.unwrap_or("-")),
+            escape(place.as_ref().map_or("-", Place::location)),
             why,
         ));
     }
@@ -2250,6 +2255,7 @@ fn mark_delivered(store: &Store, parcel: &Parcel, now: DateTime<FixedOffset>) ->
         status: DeliveryStatus::Delivered,
         description: None,
         location: None,
+        country: None,
         expected_arrival: None,
         delivered_at: Some(now),
         source: "manual".into(),
@@ -3914,6 +3920,50 @@ mod tests {
         assert!(!html.contains("Berlin"), "{html}");
     }
 
+    #[test]
+    fn map_keeps_places_of_the_same_name_in_different_countries_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parcels = tmp.path().join("parcels");
+        std::fs::create_dir(&parcels).unwrap();
+        for (tracking, country) in [("A1", "GB"), ("A2", "US")] {
+            write_parcel(
+                &parcels,
+                tracking,
+                json!({
+                    "trackingNumber": tracking,
+                    "deliveryStatus": "OnItsWay",
+                    "description": tracking,
+                    "receivedAt": "2026-08-29T09:00:00Z",
+                    "history": [{"deliveryStatus": "OnItsWay", "location": "Cambridge",
+                                 "addressCountry": country}]
+                }),
+            );
+        }
+        let state = map_state(
+            tmp.path(),
+            json!({
+                "gb|Cambridge": {"lat": 52.2, "lon": 0.12},
+                "us|Cambridge": {"lat": 42.37, "lon": -71.11}
+            }),
+        );
+
+        let mut rows: Vec<Parcel> = state.store.load_all().unwrap();
+        rows.sort_by(|a, b| a.tracking_number.as_str().cmp(b.tracking_number.as_str()));
+        let (current, _) = partition(rows, 90, 365, Utc::now());
+        let html = render_map(&state, state.geocoder.as_deref().unwrap(), &current);
+
+        assert!(
+            html.contains(
+                "id=\"map-data\">[\
+                 {\"lat\":52.2,\"lon\":0.12,\"location\":\"Cambridge\",\"parcels\":[\
+                 {\"label\":\"A1\",\"url\":\"/ds/parcel/A1\"}]},\
+                 {\"lat\":42.37,\"lon\":-71.11,\"location\":\"Cambridge\",\"parcels\":[\
+                 {\"label\":\"A2\",\"url\":\"/ds/parcel/A2\"}]}]</script>"
+            ),
+            "{html}"
+        );
+    }
+
     #[tokio::test]
     async fn map_page_rereads_the_cache_and_is_linked_from_the_index() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4944,6 +4994,7 @@ mod tests {
             status: crate::parcel::DeliveryStatus::Delivered,
             description: Some("Delivered".into()),
             location: Some("Doorstep".into()),
+            country: None,
             expected_arrival: None,
             delivered_at: None,
             source: "royal-mail".into(),
@@ -4980,6 +5031,7 @@ mod tests {
             status: crate::parcel::DeliveryStatus::OutForDelivery,
             description: None,
             location: None,
+            country: None,
             expected_arrival: None,
             delivered_at: None,
             source: "royal-mail".into(),
@@ -5064,6 +5116,7 @@ mod tests {
             status: crate::parcel::DeliveryStatus::Delivered,
             description: Some("Delivered".into()),
             location: None,
+            country: None,
             expected_arrival: None,
             delivered_at: None,
             source: "royal-mail".into(),

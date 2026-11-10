@@ -214,6 +214,7 @@ fn update_from_events(events: &[ParcelEvent]) -> Option<StatusUpdate> {
             .map(str::trim)
             .map(String::from),
         location: latest.event_location.clone(),
+        country: None,
         // The consumer endpoint returns events only; the estimated
         // delivery date lives on a different endpoint we don't call.
         expected_arrival: None,

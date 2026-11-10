@@ -287,6 +287,7 @@ fn update_from_package(pkg: Package) -> StatusUpdate {
         status,
         description,
         location,
+        country: None,
         expected_arrival,
         delivered_at,
         source: "postnl".to_string(),

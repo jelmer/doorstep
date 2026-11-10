@@ -178,6 +178,7 @@ impl From<MailPiece> for StatusUpdate {
             status,
             description: summary.and_then(|s| s.status_description.clone()),
             location: summary.and_then(|s| s.last_event_location_name.clone()),
+            country: None,
             expected_arrival: piece
                 .estimated_delivery
                 .as_ref()

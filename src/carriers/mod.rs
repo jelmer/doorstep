@@ -480,6 +480,24 @@ pub(crate) fn from_local_time(naive: NaiveDateTime, tz: Tz) -> DateTime<FixedOff
     }
 }
 
+/// Normalise a carrier's country field to an ISO 3166-1 alpha-2 code,
+/// which is all the geocoder can use. Anything else is logged and
+/// dropped: it is only a hint, and the town name still stands.
+pub fn country_code(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() == 2 && raw.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return Some(raw.to_ascii_uppercase());
+    }
+    tracing::debug!(
+        country = raw,
+        "ignoring country that is not an ISO alpha-2 code"
+    );
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -512,6 +530,15 @@ mod tests {
         assert_eq!(local("2026-03-29 00:59", tz), "2026-03-29T00:59:00+00:00");
         assert_eq!(local("2026-03-29 01:30", tz), "2026-03-29T02:30:00+01:00");
         assert_eq!(local("2026-03-29 02:00", tz), "2026-03-29T02:00:00+01:00");
+    }
+
+    #[test]
+    fn country_code_accepts_only_alpha_2() {
+        assert_eq!(country_code(Some(" de ")), Some("DE".to_string()));
+        assert_eq!(country_code(Some("")), None);
+        assert_eq!(country_code(Some("UNITED KINGDOM")), None);
+        assert_eq!(country_code(Some("D1")), None);
+        assert_eq!(country_code(None), None);
     }
 
     /// A config with every credentialed carrier filled in, so
