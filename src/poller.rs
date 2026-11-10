@@ -16,6 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anyhow::Context;
 use chrono::Utc;
 use tracing::{debug, info, warn};
 
@@ -342,13 +343,15 @@ impl Poller {
     /// service being down shouldn't stop us updating parcels from the
     /// others.
     pub async fn poll_round(&self) {
-        let parcels = match self.store.load_all() {
-            Ok(parcels) => parcels,
-            Err(e) => {
-                warn!(error = %e, "poll round skipped: cannot read parcels dir");
-                return;
-            }
-        };
+        let started = std::time::Instant::now();
+        match self.poll_parcels().await {
+            Ok(()) => self.call_stats.record_round(Utc::now(), started.elapsed()),
+            Err(e) => warn!(error = %format!("{e:#}"), "poll round failed"),
+        }
+    }
+
+    async fn poll_parcels(&self) -> anyhow::Result<()> {
+        let parcels = self.store.load_all().context("reading parcels dir")?;
 
         let now = Utc::now();
         let active: Vec<Parcel> = parcels
@@ -357,7 +360,7 @@ impl Poller {
             .collect();
         if active.is_empty() {
             debug!("no active parcels to poll");
-            return;
+            return Ok(());
         }
         info!(count = active.len(), "polling active parcels");
 
@@ -425,6 +428,7 @@ impl Poller {
             }
         }
         info!(polled, updated, "poll round complete");
+        Ok(())
     }
 
     /// Ask each aggregator about the parcels it covers that still
@@ -1032,12 +1036,27 @@ mod tests {
     #[tokio::test]
     async fn an_unreadable_parcels_dir_does_not_panic() {
         let store = Arc::new(Store::new(std::path::PathBuf::from("/nonexistent/parcels")));
+        let call_stats = crate::call_stats::CallStats::new();
         let poller = Poller::new(
             store,
             crate::carriers::shared(Registry::new()),
             Duration::from_secs(60),
-        );
+        )
+        .with_call_stats(call_stats.clone());
         poller.poll_round().await;
+        assert_eq!(call_stats.rounds().completed, 0);
+    }
+
+    #[tokio::test]
+    async fn completed_rounds_are_counted() {
+        let fixture = Fixture::with(&[]);
+        let call_stats = crate::call_stats::CallStats::new();
+        let poller = fixture
+            .poller(Registry::new())
+            .with_call_stats(call_stats.clone());
+        poller.poll_round().await;
+        poller.poll_round().await;
+        assert_eq!(call_stats.rounds().completed, 2);
     }
 
     #[tokio::test]

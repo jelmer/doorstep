@@ -11,6 +11,7 @@
 pub mod call_stats;
 pub mod carriers;
 pub mod config;
+pub mod metrics;
 pub mod parcel;
 pub mod poller;
 pub mod receipts;

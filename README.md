@@ -182,6 +182,13 @@ delivery is history, not uncertainty.
 | GET | `/api/parcel/<tracking>/summary` | One parcel as it appears in `/api/parcels` |
 | POST | `/api/parcel/<tracking>/delivered` | Mark the parcel delivered by hand |
 | PUT | `/api/parcel/<tracking>/postcode` | Set the delivery postcode; body is `{"postcode": "..."}` |
+| GET | `/metrics` | Prometheus metrics |
+
+`/metrics` uses the Prometheus text format. It reports the number of
+parcels on disk by displayed status (`doorstep_parcels`), how many are
+in flight, overdue or stale, carrier and aggregator API calls since
+startup by source and outcome (`doorstep_api_calls_total`), and when the
+last poll round finished and how long it took.
 
 A parcel in `/api/parcels` that is waiting at a locker or parcel shop
 has a `pickup` object with its `location`, collection `code`,

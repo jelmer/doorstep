@@ -1,5 +1,5 @@
-//! In-memory counters for carrier and aggregator API calls, since the
-//! process started.
+//! In-memory counters for carrier and aggregator API calls and poll
+//! rounds, since the process started.
 //!
 //! Lives alongside the dashboard rather than on disk: the goal is a
 //! quick-glance "is doorstep actually reaching the carriers" readout,
@@ -25,6 +25,15 @@ pub struct CallStats {
 #[derive(Debug, Default)]
 struct Inner {
     sources: HashMap<String, SourceState>,
+    rounds: RoundCounts,
+}
+
+/// Completed poll rounds.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RoundCounts {
+    pub completed: u64,
+    pub last_finished: Option<DateTime<Utc>>,
+    pub last_duration: Option<std::time::Duration>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -146,7 +155,19 @@ impl CallStats {
         out
     }
 
-    /// True when nothing has been recorded yet.
+    /// Record a poll round that ran to completion.
+    pub fn record_round(&self, finished: DateTime<Utc>, duration: std::time::Duration) {
+        let mut inner = self.inner.lock().expect("call-stats mutex poisoned");
+        inner.rounds.completed += 1;
+        inner.rounds.last_finished = Some(finished);
+        inner.rounds.last_duration = Some(duration);
+    }
+
+    pub fn rounds(&self) -> RoundCounts {
+        self.inner.lock().expect("call-stats mutex poisoned").rounds
+    }
+
+    /// True when no API call has been recorded yet.
     pub fn is_empty(&self) -> bool {
         self.inner
             .lock()
@@ -240,6 +261,30 @@ mod tests {
         let snap = s.snapshot();
         assert_eq!(snap[0].calls, 2);
         assert_eq!(snap[0].parcels, 2);
+    }
+
+    #[test]
+    fn rounds_accumulate_and_keep_the_latest() {
+        let s = CallStats::new();
+        assert_eq!(s.rounds(), RoundCounts::default());
+        s.record_round(
+            ts("2026-11-07T10:00:00Z"),
+            std::time::Duration::from_secs(3),
+        );
+        s.record_round(
+            ts("2026-11-07T11:00:00Z"),
+            std::time::Duration::from_secs(5),
+        );
+        assert_eq!(
+            s.rounds(),
+            RoundCounts {
+                completed: 2,
+                last_finished: Some(ts("2026-11-07T11:00:00Z")),
+                last_duration: Some(std::time::Duration::from_secs(5)),
+            }
+        );
+        // Rounds are not API calls.
+        assert!(s.is_empty());
     }
 
     #[test]
