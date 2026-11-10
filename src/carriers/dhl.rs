@@ -180,6 +180,11 @@ impl Shipment {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            // Only a timestamp with an offset is reliable enough to
+            // order against other sources; see `parse_timestamp`.
+            event_time: current
+                .and_then(|e| e.timestamp.as_deref())
+                .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok()),
         }
     }
 }
@@ -269,6 +274,7 @@ mod tests {
         );
         assert_eq!(update.status, DeliveryStatus::OnItsWay);
         assert_eq!(update.delivered_at, None);
+        assert_eq!(update.event_time, None);
         assert_eq!(
             update.expected_arrival,
             Some(NaiveDate::from_ymd_opt(2026, 8, 30).unwrap())

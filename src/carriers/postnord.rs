@@ -245,6 +245,9 @@ impl Shipment {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            event_time: current
+                .and_then(|e| e.event_time.as_deref())
+                .and_then(parse_timestamp),
         }
     }
 }
@@ -397,6 +400,7 @@ mod tests {
                 pickup_code: None,
                 pickup_available_from: None,
                 pickup_available_through: None,
+                event_time: DateTime::parse_from_rfc3339("2023-03-08T10:38:33+01:00").ok(),
             }
         );
     }
@@ -430,6 +434,10 @@ mod tests {
             Some(NaiveDate::from_ymd_opt(2026, 11, 12).unwrap())
         );
         assert_eq!(update.delivered_at, None);
+        assert_eq!(
+            update.event_time.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2026-11-10T18:40:00.123+01:00")
+        );
     }
 
     #[test]

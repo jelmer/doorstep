@@ -227,6 +227,7 @@ struct DateAndTime {
 
 #[derive(Deserialize)]
 struct ScanEvent {
+    date: Option<String>,
     #[serde(rename = "scanLocation")]
     scan_location: Option<ScanLocation>,
 }
@@ -291,6 +292,12 @@ impl From<TrackResult> for StatusUpdate {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            // scanEvents come newest-first.
+            event_time: result
+                .scan_events
+                .first()
+                .and_then(|e| e.date.as_deref())
+                .and_then(parse_timestamp),
         }
     }
 }
@@ -362,6 +369,10 @@ mod tests {
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
             "2023-06-27T11:34:00+00:00"
+        );
+        assert_eq!(
+            update.event_time.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2023-06-27T11:34:00+00:00")
         );
         // The empty window must not produce a bogus expected arrival.
         assert_eq!(update.expected_arrival, None);

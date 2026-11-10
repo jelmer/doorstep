@@ -203,15 +203,14 @@ impl From<TrackResponse> for StatusUpdate {
         // No actual-delivery field: when delivered, the most recent
         // event is the delivery scan. Events come back reverse
         // chronological.
+        let event_time = response.tracking_events.first().and_then(|e| {
+            e.gmt_timestamp
+                .as_deref()
+                .or(e.event_timestamp.as_deref())
+                .and_then(parse_timestamp)
+        });
         let delivered_at = (status == DeliveryStatus::Delivered)
-            .then(|| {
-                response.tracking_events.first().and_then(|e| {
-                    e.gmt_timestamp
-                        .as_deref()
-                        .or(e.event_timestamp.as_deref())
-                        .and_then(parse_timestamp)
-                })
-            })
+            .then_some(event_time)
             .flatten();
 
         StatusUpdate {
@@ -237,6 +236,7 @@ impl From<TrackResponse> for StatusUpdate {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            event_time,
         }
     }
 }
@@ -311,6 +311,10 @@ mod tests {
         assert_eq!(update.status, DeliveryStatus::OnItsWay);
         assert_eq!(update.location.as_deref(), Some("RICHMOND"));
         assert_eq!(update.delivered_at, None);
+        assert_eq!(
+            update.event_time.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2023-08-02T07:31:00+00:00")
+        );
     }
 
     #[test]

@@ -216,6 +216,9 @@ fn update_from_package(pkg: Package) -> StatusUpdate {
         .as_ref()
         .and_then(|a| a.all_observations.last());
     let latest_desc = latest_obs.and_then(|o| o.description.clone());
+    let event_time = latest_obs
+        .and_then(|o| o.observation_date.as_deref())
+        .and_then(parse_timestamp);
 
     let status = derive_status(
         pkg.is_delivered,
@@ -231,11 +234,7 @@ fn update_from_package(pkg: Package) -> StatusUpdate {
         pkg.delivery_date
             .as_deref()
             .and_then(parse_timestamp)
-            .or_else(|| {
-                latest_obs
-                    .and_then(|o| o.observation_date.as_deref())
-                    .and_then(parse_timestamp)
-            })
+            .or(event_time)
     } else {
         None
     };
@@ -297,6 +296,7 @@ fn update_from_package(pkg: Package) -> StatusUpdate {
         // duplicates info we already stamp on the entry, so leave it.
         pickup_available_from: None,
         pickup_available_through,
+        event_time,
     }
 }
 
@@ -547,6 +547,10 @@ mod tests {
         .unwrap();
         assert_eq!(update.status, DeliveryStatus::OutForDelivery);
         assert_eq!(update.delivered_at, None);
+        assert_eq!(
+            update.event_time.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2024-11-06T08:14:08+01:00")
+        );
         assert_eq!(
             update.expected_arrival,
             Some(NaiveDate::from_ymd_opt(2024, 11, 6).unwrap())

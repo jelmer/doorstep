@@ -2256,6 +2256,7 @@ fn mark_delivered(store: &Store, parcel: &Parcel, now: DateTime<FixedOffset>) ->
         pickup_code: None,
         pickup_available_from: None,
         pickup_available_through: None,
+        event_time: None,
     };
     let merged = crate::parcel::apply_update(parcel, &update, now);
     store.write(&parcel.path, &merged)?;
@@ -4949,6 +4950,7 @@ mod tests {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            event_time: None,
         };
         let app = router(state_with_carrier(tmp.path(), "royal-mail", Some(update)));
         let response = app
@@ -4984,6 +4986,7 @@ mod tests {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            event_time: None,
         };
         let app = router(state_with_carrier(tmp.path(), "royal-mail", Some(update)));
         let response = app
@@ -5067,6 +5070,7 @@ mod tests {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            event_time: None,
         };
         let app = router(state_with_carrier(tmp.path(), "royal-mail", Some(update)));
         let response = app

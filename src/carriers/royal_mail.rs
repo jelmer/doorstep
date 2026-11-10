@@ -188,6 +188,9 @@ impl From<MailPiece> for StatusUpdate {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            event_time: summary
+                .and_then(|s| s.last_event_date_time.as_deref())
+                .and_then(parse_timestamp),
         }
     }
 }
@@ -252,6 +255,10 @@ mod tests {
             Some(NaiveDate::from_ymd_opt(2017, 2, 20).unwrap())
         );
         assert_eq!(update.delivered_at, None);
+        assert_eq!(
+            update.event_time.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2016-10-20T10:04:00+01:00")
+        );
     }
 
     #[test]

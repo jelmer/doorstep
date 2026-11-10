@@ -224,6 +224,7 @@ fn update_from_events(events: &[ParcelEvent]) -> Option<StatusUpdate> {
         pickup_code: None,
         pickup_available_from: None,
         pickup_available_through: None,
+        event_time: timestamp,
     })
 }
 
@@ -420,6 +421,10 @@ mod tests {
         .unwrap();
         assert_eq!(update.status, DeliveryStatus::OnItsWay);
         assert_eq!(update.delivered_at, None);
+        assert_eq!(
+            update.event_time.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2026-10-01T07:41:00+01:00")
+        );
     }
 
     #[test]
