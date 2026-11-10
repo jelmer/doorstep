@@ -434,6 +434,23 @@ impl Parcel {
             .unwrap_or(self.status)
     }
 
+    /// When the parcel was delivered. Falls back to the mail date of the
+    /// earliest delivery entry in the history for records without an
+    /// `actualDeliveryTime`, which includes those `effective_status`
+    /// corrects.
+    pub fn delivery_time(&self) -> Option<DateTime<Utc>> {
+        self.delivered_at.or_else(|| {
+            self.events
+                .iter()
+                .filter(|e| {
+                    e.status.as_deref().map(DeliveryStatus::parse)
+                        == Some(DeliveryStatus::Delivered)
+                })
+                .filter_map(|e| e.received_at)
+                .min()
+        })
+    }
+
     /// Parcels still worth polling: anything that hasn't reached a
     /// terminal state.
     pub fn is_active(&self) -> bool {
@@ -1481,6 +1498,44 @@ mod tests {
         assert!(u.is_novel(&parcel));
         u.pickup_code = Some("OLD".into());
         assert!(!u.is_novel(&parcel));
+    }
+
+    #[test]
+    fn delivery_time_prefers_actual_delivery_time() {
+        let p = parcel_from(json!({
+            "trackingNumber": "TQ1",
+            "actualDeliveryTime": "2026-08-28T14:05:00Z",
+            "history": [{"deliveryStatus": "Delivered", "receivedAt": "2026-08-28T15:00:00Z"}]
+        }));
+        assert_eq!(
+            p.delivery_time(),
+            Some("2026-08-28T14:05:00Z".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn delivery_time_falls_back_to_earliest_delivery_mail() {
+        let p = parcel_from(json!({
+            "trackingNumber": "TQ1",
+            "history": [
+                {"deliveryStatus": "Delivered", "receivedAt": "2026-08-29T08:00:00Z"},
+                {"deliveryStatus": "OnItsWay", "receivedAt": "2026-08-27T08:00:00Z"},
+                {"deliveryStatus": "Delivered", "receivedAt": "2026-08-28T11:30:00Z"}
+            ]
+        }));
+        assert_eq!(
+            p.delivery_time(),
+            Some("2026-08-28T11:30:00Z".parse().unwrap())
+        );
+    }
+
+    #[test]
+    fn delivery_time_is_none_without_a_delivery() {
+        let p = parcel_from(json!({
+            "trackingNumber": "TQ1",
+            "history": [{"deliveryStatus": "OnItsWay", "receivedAt": "2026-08-27T08:00:00Z"}]
+        }));
+        assert_eq!(p.delivery_time(), None);
     }
 
     #[test]
