@@ -101,6 +101,11 @@ stale_after_days = 30
 # [postnord]
 # api_key_file = "/etc/doorstep/postnord.key"
 
+# La Poste Suivi v2, covering Colissimo and Chronopost. Self-signup at
+# developer.laposte.fr; the key goes in an X-Okapi-Key header.
+# [laposte]
+# api_key_file = "/etc/doorstep/laposte.key"
+
 # DPD UK, GLS and PostNL need no credentials: they use unauthenticated
 # consumer-site endpoints, and doorstep always polls them for parcels
 # whose provider matches. All three are undocumented and may break

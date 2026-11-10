@@ -33,6 +33,7 @@ pub const KNOWN_CARRIERS: &[(&str, &str)] = &[
     ("evri", "Evri"),
     ("fedex", "FedEx"),
     ("gls", "GLS"),
+    ("laposte", "La Poste"),
     ("parcelforce", "Parcelforce"),
     ("postnl", "PostNL"),
     ("postnord", "PostNord"),
@@ -129,6 +130,9 @@ pub fn tracking_url_for(
         "ups" => format!("https://www.ups.com/track?tracknum={enc}"),
         "fedex" => format!("https://www.fedex.com/fedextrack/?trknbr={enc}"),
         "usps" => format!("https://tools.usps.com/go/TrackConfirmAction?tLabels={enc}"),
+        "laposte" | "colissimo" => {
+            format!("https://www.laposte.fr/outils/suivre-vos-envois?code={enc}")
+        }
         // bol.com puts order pages behind a login, and the per-order
         // path could not be confirmed from outside it -- every
         // candidate redirects to the login before any order lookup.
@@ -226,6 +230,7 @@ mod tests {
             ("ups", "1ZW1677X6800407139", None),
             ("fedex", "888919724694", None),
             ("usps", "9400100000000000000000", None),
+            ("laposte", "6A18987970674", None),
         ] {
             let url = tracking_url_for(carrier, number, postcode)
                 .unwrap_or_else(|| panic!("no url for {carrier}"));
@@ -320,6 +325,18 @@ mod tests {
         assert_eq!(
             tracking_url_for("hermes", "T03IZA0005407734", None),
             tracking_url_for("evri", "T03IZA0005407734", None)
+        );
+    }
+
+    #[test]
+    fn colissimo_is_laposte() {
+        assert_eq!(
+            tracking_url_for("colissimo", "6A18987970674", None).unwrap(),
+            "https://www.laposte.fr/outils/suivre-vos-envois?code=6A18987970674"
+        );
+        assert_eq!(
+            tracking_url_for("laposte", "6A18987970674", None),
+            tracking_url_for("colissimo", "6A18987970674", None)
         );
     }
 
