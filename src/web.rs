@@ -26,7 +26,7 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 use crate::carriers::{CARRIERS, CarrierInfo, PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
 use crate::geocode::Geocoder;
-use crate::parcel::{DeliveryStatus, ExpectedArrival, Item, Parcel};
+use crate::parcel::{DeliveryStatus, ExpectedArrival, Item, Parcel, PickupUrgency};
 use crate::poller::{RefreshOutcome, refresh_parcel};
 use crate::receipts::Receipts;
 use crate::settings::{self, CarrierUpdate, SettingsForm, Snapshot};
@@ -150,6 +150,7 @@ impl AppState {
         crate::parcel::DeliveryStatus,
         crate::parcel::ExpectedArrival,
         crate::parcel::Item,
+        crate::parcel::PickupUrgency,
         crate::stats::Bucket,
         crate::stats::DeliveryTime,
         crate::stats::DispatchToDelivery,
@@ -334,6 +335,9 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
         Err(e) => return internal_error("loading parcels", e),
     };
     let now = Utc::now();
+    // Built before filtering, so a search does not hide a parcel about
+    // to be sent back.
+    let reminder = pickup_reminder(&state, &parcels, now);
     let filtered = apply_filter(parcels, &query, now, state.stale_after_days);
     let (current, previous) = partition(filtered, state.retain_days, state.stale_after_days, now);
 
@@ -363,6 +367,7 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
         escape(&state.url("/settings")),
     ));
 
+    body.push_str(&reminder);
     body.push_str(&search_form(&state, &query));
 
     body.push_str(&parcel_section(
@@ -392,6 +397,56 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
 
     body.push_str(FILTER_SCRIPT);
     Html(page("Parcels", &body)).into_response()
+}
+
+/// CSS class for a row or field whose pickup deadline needs attention.
+fn pickup_class(urgency: PickupUrgency) -> &'static str {
+    match urgency {
+        PickupUrgency::DueSoon => "pickup-due",
+        PickupUrgency::Expired => "pickup-expired",
+    }
+}
+
+/// A banner listing parcels in flight that need collecting soon or
+/// should have been collected already, soonest deadline first. Empty
+/// when there are none.
+fn pickup_reminder(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> String {
+    let mut due: Vec<(DateTime<FixedOffset>, PickupUrgency, &Parcel)> = parcels
+        .iter()
+        .filter(|p| p.is_in_flight(now, state.stale_after_days))
+        .filter_map(|p| Some((p.pickup_deadline()?, p.pickup_urgency(now)?, p)))
+        .collect();
+    if due.is_empty() {
+        return String::new();
+    }
+    due.sort_by_key(|(deadline, _, _)| *deadline);
+    let mut out = String::from("<section class=\"pickup-reminder\">\n<h2>To collect</h2>\n<ul>\n");
+    for (deadline, urgency, parcel) in due {
+        let pickup = parcel.pickup();
+        let location = pickup
+            .and_then(|e| e.location.as_deref())
+            .map(|l| format!(" at {}", escape(l)))
+            .unwrap_or_default();
+        let code = pickup
+            .and_then(|e| e.pickup_code.as_deref())
+            .map(|c| format!(", code <span class=\"mono\">{}</span>", escape(c)))
+            .unwrap_or_default();
+        let deadline_text = match urgency {
+            PickupUrgency::DueSoon => "collect by",
+            PickupUrgency::Expired => "was due by",
+        };
+        out.push_str(&format!(
+            "<li class=\"{class}\"><a href=\"{detail}\">{name}</a>{location}{code}, \
+             {deadline_text} {deadline} <span class=\"badge {class}\">{label}</span></li>\n",
+            class = pickup_class(urgency),
+            detail = escape(&state.url(&format!("/parcel/{}", parcel.tracking_number))),
+            name = escape(&list_title(parcel).0),
+            deadline = state.format_time(deadline, "%Y-%m-%d %H:%M"),
+            label = urgency.label(),
+        ));
+    }
+    out.push_str("</ul>\n</section>\n");
+    out
 }
 
 /// The search/filter bar rendered above the tables. Submits back to `/`
@@ -470,7 +525,16 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
             ),
             None => escape(parcel.tracking_number.as_str()),
         };
-        let row_class = if overdue { " class=\"overdue\"" } else { "" };
+        let row_classes: Vec<&str> = overdue
+            .then_some("overdue")
+            .into_iter()
+            .chain(parcel.pickup_urgency(now).map(pickup_class))
+            .collect();
+        let row_class = if row_classes.is_empty() {
+            String::new()
+        } else {
+            format!(" class=\"{}\"", row_classes.join(" "))
+        };
         // Data attributes let the client-side filter narrow rows without
         // a round trip; kept in sync with what apply_filter checks server-side.
         let display_status = parcel.display_status(now, state.stale_after_days);
@@ -761,10 +825,17 @@ async fn parcel_detail(
             ));
         }
         if let Some(through) = pickup.pickup_available_through {
-            body.push_str(&definition(
-                "Collect by",
-                &state.format_time(through, "%Y-%m-%d %H:%M"),
-            ));
+            let formatted = state.format_time(through, "%Y-%m-%d %H:%M");
+            match parcel.pickup_urgency(now) {
+                Some(urgency) => body.push_str(&format!(
+                    "<dt>Collect by</dt><dd class=\"{class}\">{} \
+                     <span class=\"badge {class}\">{}</span></dd>\n",
+                    escape(&formatted),
+                    urgency.label(),
+                    class = pickup_class(urgency),
+                )),
+                None => body.push_str(&definition("Collect by", &formatted)),
+            }
         }
         body.push_str("</dl>\n");
     }
@@ -1330,6 +1401,9 @@ pub struct PickupSummary {
     code: Option<String>,
     available_from: Option<String>,
     available_through: Option<String>,
+    /// Whether the collection deadline is near or has passed; null when
+    /// there is time left or no deadline is known.
+    urgency: Option<PickupUrgency>,
 }
 
 /// JSON body returned by `GET /api/parcels`: parcels split into those in
@@ -1378,6 +1452,7 @@ impl ParcelSummary {
                 code: event.pickup_code.clone(),
                 available_from: event.pickup_available_from.map(|t| t.to_rfc3339()),
                 available_through: event.pickup_available_through.map(|t| t.to_rfc3339()),
+                urgency: parcel.pickup_urgency(now),
             }),
             expected_arrival_from: parcel.expected_arrival_from,
             expected_arrival_until: parcel.expected_arrival_until,
@@ -2899,6 +2974,16 @@ th { font-weight: 600; font-size: 0.85rem; text-transform: uppercase; opacity: 0
 .badge.overdue { background: #c6282822; color: #c62828; }
 tr.overdue { background: #c6282811; }
 td.overdue, dd.overdue { color: #c62828; font-weight: 600; }
+.badge.pickup-due { background: #ef6c0022; color: #ef6c00; }
+.badge.pickup-expired { background: #c6282822; color: #c62828; }
+tr.pickup-due { background: #ef6c0011; }
+tr.pickup-expired { background: #c6282811; }
+dd.pickup-due { color: #ef6c00; font-weight: 600; }
+dd.pickup-expired { color: #c62828; font-weight: 600; }
+.pickup-reminder { border: 2px solid #ef6c00; border-radius: 0.5rem;
+                   padding: 0.2rem 1rem; margin: 1rem 0; background: #ef6c0011; }
+.pickup-reminder h2 { margin-top: 0.5rem; }
+.pickup-reminder ul { padding-left: 1.2rem; }
 dt { font-weight: 600; font-size: 0.85rem; opacity: 0.7; }
 dd { margin: 0 0 0.6rem 0; }
 .action { margin-left: 0.5rem; }
@@ -3430,6 +3515,8 @@ mod tests {
                 "doorstep_parcels{status=\"Unknown\"} 0",
                 "doorstep_parcels_in_flight 1",
                 "doorstep_parcels_overdue 0",
+                "doorstep_parcels_pickup_due_soon 0",
+                "doorstep_parcels_pickup_expired 0",
                 "doorstep_parcels_stale 0",
                 "doorstep_api_calls_total{source=\"royal-mail\",kind=\"carrier\",outcome=\"success\"} 1",
                 "doorstep_api_calls_total{source=\"royal-mail\",kind=\"carrier\",outcome=\"failure\"} 0",
@@ -3479,6 +3566,97 @@ mod tests {
             body.contains("class=\"overdue\" title=\"Overdue\""),
             "{body}"
         );
+    }
+
+    fn write_pickup_parcel(dir: &std::path::Path, tracking: &str, through: DateTime<Utc>) {
+        std::fs::write(
+            dir.join(format!("{tracking}.json")),
+            serde_json::to_vec(&json!({
+                "trackingNumber": tracking,
+                "deliveryStatus": "OutForDelivery",
+                "description": format!("Parcel {tracking}"),
+                "history": [{
+                    "deliveryStatus": "OutForDelivery",
+                    "location": "Bruna Amsterdam CS",
+                    "accessCode": format!("C-{tracking}"),
+                    "availableThrough": through.to_rfc3339(),
+                }]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn index_lists_pickups_to_collect_soonest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let soon = Utc::now() + Duration::hours(5);
+        let gone = Utc::now() - Duration::hours(3);
+        write_pickup_parcel(tmp.path(), "SOON1", soon);
+        write_pickup_parcel(tmp.path(), "GONE1", gone);
+        write_pickup_parcel(tmp.path(), "LATER1", Utc::now() + Duration::days(4));
+        let (_, body) = get(tmp.path(), "/?q=nomatch").await;
+        let start = body.find("<section class=\"pickup-reminder\">").unwrap();
+        let end = body[start..].find("</section>").unwrap() + start;
+        assert_eq!(
+            &body[start..end],
+            format!(
+                "<section class=\"pickup-reminder\">\n<h2>To collect</h2>\n<ul>\n\
+                 <li class=\"pickup-expired\"><a href=\"/parcel/GONE1\">Parcel GONE1</a> \
+                 at Bruna Amsterdam CS, code <span class=\"mono\">C-GONE1</span>, was due by {} \
+                 <span class=\"badge pickup-expired\">Expired</span></li>\n\
+                 <li class=\"pickup-due\"><a href=\"/parcel/SOON1\">Parcel SOON1</a> \
+                 at Bruna Amsterdam CS, code <span class=\"mono\">C-SOON1</span>, collect by {} \
+                 <span class=\"badge pickup-due\">Due soon</span></li>\n\
+                 </ul>\n",
+                gone.format("%Y-%m-%d %H:%M"),
+                soon.format("%Y-%m-%d %H:%M"),
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn index_highlights_a_pickup_due_soon() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pickup_parcel(tmp.path(), "SOON2", Utc::now() + Duration::hours(5));
+        let (_, body) = get(tmp.path(), "/").await;
+        assert!(
+            body.contains("<tr class=\"pickup-due\" data-status="),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn index_has_no_pickup_banner_without_urgent_pickups() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pickup_parcel(tmp.path(), "LATER2", Utc::now() + Duration::days(4));
+        let (_, body) = get(tmp.path(), "/").await;
+        assert!(!body.contains("pickup-reminder\">"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn detail_marks_a_pickup_due_soon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let soon = Utc::now() + Duration::hours(5);
+        write_pickup_parcel(tmp.path(), "SOON3", soon);
+        let (_, body) = get(tmp.path(), "/parcel/SOON3").await;
+        assert!(
+            body.contains(&format!(
+                "<dt>Collect by</dt><dd class=\"pickup-due\">{} \
+                 <span class=\"badge pickup-due\">Due soon</span></dd>\n",
+                soon.format("%Y-%m-%d %H:%M")
+            )),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_parcels_flags_a_pickup_due_soon() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_pickup_parcel(tmp.path(), "SOON4", Utc::now() + Duration::hours(5));
+        let (_, body) = get(tmp.path(), "/api/parcels").await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["current"][0]["pickup"]["urgency"], "due_soon");
     }
 
     #[tokio::test]
@@ -3587,6 +3765,7 @@ mod tests {
                 "code": "O3SXYZ",
                 "available_from": null,
                 "available_through": "2026-08-11T22:00:00+00:00",
+                "urgency": "expired",
             })
         );
         assert_eq!(parsed["current"][1]["tracking_number"], "PLAIN1");

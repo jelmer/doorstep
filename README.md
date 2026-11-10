@@ -125,6 +125,14 @@ page.
 `?status=<value>` to filter. A `PUT` with `If-None-Match: *` only
 creates a record, never replaces one.
 
+`doorstep_parcels_pickup_due_soon` counts parcels at a pickup point
+whose collection deadline is less than a day away, and
+`doorstep_parcels_pickup_expired` those whose deadline has passed
+without the parcel being reported collected or returned. An alert rule
+such as `doorstep_parcels_pickup_due_soon > 0` is enough to get a
+reminder before a parcel is sent back. The dashboard lists the same
+parcels in a banner above the tables.
+
 ## Licence
 
 GPL-3.0-or-later.
