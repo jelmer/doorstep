@@ -412,10 +412,7 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
     for parcel in parcels {
         let detail = state.url(&format!("/parcel/{}", parcel.tracking_number));
         let overdue = parcel.is_overdue(now);
-        let expected = parcel
-            .expected_arrival
-            .map(|d| d.format("%a %-d %b").to_string())
-            .unwrap_or_else(|| "-".into());
+        let expected = list_expected(parcel);
         let expected_cell = if overdue {
             format!(
                 "<td class=\"overdue\" title=\"Overdue\">{}</td>",
@@ -468,6 +465,19 @@ fn parcel_table(state: &AppState, parcels: &[Parcel], now: DateTime<Utc>) -> Str
     }
     out.push_str("</tbody>\n</table>\n");
     out
+}
+
+/// Text for the index's Expected column: the delivery time once the
+/// parcel has arrived, the promised date before that.
+fn list_expected(parcel: &Parcel) -> String {
+    let delivered = parcel
+        .delivery_time()
+        .filter(|_| parcel.effective_status() == DeliveryStatus::Delivered);
+    match (delivered, parcel.expected_arrival) {
+        (Some(t), _) => format!("Delivered {}", t.format("%a %-d %b %H:%M")),
+        (None, Some(d)) => d.format("%a %-d %b").to_string(),
+        (None, None) => "-".into(),
+    }
 }
 
 struct Section {
@@ -665,7 +675,7 @@ async fn parcel_detail(
             body.push_str(&definition("Expected", &formatted));
         }
     }
-    if let Some(delivered) = parcel.delivered_at {
+    if let Some(delivered) = parcel.delivery_time() {
         body.push_str(&definition(
             "Delivered",
             &delivered.format("%Y-%m-%d %H:%M").to_string(),
@@ -1320,7 +1330,7 @@ impl ParcelSummary {
             tracking_url: parcel.tracking_url(),
             expected_arrival: parcel.expected_arrival.map(|d| d.to_string()),
             overdue: parcel.is_overdue(now),
-            delivered_at: parcel.delivered_at.map(|t| t.to_rfc3339()),
+            delivered_at: parcel.delivery_time().map(|t| t.to_rfc3339()),
             last_polled: parcel.last_polled.map(|t| t.to_rfc3339()),
             pickup: parcel.pickup().map(|event| PickupSummary {
                 location: event.location.clone(),
@@ -2912,6 +2922,53 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["RECENT"]
         );
+    }
+
+    #[test]
+    fn list_expected_shows_delivery_time_for_delivered_parcels() {
+        let delivered = parcel(json!({
+            "trackingNumber": "DONE1",
+            "deliveryStatus": "Delivered",
+            "expectedArrivalUntil": "2026-08-27",
+            "actualDeliveryTime": "2026-08-28T14:05:00Z"
+        }));
+        assert_eq!(list_expected(&delivered), "Delivered Fri 28 Aug 14:05");
+    }
+
+    #[test]
+    fn list_expected_uses_history_when_status_is_stale() {
+        let delivered = parcel(json!({
+            "trackingNumber": "DONE2",
+            "deliveryStatus": "OnItsWay",
+            "expectedArrivalUntil": "2026-08-27",
+            "history": [
+                {"deliveryStatus": "OnItsWay", "receivedAt": "2026-08-26T09:00:00Z"},
+                {"deliveryStatus": "Delivered", "receivedAt": "2026-08-28T11:30:00Z"}
+            ]
+        }));
+        assert_eq!(list_expected(&delivered), "Delivered Fri 28 Aug 11:30");
+    }
+
+    #[test]
+    fn list_expected_falls_back_to_expected_date() {
+        let in_transit = parcel(json!({
+            "trackingNumber": "WAY1",
+            "deliveryStatus": "OnItsWay",
+            "expectedArrivalUntil": "2026-08-31"
+        }));
+        assert_eq!(list_expected(&in_transit), "Mon 31 Aug");
+        let delivered_unknown_time = parcel(json!({
+            "trackingNumber": "DONE3",
+            "deliveryStatus": "Delivered",
+            "expectedArrivalUntil": "2026-08-27"
+        }));
+        assert_eq!(list_expected(&delivered_unknown_time), "Thu 27 Aug");
+        let returned = parcel(json!({
+            "trackingNumber": "BACK1",
+            "deliveryStatus": "Returned",
+            "actualDeliveryTime": "2026-08-28T14:05:00Z"
+        }));
+        assert_eq!(list_expected(&returned), "-");
     }
 
     #[test]
