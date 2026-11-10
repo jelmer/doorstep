@@ -81,6 +81,12 @@ impl AppState {
         t.with_timezone(&self.timezone).format(fmt).to_string()
     }
 
+    /// The current time with the display zone's offset, for the
+    /// timestamps doorstep writes itself.
+    fn now(&self) -> DateTime<FixedOffset> {
+        crate::parcel::local_now(self.timezone)
+    }
+
     /// The user's date at `now`, which is what overdue is judged against.
     fn today(&self, now: DateTime<Utc>) -> NaiveDate {
         now.with_timezone(&self.timezone).date_naive()
@@ -1179,7 +1185,7 @@ async fn add_submit(State(state): State<AppState>, Form(form): Form<AddParcelFor
         },
         postcode: non_blank(&form.postcode),
     };
-    let document = parcel.to_document(Utc::now().fixed_offset());
+    let document = parcel.to_document(state.now());
     match state.store.create(&tracking, &document) {
         Ok(true) => {
             let location = state.url(&format!("/parcel/{tracking}"));
@@ -2096,6 +2102,7 @@ async fn api_refresh_parcel(
         &parcel,
         state.default_postcode.as_deref(),
         &state.call_stats,
+        state.timezone,
     )
     .await
     {
@@ -2144,6 +2151,7 @@ async fn refresh_form(
         &parcel,
         state.default_postcode.as_deref(),
         &state.call_stats,
+        state.timezone,
     )
     .await
     {
@@ -2212,7 +2220,7 @@ async fn mark_delivered_form(
         Ok(None) => return not_found(),
         Err(e) => return internal_error("loading parcel", e),
     };
-    if let Err(e) = mark_delivered(&state.store, &parcel, Utc::now().fixed_offset()) {
+    if let Err(e) = mark_delivered(&state.store, &parcel, state.now()) {
         return internal_error("saving parcel", e);
     }
     let target = state.url(&format!("/parcel/{}", parcel.tracking_number));
@@ -2307,7 +2315,7 @@ async fn api_mark_delivered(
         Err(response) => return *response,
     };
     let tracking = parcel.tracking_number.clone();
-    match mark_delivered(&state.store, &parcel, Utc::now().fixed_offset()) {
+    match mark_delivered(&state.store, &parcel, state.now()) {
         Ok(record) => Json(record).into_response(),
         Err(e) => api_internal_error("saving parcel", tracking.as_str(), e),
     }
@@ -6304,15 +6312,23 @@ mod tests {
     #[tokio::test]
     async fn api_mark_delivered_records_a_manual_delivery() {
         let tmp = populated_dir();
-        let (status, record) = call(
-            router(test_state(tmp.path())),
-            "POST",
-            "/api/parcel/TQ123GB/delivered",
-            None,
-        )
-        .await;
+        let state = AppState {
+            timezone: Tz::Asia__Kolkata,
+            ..test_state(tmp.path())
+        };
+        let (status, record) =
+            call(router(state), "POST", "/api/parcel/TQ123GB/delivered", None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(record["deliveryStatus"], "Delivered");
+        // Written in the display zone, at +05:30.
+        let delivered = record["actualDeliveryTime"].as_str().unwrap();
+        assert_eq!(
+            DateTime::parse_from_rfc3339(delivered)
+                .unwrap()
+                .offset()
+                .local_minus_utc(),
+            19800
+        );
         let last = record["history"].as_array().unwrap().last().unwrap();
         assert_eq!(last["deliveryStatus"], "Delivered");
         assert_eq!(last["source"], "manual");

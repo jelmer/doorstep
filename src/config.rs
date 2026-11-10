@@ -186,7 +186,8 @@ pub struct Config {
     #[serde(default = "default_stale_after_days")]
     pub stale_after_days: i64,
 
-    /// Zone the dashboard shows times in. `None` means the system's.
+    /// Zone the dashboard shows times in, and records its own times
+    /// in. `None` means the system's.
     #[serde(default, deserialize_with = "de_timezone")]
     pub timezone: Option<Tz>,
 

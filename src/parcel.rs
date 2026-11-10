@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
+use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use utoipa::ToSchema;
@@ -607,6 +608,12 @@ impl Parcel {
             None
         }
     }
+}
+
+/// The current time with `tz`'s offset, for the timestamps doorstep
+/// records itself, so that the records read in local time.
+pub fn local_now(tz: Tz) -> DateTime<FixedOffset> {
+    Utc::now().with_timezone(&tz).fixed_offset()
 }
 
 /// A parcel entered by hand, through the add form or `doorstep track`.
