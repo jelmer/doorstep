@@ -371,6 +371,9 @@ impl Poller {
             Ok(()) => self.call_stats.record_round(Utc::now(), started.elapsed()),
             Err(e) => warn!(error = %format!("{e:#}"), "poll round failed"),
         }
+        // TODO: once ntfy support (#23) lands, notify about parcels whose
+        // Parcel::pickup_urgency() is DueSoon, remembering which have
+        // already been notified so each deadline is announced once.
         if let Some(geocoder) = &self.geocoder {
             self.geocode_locations(geocoder).await;
         }

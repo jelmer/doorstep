@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, TimeDelta, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -250,6 +250,29 @@ impl ExpectedArrival {
         }
     }
 }
+
+/// How close a parcel waiting at a pickup point is to being sent back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PickupUrgency {
+    /// The collection deadline is within [`PICKUP_DUE_SOON`].
+    DueSoon,
+    /// The collection deadline has passed and nobody has reported the
+    /// parcel collected or returned.
+    Expired,
+}
+
+impl PickupUrgency {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DueSoon => "Due soon",
+            Self::Expired => "Expired",
+        }
+    }
+}
+
+/// How long before the collection deadline a pickup counts as due soon.
+pub const PICKUP_DUE_SOON: TimeDelta = TimeDelta::hours(24);
 
 /// A parcel record loaded from disk. The full JSON is retained in
 /// `raw` so that a merge-back preserves every field an extractor set,
@@ -607,6 +630,28 @@ impl Parcel {
             || last.pickup_available_through.is_some()
         {
             Some(last)
+        } else {
+            None
+        }
+    }
+
+    /// The deadline for collecting a parcel that is still waiting at a
+    /// pickup point.
+    pub fn pickup_deadline(&self) -> Option<DateTime<FixedOffset>> {
+        if self.effective_status().is_final() {
+            return None;
+        }
+        self.pickup()?.pickup_available_through
+    }
+
+    /// Whether the parcel needs collecting soon, or should have been
+    /// collected already.
+    pub fn pickup_urgency(&self, now: DateTime<Utc>) -> Option<PickupUrgency> {
+        let remaining = self.pickup_deadline()?.signed_duration_since(now);
+        if remaining < TimeDelta::zero() {
+            Some(PickupUrgency::Expired)
+        } else if remaining <= PICKUP_DUE_SOON {
+            Some(PickupUrgency::DueSoon)
         } else {
             None
         }
@@ -1256,6 +1301,65 @@ mod tests {
             "deliveryStatus": "OnItsWay"
         }));
         assert!(!parcel.is_overdue(day(2026, 8, 29)));
+    }
+
+    fn waiting_for_pickup(status: &str, through: &str) -> Parcel {
+        parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": status,
+            "history": [{
+                "deliveryStatus": "OutForDelivery",
+                "location": "Bruna Amsterdam CS",
+                "accessCode": "A7Q29",
+                "availableThrough": through,
+            }]
+        }))
+    }
+
+    #[test]
+    fn pickup_far_off_is_not_urgent() {
+        let parcel = waiting_for_pickup("OutForDelivery", "2026-08-11T22:00:00Z");
+        assert_eq!(parcel.pickup_urgency(at("2026-08-10T21:59:59Z")), None);
+    }
+
+    #[test]
+    fn pickup_within_a_day_is_due_soon() {
+        let parcel = waiting_for_pickup("OutForDelivery", "2026-08-11T22:00:00Z");
+        assert_eq!(
+            parcel.pickup_urgency(at("2026-08-10T22:00:00Z")),
+            Some(PickupUrgency::DueSoon)
+        );
+        assert_eq!(
+            parcel.pickup_urgency(at("2026-08-11T22:00:00Z")),
+            Some(PickupUrgency::DueSoon)
+        );
+    }
+
+    #[test]
+    fn pickup_past_the_deadline_is_expired() {
+        let parcel = waiting_for_pickup("OutForDelivery", "2026-08-11T22:00:00Z");
+        assert_eq!(
+            parcel.pickup_urgency(at("2026-08-11T22:00:01Z")),
+            Some(PickupUrgency::Expired)
+        );
+    }
+
+    #[test]
+    fn a_collected_parcel_has_no_pickup_deadline() {
+        let parcel = waiting_for_pickup("Delivered", "2026-08-11T22:00:00Z");
+        assert_eq!(parcel.pickup_deadline(), None);
+        assert_eq!(parcel.pickup_urgency(at("2026-08-12T00:00:00Z")), None);
+    }
+
+    #[test]
+    fn pickup_without_a_deadline_is_not_urgent() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery",
+            "history": [{"deliveryStatus": "OutForDelivery", "accessCode": "A7Q29"}]
+        }));
+        assert_eq!(parcel.pickup_deadline(), None);
+        assert_eq!(parcel.pickup_urgency(at("2026-08-12T00:00:00Z")), None);
     }
 
     #[test]

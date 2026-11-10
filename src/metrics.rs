@@ -9,9 +9,16 @@ use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 
 use crate::call_stats::{CallStats, SourceKind};
-use crate::parcel::{DeliveryStatus, Parcel};
+use crate::parcel::{DeliveryStatus, Parcel, PickupUrgency};
 
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+fn count_pickups(parcels: &[Parcel], now: DateTime<Utc>, urgency: PickupUrgency) -> usize {
+    parcels
+        .iter()
+        .filter(|p| p.pickup_urgency(now) == Some(urgency))
+        .count()
+}
 
 pub fn render(
     parcels: &[Parcel],
@@ -49,6 +56,16 @@ pub fn render(
             "doorstep_parcels_overdue",
             "Parcels past their expected arrival date.",
             parcels.iter().filter(|p| p.is_overdue(today)).count(),
+        ),
+        (
+            "doorstep_parcels_pickup_due_soon",
+            "Parcels at a pickup point due to be collected within a day.",
+            count_pickups(parcels, now, PickupUrgency::DueSoon),
+        ),
+        (
+            "doorstep_parcels_pickup_expired",
+            "Parcels at a pickup point past their collection deadline.",
+            count_pickups(parcels, now, PickupUrgency::Expired),
         ),
         (
             "doorstep_parcels_stale",
@@ -231,6 +248,12 @@ doorstep_parcels_in_flight 1
 # HELP doorstep_parcels_overdue Parcels past their expected arrival date.
 # TYPE doorstep_parcels_overdue gauge
 doorstep_parcels_overdue 1
+# HELP doorstep_parcels_pickup_due_soon Parcels at a pickup point due to be collected within a day.
+# TYPE doorstep_parcels_pickup_due_soon gauge
+doorstep_parcels_pickup_due_soon 0
+# HELP doorstep_parcels_pickup_expired Parcels at a pickup point past their collection deadline.
+# TYPE doorstep_parcels_pickup_expired gauge
+doorstep_parcels_pickup_expired 0
 # HELP doorstep_parcels_stale Parcels with no news for longer than stale_after_days.
 # TYPE doorstep_parcels_stale gauge
 doorstep_parcels_stale 1
@@ -280,8 +303,37 @@ doorstep_poll_last_round_duration_seconds 2.25
                 "doorstep_parcels{status=\"Unknown\"} 0",
                 "doorstep_parcels_in_flight 0",
                 "doorstep_parcels_overdue 0",
+                "doorstep_parcels_pickup_due_soon 0",
+                "doorstep_parcels_pickup_expired 0",
                 "doorstep_parcels_stale 0",
                 "doorstep_poll_rounds_total 0",
+            ]
+        );
+    }
+
+    #[test]
+    fn counts_pickups_due_soon_and_expired() {
+        let at_locker = |tracking: &str, through: &str| {
+            parcel(json!({
+                "trackingNumber": tracking,
+                "deliveryStatus": "OutForDelivery",
+                "history": [{"deliveryStatus": "OutForDelivery", "availableThrough": through}]
+            }))
+        };
+        let parcels = vec![
+            at_locker("SOON1", "2026-09-03T20:00:00Z"),
+            at_locker("SOON2", "2026-09-04T09:00:00Z"),
+            at_locker("LATER", "2026-09-06T12:00:00Z"),
+            at_locker("GONE", "2026-09-02T12:00:00Z"),
+        ];
+        let out = render(&parcels, ts("2026-09-03T12:00:00Z"), Tz::UTC, 365, &CallStats::new());
+        assert_eq!(
+            out.lines()
+                .filter(|l| l.starts_with("doorstep_parcels_pickup"))
+                .collect::<Vec<_>>(),
+            vec![
+                "doorstep_parcels_pickup_due_soon 2",
+                "doorstep_parcels_pickup_expired 1",
             ]
         );
     }
