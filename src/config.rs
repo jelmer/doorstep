@@ -248,6 +248,11 @@ pub struct MapConfig {
     /// `$XDG_STATE_HOME/doorstep/geocode.json`.
     #[serde(default)]
     pub cache_file: Option<PathBuf>,
+    /// Place out-for-delivery parcels without a usable scan location
+    /// in their delivery postcode's district. Off by default, since it
+    /// sends part of your address to the geocoder.
+    #[serde(default)]
+    pub delivery_areas: bool,
 }
 
 impl Default for MapConfig {
@@ -256,6 +261,7 @@ impl Default for MapConfig {
             enabled: false,
             nominatim_url: default_nominatim_url(),
             cache_file: None,
+            delivery_areas: false,
         }
     }
 }
@@ -610,6 +616,7 @@ mod tests {
         let map = config.unwrap().map;
         assert!(!map.enabled);
         assert_eq!(map.nominatim_url, "https://nominatim.openstreetmap.org/");
+        assert!(!map.delivery_areas);
     }
 
     #[test]
@@ -621,10 +628,12 @@ mod tests {
             enabled = true
             nominatim_url = "https://geo.example.org/"
             cache_file = "/var/lib/doorstep/geocode.json"
+            delivery_areas = true
             "#,
         );
         let map = config.unwrap().map;
         assert!(map.enabled);
+        assert!(map.delivery_areas);
         assert_eq!(map.nominatim_url, "https://geo.example.org/");
         assert_eq!(
             map.cache_file(),

@@ -239,6 +239,9 @@ impl Shipment {
             location: current
                 .and_then(|e| e.location.as_ref())
                 .and_then(|l| l.city.clone().or_else(|| l.display_name.clone())),
+            // TODO: PostNord gives an ISO alpha-3 `countryCode`; map it
+            // to alpha-2 for the geocoder.
+            country: None,
             expected_arrival,
             delivered_at,
             source: "postnord".to_string(),
@@ -394,6 +397,7 @@ mod tests {
                 ),
                 // From the delivery scan, not the later notification.
                 location: Some("Herning".to_string()),
+                country: None,
                 expected_arrival: None,
                 delivered_at: DateTime::parse_from_rfc3339("2023-03-08T10:38:33+01:00").ok(),
                 source: "postnord".to_string(),

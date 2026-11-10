@@ -31,6 +31,7 @@ impl Carrier for Fixed {
             status: self.status,
             description: Some("carrier says so".into()),
             location: Some("Cambridge".into()),
+            country: None,
             expected_arrival: None,
             delivered_at: None,
             source: self.id.to_string(),

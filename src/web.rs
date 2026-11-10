@@ -25,7 +25,7 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::carriers::{CARRIERS, CarrierInfo, PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
-use crate::geocode::{Geocoder, Lookup};
+use crate::geocode::Geocoder;
 use crate::parcel::{DeliveryStatus, ExpectedArrival, Item, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
 use crate::receipts::Receipts;
@@ -1494,6 +1494,9 @@ struct MapMarker {
     lat: f64,
     lon: f64,
     location: String,
+    /// Placed in the delivery postcode's district rather than where
+    /// the parcel was scanned.
+    approximate: bool,
     parcels: Vec<MapParcel>,
 }
 
@@ -1536,19 +1539,24 @@ fn render_map(state: &AppState, geocoder: &Geocoder, parcels: &[Parcel]) -> Stri
     for parcel in parcels {
         let detail = state.url(&format!("/parcel/{}", parcel.tracking_number));
         let label = list_title(parcel).0;
-        let location = parcel.last_location();
-        let why = match location.map(|l| (l, geocoder.cached(l))) {
-            None => "No location reported",
-            Some((_, Lookup::Unresolved)) => "Not looked up yet",
-            Some((_, Lookup::NotFound)) => "Location not recognised",
-            Some((location, Lookup::Found(coords))) => {
+        let why = match geocoder.position(parcel) {
+            Err(why) => why,
+            Ok((place, coords)) => {
                 let entry = MapParcel { label, url: detail };
-                match markers.iter_mut().find(|m| m.location == location) {
+                let approximate = place.is_approximate();
+                // The same name in two countries is two markers.
+                match markers.iter_mut().find(|m| {
+                    m.location == place.label()
+                        && m.approximate == approximate
+                        && m.lat == coords.lat
+                        && m.lon == coords.lon
+                }) {
                     Some(marker) => marker.parcels.push(entry),
                     None => markers.push(MapMarker {
                         lat: coords.lat,
                         lon: coords.lon,
-                        location: location.to_string(),
+                        location: place.label().to_string(),
+                        approximate,
                         parcels: vec![entry],
                     }),
                 }
@@ -1560,7 +1568,12 @@ fn render_map(state: &AppState, geocoder: &Geocoder, parcels: &[Parcel]) -> Stri
             escape(&detail),
             escape(&label),
             escape(parcel.carrier_label()),
-            escape(location.unwrap_or("-")),
+            escape(
+                parcel
+                    .last_located_event()
+                    .and_then(|e| e.location.as_deref())
+                    .unwrap_or("-")
+            ),
             why,
         ));
     }
@@ -1569,9 +1582,15 @@ fn render_map(state: &AppState, geocoder: &Geocoder, parcels: &[Parcel]) -> Stri
     let data = serde_json::to_string(&markers)
         .expect("map markers serialise")
         .replace('<', "\\u003c");
+    let approximate_note = if markers.iter().any(|m| m.approximate) {
+        " Dashed circles are parcels out for delivery placed by their delivery \
+         postcode district, not where they are."
+    } else {
+        ""
+    };
     let mut body = format!(
         "<p><a href=\"{}\">&larr; All parcels</a></p>\n<h1>Map</h1>\n\
-         <p class=\"meta\">Parcels in transit, where they were last scanned.</p>\n\
+         <p class=\"meta\">Parcels in transit, where they were last scanned.{approximate_note}</p>\n\
          <link rel=\"stylesheet\" href=\"{LEAFLET_CSS}\" integrity=\"{LEAFLET_CSS_SRI}\" \
          crossorigin=\"\">\n\
          <div id=\"map\"></div>\n\
@@ -1610,7 +1629,9 @@ const MAP_SCRIPT: &str = "<script>\n\
   markers.forEach(function (m) {\n\
     var popup = document.createElement('div');\n\
     var heading = document.createElement('strong');\n\
-    heading.textContent = m.location;\n\
+    heading.textContent = m.approximate\n\
+      ? 'Somewhere around ' + m.location + ' (approximate)'\n\
+      : m.location;\n\
     popup.appendChild(heading);\n\
     m.parcels.forEach(function (p) {\n\
       var link = document.createElement('a');\n\
@@ -1619,7 +1640,10 @@ const MAP_SCRIPT: &str = "<script>\n\
       popup.appendChild(document.createElement('br'));\n\
       popup.appendChild(link);\n\
     });\n\
-    L.marker([m.lat, m.lon]).addTo(map).bindPopup(popup);\n\
+    var marker = m.approximate\n\
+      ? L.circleMarker([m.lat, m.lon], {radius: 18, color: '#777', dashArray: '4 4', fillOpacity: 0.15})\n\
+      : L.marker([m.lat, m.lon]);\n\
+    marker.addTo(map).bindPopup(popup);\n\
     points.push([m.lat, m.lon]);\n\
   });\n\
   if (points.length) {\n\
@@ -2250,6 +2274,7 @@ fn mark_delivered(store: &Store, parcel: &Parcel, now: DateTime<FixedOffset>) ->
         status: DeliveryStatus::Delivered,
         description: None,
         location: None,
+        country: None,
         expected_arrival: None,
         delivered_at: Some(now),
         source: "manual".into(),
@@ -3880,7 +3905,7 @@ mod tests {
             json!({
                 "Bonn": {"lat": 50.7, "lon": 7.1},
                 "Berlin": {"lat": 52.5, "lon": 13.4},
-                "Stafford DO": null
+                "Stafford DO": {"not_found_at": Utc::now().to_rfc3339()}
             }),
         );
 
@@ -3892,7 +3917,7 @@ mod tests {
         assert!(
             html.contains(
                 "<script type=\"application/json\" id=\"map-data\">\
-                 [{\"lat\":50.7,\"lon\":7.1,\"location\":\"Bonn\",\"parcels\":[\
+                 [{\"lat\":50.7,\"lon\":7.1,\"location\":\"Bonn\",\"approximate\":false,\"parcels\":[\
                  {\"label\":\"Book\",\"url\":\"/ds/parcel/A1\"},\
                  {\"label\":\"\\u003c/script>\",\"url\":\"/ds/parcel/A2\"}]}]</script>"
             ),
@@ -3912,6 +3937,111 @@ mod tests {
             "{html}"
         );
         assert!(!html.contains("Berlin"), "{html}");
+        assert!(
+            html.contains(
+                "<p class=\"meta\">Parcels in transit, where they were last scanned.</p>"
+            ),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn map_keeps_places_of_the_same_name_in_different_countries_apart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parcels = tmp.path().join("parcels");
+        std::fs::create_dir(&parcels).unwrap();
+        for (tracking, country) in [("A1", "GB"), ("A2", "US")] {
+            write_parcel(
+                &parcels,
+                tracking,
+                json!({
+                    "trackingNumber": tracking,
+                    "deliveryStatus": "OnItsWay",
+                    "description": tracking,
+                    "receivedAt": "2026-08-29T09:00:00Z",
+                    "history": [{"deliveryStatus": "OnItsWay", "location": "Cambridge",
+                                 "addressCountry": country}]
+                }),
+            );
+        }
+        let state = map_state(
+            tmp.path(),
+            json!({
+                "gb|Cambridge": {"lat": 52.2, "lon": 0.12},
+                "us|Cambridge": {"lat": 42.37, "lon": -71.11}
+            }),
+        );
+
+        let mut rows: Vec<Parcel> = state.store.load_all().unwrap();
+        rows.sort_by(|a, b| a.tracking_number.as_str().cmp(b.tracking_number.as_str()));
+        let (current, _) = partition(rows, 90, 365, Utc::now());
+        let html = render_map(&state, state.geocoder.as_deref().unwrap(), &current);
+
+        assert!(
+            html.contains(
+                "id=\"map-data\">[\
+                 {\"lat\":52.2,\"lon\":0.12,\"location\":\"Cambridge\",\"approximate\":false,\"parcels\":[\
+                 {\"label\":\"A1\",\"url\":\"/ds/parcel/A1\"}]},\
+                 {\"lat\":42.37,\"lon\":-71.11,\"location\":\"Cambridge\",\"approximate\":false,\"parcels\":[\
+                 {\"label\":\"A2\",\"url\":\"/ds/parcel/A2\"}]}]</script>"
+            ),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn map_marks_delivery_area_placements_as_approximate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parcels = tmp.path().join("parcels");
+        std::fs::create_dir(&parcels).unwrap();
+        write_parcel(
+            &parcels,
+            "A1",
+            json!({
+                "trackingNumber": "A1",
+                "deliveryStatus": "OutForDelivery",
+                "description": "Book",
+                "deliveryPostalCode": "EC1A 1BB",
+                "receivedAt": "2026-08-29T09:00:00Z",
+                "history": [{"deliveryStatus": "OutForDelivery"}]
+            }),
+        );
+        let cache_path = tmp.path().join("geocode.json");
+        std::fs::write(
+            &cache_path,
+            r#"{"postcode|EC1A": {"lat": 51.54, "lon": -0.2}}"#,
+        )
+        .unwrap();
+        let geocoder = Geocoder::new(&url::Url::parse("http://127.0.0.1:9/").unwrap(), cache_path)
+            .unwrap()
+            .with_delivery_areas(None);
+        let state = AppState {
+            base_path: "/ds".into(),
+            geocoder: Some(Arc::new(geocoder)),
+            ..test_state(&parcels)
+        };
+
+        let rows: Vec<Parcel> = state.store.load_all().unwrap();
+        let (current, _) = partition(rows, 90, 365, Utc::now());
+        let html = render_map(&state, state.geocoder.as_deref().unwrap(), &current);
+
+        assert!(
+            html.contains(
+                "id=\"map-data\">[\
+                 {\"lat\":51.54,\"lon\":-0.2,\"location\":\"EC1A\",\"approximate\":true,\
+                 \"parcels\":[{\"label\":\"Book\",\"url\":\"/ds/parcel/A1\"}]}]</script>"
+            ),
+            "{html}"
+        );
+        assert!(!html.contains("Not on the map"), "{html}");
+        assert!(
+            html.contains(
+                "<p class=\"meta\">Parcels in transit, where they were last scanned. \
+                 Dashed circles are parcels out for delivery placed by their delivery \
+                 postcode district, not where they are.</p>"
+            ),
+            "{html}"
+        );
     }
 
     #[tokio::test]
@@ -4944,6 +5074,7 @@ mod tests {
             status: crate::parcel::DeliveryStatus::Delivered,
             description: Some("Delivered".into()),
             location: Some("Doorstep".into()),
+            country: None,
             expected_arrival: None,
             delivered_at: None,
             source: "royal-mail".into(),
@@ -4980,6 +5111,7 @@ mod tests {
             status: crate::parcel::DeliveryStatus::OutForDelivery,
             description: None,
             location: None,
+            country: None,
             expected_arrival: None,
             delivered_at: None,
             source: "royal-mail".into(),
@@ -5064,6 +5196,7 @@ mod tests {
             status: crate::parcel::DeliveryStatus::Delivered,
             description: Some("Delivered".into()),
             location: None,
+            country: None,
             expected_arrival: None,
             delivered_at: None,
             source: "royal-mail".into(),

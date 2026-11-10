@@ -29,7 +29,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{Carrier, build_client, from_local_time, truncate};
+use super::{Carrier, build_client, country_code, from_local_time, truncate};
 use crate::parcel::{DeliveryStatus, StatusUpdate};
 
 const API_BASE: &str = "https://gls-group.com/app/service/open/rest/DE/de";
@@ -309,6 +309,12 @@ impl Entry {
             .or_else(|| self.progress.as_ref().and_then(|p| p.status_text.clone()))
             .map(|s| strip_markup(&s));
         let location = latest.and_then(location_from);
+        // The location keeps its "City, CC" form for display; the code
+        // is repeated so the geocoder can restrict to that country.
+        let country = latest
+            .and_then(|h| h.address.as_ref())
+            .and_then(|a| country_code(a.country_code.as_deref()))
+            .filter(|_| location.is_some());
         let (expected_arrival, _) = self
             .arrival
             .as_ref()
@@ -325,6 +331,7 @@ impl Entry {
             status,
             description,
             location,
+            country,
             expected_arrival: if status == DeliveryStatus::Delivered {
                 None
             } else {
@@ -624,6 +631,7 @@ mod tests {
             chrono::NaiveDate::from_ymd_opt(2026, 10, 6)
         );
         assert_eq!(update.location.as_deref(), Some("Neuenstein, DE"));
+        assert_eq!(update.country.as_deref(), Some("DE"));
     }
 
     #[test]

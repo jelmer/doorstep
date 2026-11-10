@@ -71,16 +71,21 @@ stale_after_days = 30
 
 # A map of parcels in transit at /map, placed where each was last
 # scanned. Off by default: carriers report locations as free text, so
-# turning this on sends those strings (depot and town names, not your
-# address) to a Nominatim geocoder. After each polling round, new
-# location strings are looked up at most once a second and the answers,
-# including "not found", are cached in cache_file so each is only ever
-# asked about once. The page itself loads Leaflet from unpkg.com and map
+# turning this on sends those strings (depot and town names, plus the
+# country code when the carrier gives one; not your address) to a
+# Nominatim geocoder. After each polling round, new
+# location strings are looked up at most once a second and the answers
+# are cached in cache_file: matches for good, "not found" for 30 days. The page itself loads Leaflet from unpkg.com and map
 # tiles from tile.openstreetmap.org in the browser.
 # [map]
 # enabled = true
 # nominatim_url = "https://nominatim.openstreetmap.org/"
 # cache_file = "/var/lib/doorstep/geocode.json"  # default: $XDG_STATE_HOME/doorstep/geocode.json
+# Show out-for-delivery parcels without a usable location as an
+# approximate circle in the district of their UK delivery postcode
+# ("EC1A" for "EC1A 1BB"; [user] postcode when the record has none).
+# Sends that district, part of your address, to the geocoder.
+# delivery_areas = true
 
 # Carrier credentials. Each section is optional: a carrier without one
 # is never polled, and its parcels keep the status their emails gave

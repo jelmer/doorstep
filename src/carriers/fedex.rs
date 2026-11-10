@@ -17,7 +17,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
-use super::{Carrier, build_client, truncate};
+use super::{Carrier, build_client, country_code, truncate};
 use crate::config::{FedexConfig, read_secret};
 use crate::parcel::{DeliveryStatus, StatusUpdate};
 
@@ -235,6 +235,8 @@ struct ScanEvent {
 #[derive(Deserialize)]
 struct ScanLocation {
     city: Option<String>,
+    #[serde(rename = "countryCode")]
+    country_code: Option<String>,
 }
 
 /// `window` comes back as `{}` for delivered packages, so both bounds
@@ -267,15 +269,16 @@ impl From<TrackResult> for StatusUpdate {
                 .and_then(parse_timestamp)
         };
 
+        let scan_location = result
+            .scan_events
+            .first()
+            .and_then(|e| e.scan_location.as_ref());
         StatusUpdate {
             status,
             description: detail
                 .and_then(|d| d.description.clone().or_else(|| d.status_by_locale.clone())),
-            location: result
-                .scan_events
-                .first()
-                .and_then(|e| e.scan_location.as_ref())
-                .and_then(|l| l.city.clone()),
+            location: scan_location.and_then(|l| l.city.clone()),
+            country: scan_location.and_then(|l| country_code(l.country_code.as_deref())),
             expected_arrival: dated("ESTIMATED_DELIVERY")
                 .map(|dt| dt.date_naive())
                 .or_else(|| {
@@ -360,12 +363,13 @@ mod tests {
                     "statusByLocale":"Delivered","description":"Delivered"},
                   "dateAndTimes":[{"type":"ACTUAL_DELIVERY","dateTime":"2023-06-27T11:34:00+00:00"}],
                   "scanEvents":[{"date":"2023-06-27T11:34:00+00:00","eventType":"DL",
-                    "scanLocation":{"city":"OAKLAND","stateOrProvinceCode":"CA"}}],
+                    "scanLocation":{"city":"OAKLAND","stateOrProvinceCode":"CA","countryCode":"US"}}],
                   "estimatedDeliveryTimeWindow":{"window":{}}}]}]}}"#,
         )
         .unwrap();
         assert_eq!(update.status, DeliveryStatus::Delivered);
         assert_eq!(update.location.as_deref(), Some("OAKLAND"));
+        assert_eq!(update.country.as_deref(), Some("US"));
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
             "2023-06-27T11:34:00+00:00"

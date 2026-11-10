@@ -13,7 +13,7 @@ use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 
 use super::oauth::TokenCache;
-use super::{Carrier, build_client, truncate};
+use super::{Carrier, build_client, country_code, truncate};
 use crate::config::{UpsConfig, read_secret};
 use crate::parcel::{DeliveryStatus, StatusUpdate};
 
@@ -157,6 +157,8 @@ struct Location {
 #[derive(Deserialize)]
 struct Address {
     city: Option<String>,
+    #[serde(rename = "countryCode")]
+    country_code: Option<String>,
 }
 
 impl From<Package> for StatusUpdate {
@@ -198,6 +200,11 @@ impl From<Package> for StatusUpdate {
             date.and_time(time).and_utc().fixed_offset()
         });
 
+        let address = package
+            .activity
+            .first()
+            .and_then(|a| a.location.as_ref())
+            .and_then(|l| l.address.as_ref());
         StatusUpdate {
             status,
             description: status_obj.and_then(|s| {
@@ -205,12 +212,8 @@ impl From<Package> for StatusUpdate {
                     .clone()
                     .or_else(|| s.simplified_text_description.clone())
             }),
-            location: package
-                .activity
-                .first()
-                .and_then(|a| a.location.as_ref())
-                .and_then(|l| l.address.as_ref())
-                .and_then(|a| a.city.clone()),
+            location: address.and_then(|a| a.city.clone()),
+            country: address.and_then(|a| country_code(a.country_code.as_deref())),
             expected_arrival: dated("RDD").or_else(|| dated("SDD")),
             delivered_at,
             source: "ups".to_string(),
@@ -313,10 +316,11 @@ mod tests {
                    "description":"Delivered","simplifiedTextDescription":"Delivered"},
                  "deliveryDate":[{"type":"SDD","date":"20210210"},{"type":"DEL","date":"20210211"}],
                  "activity":[{"date":"20210211","time":"071356",
-                   "location":{"address":{"city":"Wayne","stateProvince":"NJ"}}}]}]}]}}"#,
+                   "location":{"address":{"city":"Wayne","stateProvince":"NJ","countryCode":"US"}}}]}]}]}}"#,
         );
         assert_eq!(update.status, DeliveryStatus::Delivered);
         assert_eq!(update.location.as_deref(), Some("Wayne"));
+        assert_eq!(update.country.as_deref(), Some("US"));
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
             "2021-02-11T07:13:56+00:00"

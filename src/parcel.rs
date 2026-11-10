@@ -331,6 +331,9 @@ pub struct TrackingEvent {
     pub status: Option<String>,
     pub description: Option<String>,
     pub location: Option<String>,
+    /// ISO 3166-1 alpha-2 code of the country `location` is in, from
+    /// the entry's `addressCountry`.
+    pub country: Option<String>,
     /// Which source reported it: `"mail"` for a mailsift-filed entry,
     /// or the carrier id for one we polled.
     pub source: Option<String>,
@@ -586,14 +589,13 @@ impl Parcel {
             .unwrap_or(self.tracking_number.as_str())
     }
 
-    /// Where the parcel was last seen, from the most recent history
-    /// entry that names a place.
-    pub fn last_location(&self) -> Option<&str> {
+    /// The most recent history entry that names a place, for where
+    /// the parcel was last seen.
+    pub fn last_located_event(&self) -> Option<&TrackingEvent> {
         self.events
             .iter()
             .rev()
-            .filter_map(|e| e.location.as_deref())
-            .find(|l| !l.trim().is_empty())
+            .find(|e| e.location.as_deref().is_some_and(|l| !l.trim().is_empty()))
     }
 
     /// The latest event's pickup info, when any. Wraps a lookup that
@@ -675,6 +677,8 @@ pub struct StatusUpdate {
     pub status: DeliveryStatus,
     pub description: Option<String>,
     pub location: Option<String>,
+    /// ISO 3166-1 alpha-2 code of the country `location` is in.
+    pub country: Option<String>,
     pub expected_arrival: Option<NaiveDate>,
     pub delivered_at: Option<DateTime<FixedOffset>>,
     /// Carrier id that produced this update, recorded on the history
@@ -804,6 +808,9 @@ pub fn apply_update(parcel: &Parcel, update: &StatusUpdate, now: DateTime<FixedO
     if let Some(loc) = &update.location {
         entry.insert("location".into(), Value::String(loc.clone()));
     }
+    if let Some(country) = &update.country {
+        entry.insert("addressCountry".into(), Value::String(country.clone()));
+    }
     // Pickup-point info sits on the history entry (per DeliveryEvent
     // in pending.schema.org), not the top level: the parcel isn't
     // permanently at a locker -- it's transiently *observed* there.
@@ -844,6 +851,7 @@ fn parse_event(value: &Value) -> TrackingEvent {
             status: value.as_str().map(str::to_string),
             description: None,
             location: None,
+            country: None,
             source: None,
             pickup_code: None,
             pickup_available_from: None,
@@ -864,6 +872,7 @@ fn parse_event(value: &Value) -> TrackingEvent {
         status: str_field(obj, "deliveryStatus"),
         description: str_field(obj, "description"),
         location: str_field(obj, "location"),
+        country: str_field(obj, "addressCountry"),
         // History entries mailsift wrote carry no `source`; they all
         // came from email.
         source: str_field(obj, "source").or_else(|| Some("mail".to_string())),
@@ -1507,7 +1516,7 @@ mod tests {
     }
 
     #[test]
-    fn last_location_is_the_newest_entry_naming_a_place() {
+    fn last_located_event_is_the_newest_entry_naming_a_place() {
         let parcel = parcel_from(json!({
             "trackingNumber": "X",
             "history": [
@@ -1517,9 +1526,11 @@ mod tests {
                 {"deliveryStatus": "OutForDelivery"}
             ]
         }));
-        assert_eq!(parcel.last_location(), Some("Cologne"));
+        let last = parcel.last_located_event().unwrap();
+        assert_eq!(last.location.as_deref(), Some("Cologne"));
+        assert_eq!(last.country, None);
         let bare = parcel_from(json!({"trackingNumber": "X"}));
-        assert_eq!(bare.last_location(), None);
+        assert!(bare.last_located_event().is_none());
     }
 
     #[test]
@@ -1534,6 +1545,7 @@ mod tests {
         let mut u = update(DeliveryStatus::OutForDelivery);
         u.description = Some("With your courier".into());
         u.location = Some("Cambridge".into());
+        u.country = Some("GB".into());
         let now = DateTime::parse_from_rfc3339("2026-08-04T07:30:00Z").unwrap();
 
         let merged = apply_update(&parcel, &u, now);
@@ -1550,7 +1562,13 @@ mod tests {
         assert_eq!(history[1]["deliveryStatus"], "OutForDelivery");
         assert_eq!(history[1]["description"], "With your courier");
         assert_eq!(history[1]["location"], "Cambridge");
+        assert_eq!(history[1]["addressCountry"], "GB");
         assert_eq!(history[1]["source"], "royal-mail");
+        let reloaded = parcel_from(merged);
+        assert_eq!(
+            reloaded.last_located_event().unwrap().country.as_deref(),
+            Some("GB")
+        );
     }
 
     #[test]

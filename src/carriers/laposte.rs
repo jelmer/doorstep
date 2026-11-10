@@ -120,6 +120,7 @@ impl Shipment {
             status,
             description: current.label,
             location: None,
+            country: None,
             // The estimate is a midnight timestamp in French time, so
             // its local date is the day meant.
             expected_arrival: self.estim_date.map(|dt| dt.date_naive()),
