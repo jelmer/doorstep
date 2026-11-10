@@ -2376,6 +2376,9 @@ pub struct SettingsFormFields {
     postnord_secret: String,
 
     #[serde(default)]
+    laposte_secret: String,
+
+    #[serde(default)]
     track17_secret: String,
 
     /// Set to the carrier's key (e.g. `"dhl"`) by the button the user
@@ -2418,6 +2421,7 @@ async fn settings_submit(
         fedex: field_to_update("fedex", remove, &form.fedex_client_id, &form.fedex_secret),
         usps: field_to_update("usps", remove, &form.usps_client_id, &form.usps_secret),
         postnord: field_to_update("postnord", remove, "", &form.postnord_secret),
+        laposte: field_to_update("laposte", remove, "", &form.laposte_secret),
         track17: field_to_update("track17", remove, "", &form.track17_secret),
     };
 
@@ -2512,6 +2516,7 @@ fn render_settings(state: &AppState, snap: &Snapshot, error: Option<&str>) -> St
         ("fedex", "fedex", &snap.fedex),
         ("usps", "usps", &snap.usps),
         ("postnord", "postnord", &snap.postnord),
+        ("laposte", "laposte", &snap.laposte),
     ] {
         body.push_str(&carrier_credentialed(key, carrier_id, state));
     }
@@ -5820,6 +5825,7 @@ mod tests {
         let body = body_string(response).await;
         assert!(body.contains("<h1>Settings</h1>"), "{body}");
         assert!(body.contains("DHL"), "{body}");
+        assert!(body.contains("name=\"laposte_secret\""), "{body}");
         // No secrets are on file, so DHL is marked not configured.
         assert!(body.contains("(not configured)"), "{body}");
         // And the credentials hint asks for a secret to enable it.
@@ -5834,7 +5840,7 @@ mod tests {
         // time a portal moves, so just check every fieldset carries a
         // Credentials link.
         let credential_links = body.matches("Credentials: <a href=").count();
-        assert_eq!(credential_links, 6, "{body}");
+        assert_eq!(credential_links, 7, "{body}");
     }
 
     #[tokio::test]
@@ -5854,10 +5860,10 @@ mod tests {
         assert!(body.contains("autocomplete=\"off\">\n"), "{body}");
         // Firefox ignores autocomplete=off on password fields, so each
         // secret needs new-password to stay out of the password manager.
-        // Six credentialed carriers plus one aggregator (17track).
+        // Seven credentialed carriers plus one aggregator (17track).
         assert_eq!(
             body.matches("autocomplete=\"new-password\"").count(),
-            7,
+            8,
             "{body}"
         );
         // Client IDs sit next to a password field; without an opt-out

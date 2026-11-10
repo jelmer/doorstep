@@ -66,6 +66,7 @@ pub struct SettingsForm {
     pub fedex: CarrierUpdate,
     pub usps: CarrierUpdate,
     pub postnord: CarrierUpdate,
+    pub laposte: CarrierUpdate,
     pub track17: CarrierUpdate,
 }
 
@@ -138,6 +139,14 @@ pub fn apply(config: &Config, form: &SettingsForm) -> Result<Config> {
         &form.postnord,
         &secrets_dir,
         "postnord",
+        SecretField::ApiKeyFile,
+    )?;
+    apply_credentialed(
+        &mut doc,
+        "laposte",
+        &form.laposte,
+        &secrets_dir,
+        "laposte",
         SecretField::ApiKeyFile,
     )?;
     apply_credentialed(
@@ -350,6 +359,7 @@ pub fn snapshot(config: &Config) -> Snapshot {
                 .map(|c| (&c.client_id, &c.client_secret_file)),
         ),
         postnord: snapshot_key_only(config.postnord.as_ref().map(|c| &c.api_key_file)),
+        laposte: snapshot_key_only(config.laposte.as_ref().map(|c| &c.api_key_file)),
         track17: snapshot_key_only(config.track17.as_ref().map(|c| &c.api_key_file)),
         secrets_dir: config.secrets_dir(),
     }
@@ -363,6 +373,7 @@ pub struct Snapshot {
     pub fedex: CarrierState,
     pub usps: CarrierState,
     pub postnord: CarrierState,
+    pub laposte: CarrierState,
     pub track17: CarrierState,
     pub secrets_dir: Option<PathBuf>,
 }
@@ -511,6 +522,36 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn saving_a_laposte_api_key_writes_the_file_and_adds_the_section() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = tmp.path().join("secrets");
+        let config = config_from(
+            tmp.path(),
+            &format!(
+                "parcels_dir = \"PARCELS_DIR\"\nsecrets_dir = \"{}\"\n",
+                secrets.display()
+            ),
+        );
+
+        let form = SettingsForm {
+            laposte: CarrierUpdate {
+                secret: "okapi-key".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let updated = apply(&config, &form).unwrap();
+
+        let laposte = updated.laposte.as_ref().unwrap();
+        assert_eq!(laposte.api_key_file, secrets.join("laposte.secret"));
+        assert_eq!(
+            fs::read_to_string(&laposte.api_key_file).unwrap(),
+            "okapi-key\n"
+        );
+        assert!(snapshot(&updated).laposte.secret_present);
     }
 
     #[test]

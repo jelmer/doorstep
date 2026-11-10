@@ -110,6 +110,7 @@ tiles from tile.openstreetmap.org in your browser.
 | USPS | Tracking API v3 | Business Customer Gateway account |
 | Royal Mail | Tracking API V2 | Contract, via an account manager |
 | PostNord | Track and Trace API | Self-signup |
+| La Poste (Colissimo, Chronopost) | Suivi v2 API | Self-signup |
 | DPD UK | Consumer-site endpoint | None needed |
 | PostNL | Consumer-site endpoint | None needed |
 

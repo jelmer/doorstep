@@ -61,6 +61,9 @@ pub fn build_registry(config: &crate::config::Config) -> Result<Registry> {
     if let Some(cfg) = &config.postnord {
         registry.insert(Box::new(postnord::PostNord::new(cfg)?));
     }
+    if let Some(cfg) = &config.laposte {
+        registry.insert(Box::new(laposte::LaPoste::new(cfg)?));
+    }
     // DPD, GLS and PostNL need no credentials -- their consumer-site
     // endpoints answer unauthenticated. Register them unconditionally;
     // parcels for a carrier that isn't in the record are ignored, so
@@ -90,6 +93,7 @@ pub mod dhl;
 pub mod dpd;
 pub mod fedex;
 pub mod gls;
+pub mod laposte;
 pub mod oauth;
 pub mod postnl;
 pub mod postnord;
@@ -206,6 +210,14 @@ pub const CARRIERS: &[CarrierInfo] = &[
         },
     },
     CarrierInfo {
+        id: "laposte",
+        label: "La Poste",
+        method: PollMethod::DirectApi {
+            docs_url: "https://developer.laposte.fr/products/suivi/2",
+            client_id: false,
+        },
+    },
+    CarrierInfo {
         id: "dpd",
         label: "DPD",
         method: PollMethod::ConsumerEndpoint,
@@ -291,9 +303,11 @@ pub fn info_for(carrier_id: &str) -> Option<&'static CarrierInfo> {
 
 /// `hermes` is Evri's former name; extractors emit either. A bare
 /// `amazon` means the UK store, as it does in `tracking_url`.
+/// Colissimo is La Poste's parcel brand and tracked by the same API.
 fn canonical_id(carrier_id: &str) -> &str {
     match carrier_id {
         "hermes" => "evri",
+        "colissimo" => "laposte",
         "amazon" => "amazon-uk",
         other => other,
     }
@@ -470,6 +484,9 @@ mod tests {
             [postnord]
             api_key_file = "{s}"
 
+            [laposte]
+            api_key_file = "{s}"
+
             [track17]
             api_key_file = "{s}"
             "#,
@@ -550,6 +567,14 @@ mod tests {
     fn info_for_resolves_hermes_to_evri() {
         assert_eq!(info_for("hermes").unwrap().id, "evri");
         assert_eq!(info_for("moon-post"), None);
+    }
+
+    #[test]
+    fn colissimo_resolves_to_laposte() {
+        assert_eq!(info_for("colissimo").unwrap().id, "laposte");
+        let mut registry = Registry::new();
+        registry.insert(Box::new(Stub("laposte")));
+        assert_eq!(registry.get("colissimo").unwrap().id(), "laposte");
     }
 
     #[test]

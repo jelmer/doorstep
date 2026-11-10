@@ -152,6 +152,7 @@ pub struct Config {
     pub usps: Option<UspsConfig>,
     #[serde(default)]
     pub postnord: Option<PostNordConfig>,
+    pub laposte: Option<LaPosteConfig>,
     #[serde(default)]
     pub track17: Option<Track17Config>,
 
@@ -265,6 +266,14 @@ pub struct UspsConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PostNordConfig {
+    pub api_key_file: PathBuf,
+}
+
+/// La Poste Suivi v2, covering Colissimo and Chronopost. Self-signup
+/// key.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaPosteConfig {
     pub api_key_file: PathBuf,
 }
 
@@ -486,6 +495,9 @@ mod tests {
             [postnord]
             api_key_file = "/etc/doorstep/postnord.key"
 
+            [laposte]
+            api_key_file = "/etc/doorstep/laposte.key"
+
             [track17]
             api_key_file = "/etc/doorstep/t17.key"
             "#,
@@ -507,6 +519,10 @@ mod tests {
         assert_eq!(
             config.postnord.unwrap().api_key_file,
             PathBuf::from("/etc/doorstep/postnord.key")
+        );
+        assert_eq!(
+            config.laposte.unwrap().api_key_file,
+            PathBuf::from("/etc/doorstep/laposte.key")
         );
         assert_eq!(
             config.track17.unwrap().api_key_file,
