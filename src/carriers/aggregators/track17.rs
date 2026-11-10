@@ -247,6 +247,7 @@ fn carrier_code(carrier_id: Option<&str>) -> Option<i64> {
         "yodel" => Some(100017),
         "gls" => Some(100005),
         "laposte" | "colissimo" => Some(6051),
+        "inpost" => Some(100462),
         _ => None,
     }
 }
@@ -382,6 +383,7 @@ mod tests {
             "gls",
             "laposte",
             "colissimo",
+            "inpost",
         ]
         .into_iter()
         .map(|id| (id, carrier_code(Some(id))))
@@ -404,6 +406,7 @@ mod tests {
                 ("gls", Some(100005)),
                 ("laposte", Some(6051)),
                 ("colissimo", Some(6051)),
+                ("inpost", Some(100462)),
             ]
         );
     }
