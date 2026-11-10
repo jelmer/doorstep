@@ -147,16 +147,7 @@ fn transit_days(parcel: &Parcel) -> Option<i64> {
 }
 
 fn order_by_status(by_status: &HashMap<DeliveryStatus, usize>) -> Vec<Bucket> {
-    const ORDER: &[DeliveryStatus] = &[
-        DeliveryStatus::Scheduled,
-        DeliveryStatus::OnItsWay,
-        DeliveryStatus::OutForDelivery,
-        DeliveryStatus::Delivered,
-        DeliveryStatus::Returned,
-        DeliveryStatus::Problem,
-        DeliveryStatus::Unknown,
-    ];
-    ORDER
+    DeliveryStatus::ALL
         .iter()
         .filter_map(|s| {
             by_status.get(s).map(|&count| Bucket {

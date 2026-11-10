@@ -160,6 +160,7 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(mark_delivered_form),
         )
         .route("/settings", get(settings_form).post(settings_submit))
+        .route("/metrics", get(metrics))
         .route("/api/parcels", get(api_parcels))
         .route("/api/stats", get(api_stats))
         .route(
@@ -1422,6 +1423,20 @@ async fn api_stats(State(state): State<AppState>) -> Response {
         Err(e) => return internal_error("loading parcels", e),
     };
     Json(Stats::compute(&parcels, Utc::now(), state.stale_after_days)).into_response()
+}
+
+async fn metrics(State(state): State<AppState>) -> Response {
+    let parcels = match state.store.load_all() {
+        Ok(parcels) => parcels,
+        Err(e) => return internal_error("loading parcels", e),
+    };
+    let body = crate::metrics::render(
+        &parcels,
+        Utc::now(),
+        state.stale_after_days,
+        &state.call_stats,
+    );
+    ([(header::CONTENT_TYPE, crate::metrics::CONTENT_TYPE)], body).into_response()
 }
 
 async fn stats_page(State(state): State<AppState>) -> Response {
@@ -2861,6 +2876,64 @@ mod tests {
         )
         .unwrap();
         tmp
+    }
+
+    #[tokio::test]
+    async fn metrics_reports_parcels_and_calls() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join("TQ123GB.json"),
+            serde_json::to_vec(&json!({
+                "trackingNumber": "TQ123GB",
+                "deliveryStatus": "OutForDelivery",
+                "receivedAt": (Utc::now() - Duration::days(1)).to_rfc3339()
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let state = test_state(tmp.path());
+        state.call_stats.record_success(
+            "royal-mail",
+            crate::call_stats::SourceKind::Carrier,
+            1,
+            Utc::now(),
+        );
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/plain; version=0.0.4; charset=utf-8"
+        );
+        let body = body_string(response).await;
+        let samples: Vec<&str> = body
+            .lines()
+            .filter(|l| l.starts_with("doorstep_parcels") || l.starts_with("doorstep_api_calls"))
+            .collect();
+        assert_eq!(
+            samples,
+            vec![
+                "doorstep_parcels{status=\"Scheduled\"} 0",
+                "doorstep_parcels{status=\"OnItsWay\"} 0",
+                "doorstep_parcels{status=\"OutForDelivery\"} 1",
+                "doorstep_parcels{status=\"Delivered\"} 0",
+                "doorstep_parcels{status=\"Returned\"} 0",
+                "doorstep_parcels{status=\"Problem\"} 0",
+                "doorstep_parcels{status=\"Unknown\"} 0",
+                "doorstep_parcels_in_flight 1",
+                "doorstep_parcels_overdue 0",
+                "doorstep_parcels_stale 0",
+                "doorstep_api_calls_total{source=\"royal-mail\",kind=\"carrier\",outcome=\"success\"} 1",
+                "doorstep_api_calls_total{source=\"royal-mail\",kind=\"carrier\",outcome=\"failure\"} 0",
+            ]
+        );
     }
 
     #[tokio::test]

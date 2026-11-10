@@ -139,6 +139,17 @@ pub enum DeliveryStatus {
 }
 
 impl DeliveryStatus {
+    /// Every status, in journey order.
+    pub const ALL: [Self; 7] = [
+        Self::Scheduled,
+        Self::OnItsWay,
+        Self::OutForDelivery,
+        Self::Delivered,
+        Self::Returned,
+        Self::Problem,
+        Self::Unknown,
+    ];
+
     /// Parse the free-form `deliveryStatus` string carriers and
     /// extractors use. Matching is case- and separator-insensitive so
     /// `OutForDelivery`, `out_for_delivery` and `Out for delivery` all
