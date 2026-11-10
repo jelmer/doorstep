@@ -220,6 +220,30 @@ status is still on the parcel's own page, along with a note saying why
 it is being discounted. Delivered parcels are never stale -- an old
 delivery is history, not uncertainty.
 
+## Delivery performance
+
+The statistics page reports two figures per carrier, counting only
+delivered parcels and leaving out groups with fewer than five
+measurable ones.
+
+On-time delivery compares the delivery date with the last day of the
+expected window. The expected date is whatever the record holds now,
+and carrier polls overwrite it, so this measures the final promise
+rather than the first. A parcel delivered before the window opened is
+counted as early as well as on time.
+
+Dispatch to delivery, also given per merchant, runs from the mail date
+of the earliest history entry saying the parcel is on its way (shipped,
+dispatched, in transit) to the delivery. Order confirmations and
+label-created notices come before the parcel moves, and polled entries
+only record when doorstep asked, so neither counts as dispatch.
+Merchant names are grouped as recorded, so spelling variants show up
+separately.
+
+Both compare calendar days. Delivery times are UTC while expected dates
+are local, so a delivery close to midnight may land on the neighbouring
+day.
+
 ## Endpoints
 
 | Method | Path | What |

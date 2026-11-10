@@ -152,7 +152,9 @@ impl AppState {
         crate::parcel::Item,
         crate::stats::Bucket,
         crate::stats::DeliveryTime,
+        crate::stats::DispatchToDelivery,
         crate::stats::MonthCount,
+        crate::stats::OnTime,
         crate::stats::Stats,
         ParcelList,
         ParcelSummary,
@@ -1682,6 +1684,32 @@ fn render_stats(
         );
     }
 
+    body.push_str("<h2>On-time delivery by carrier</h2>\n");
+    body.push_str(&format!(
+        "<p>Delivered parcels with an expected arrival, against the last \
+         date the carrier promised. Carriers with fewer than {} such \
+         parcels are left out.</p>\n",
+        crate::stats::MIN_SAMPLE
+    ));
+    body.push_str(&on_time_table(&stats.on_time_by_carrier));
+
+    body.push_str("<h2>Dispatch to delivery</h2>\n");
+    body.push_str(&format!(
+        "<p>Days from the first mail saying a parcel was on its way to its \
+         delivery. Groups with fewer than {} such parcels are left out.</p>\n",
+        crate::stats::MIN_SAMPLE
+    ));
+    body.push_str("<h3>By carrier</h3>\n");
+    body.push_str(&dispatch_table(
+        &stats.dispatch_to_delivery_by_carrier,
+        "Carrier",
+    ));
+    body.push_str("<h3>By merchant</h3>\n");
+    body.push_str(&dispatch_table(
+        &stats.dispatch_to_delivery_by_merchant,
+        "Merchant",
+    ));
+
     body.push_str("<h2>API calls since startup</h2>\n");
     body.push_str(&api_call_table(calls, now));
 
@@ -1778,6 +1806,53 @@ fn count_table(buckets: &[crate::stats::Bucket], label: &str) -> String {
             escape(&b.label),
             b.count,
             share,
+        ));
+    }
+    out.push_str("</tbody>\n</table>\n");
+    out
+}
+
+fn on_time_table(rows: &[crate::stats::OnTime]) -> String {
+    if rows.is_empty() {
+        return String::from("<p class=\"empty\">Nothing to show.</p>\n");
+    }
+    let mut out = String::from(
+        "<table>\n<thead><tr><th>Carrier</th><th>Parcels</th><th>On time</th>\
+         <th>Early</th><th>Late</th><th>Median days late</th></tr></thead>\n<tbody>\n",
+    );
+    for r in rows {
+        out.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{} ({}%)</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+            escape(&r.label),
+            r.sample,
+            r.on_time,
+            r.on_time_percent,
+            r.early,
+            r.late,
+            r.median_days_late
+                .map_or_else(|| "-".to_string(), |d| d.to_string()),
+        ));
+    }
+    out.push_str("</tbody>\n</table>\n");
+    out
+}
+
+fn dispatch_table(rows: &[crate::stats::DispatchToDelivery], label: &str) -> String {
+    if rows.is_empty() {
+        return String::from("<p class=\"empty\">Nothing to show.</p>\n");
+    }
+    let mut out = format!(
+        "<table>\n<thead><tr><th>{}</th><th>Parcels</th><th>Median days</th>\
+         <th>90th percentile</th></tr></thead>\n<tbody>\n",
+        escape(label)
+    );
+    for r in rows {
+        out.push_str(&format!(
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+            escape(&r.label),
+            r.sample,
+            r.median_days,
+            r.p90_days,
         ));
     }
     out.push_str("</tbody>\n</table>\n");
@@ -5709,6 +5784,47 @@ mod tests {
         assert_eq!(
             stats["by_merchant"],
             json!([{"label": "Amazon", "count": 1}, {"label": "Pimoroni", "count": 1}])
+        );
+    }
+
+    #[test]
+    fn on_time_table_shows_counts_and_a_dash_without_late_parcels() {
+        let rows = [crate::stats::OnTime {
+            label: "DPD & co".to_string(),
+            sample: 6,
+            on_time: 6,
+            early: 1,
+            late: 0,
+            on_time_percent: 100,
+            median_days_late: None,
+        }];
+        assert_eq!(
+            on_time_table(&rows),
+            "<table>\n<thead><tr><th>Carrier</th><th>Parcels</th><th>On time</th>\
+             <th>Early</th><th>Late</th><th>Median days late</th></tr></thead>\n<tbody>\n\
+             <tr><td>DPD &amp; co</td><td>6</td><td>6 (100%)</td><td>1</td><td>0</td><td>-</td></tr>\n\
+             </tbody>\n</table>\n"
+        );
+        assert_eq!(
+            on_time_table(&[]),
+            "<p class=\"empty\">Nothing to show.</p>\n"
+        );
+    }
+
+    #[test]
+    fn dispatch_table_shows_median_and_p90() {
+        let rows = [crate::stats::DispatchToDelivery {
+            label: "Amazon".to_string(),
+            sample: 5,
+            median_days: 2,
+            p90_days: 7,
+        }];
+        assert_eq!(
+            dispatch_table(&rows, "Merchant"),
+            "<table>\n<thead><tr><th>Merchant</th><th>Parcels</th><th>Median days</th>\
+             <th>90th percentile</th></tr></thead>\n<tbody>\n\
+             <tr><td>Amazon</td><td>5</td><td>2</td><td>7</td></tr>\n\
+             </tbody>\n</table>\n"
         );
     }
 
