@@ -323,9 +323,10 @@ impl Item {
 pub struct TrackingEvent {
     /// When the entry was recorded.
     pub seen_at: Option<DateTime<FixedOffset>>,
-    /// When the event actually happened, from the source mail's date.
-    /// mailsift processes a mailbox in whatever order it finds it, so
-    /// this -- not `seen_at` -- is what orders a parcel's history.
+    /// When the event actually happened: the source mail's date, or
+    /// the carrier's event time for a polled entry. mailsift processes
+    /// a mailbox in whatever order it finds it, so this -- not
+    /// `seen_at` -- is what orders a parcel's history.
     pub received_at: Option<DateTime<FixedOffset>>,
     pub status: Option<String>,
     pub description: Option<String>,
@@ -687,6 +688,10 @@ pub struct StatusUpdate {
     pub pickup_available_from: Option<DateTime<FixedOffset>>,
     /// Deadline before the parcel is returned to sender.
     pub pickup_available_through: Option<DateTime<FixedOffset>>,
+    /// When the carrier event this update reports happened. Recorded as
+    /// the history entry's `receivedAt`, the key mailsift uses for when
+    /// a mail's news happened.
+    pub event_time: Option<DateTime<FixedOffset>>,
 }
 
 impl StatusUpdate {
@@ -694,6 +699,16 @@ impl StatusUpdate {
     /// parcel. Polling every few minutes would otherwise append an
     /// identical history entry each time.
     pub fn is_novel(&self, parcel: &Parcel) -> bool {
+        // The same carrier event already recorded, typically one that
+        // lost to newer news and so left the top-level fields alone.
+        let already_recorded = self.event_time.is_some()
+            && parcel.events.iter().any(|e| {
+                e.received_at == self.event_time
+                    && e.status.as_deref().map(DeliveryStatus::parse) == Some(self.status)
+            });
+        if already_recorded {
+            return false;
+        }
         if self.status != DeliveryStatus::Unknown && self.status != parcel.status {
             return true;
         }
@@ -717,6 +732,18 @@ impl StatusUpdate {
             (None, _) => false,
         }
     }
+
+    /// Whether the update is at least as recent as anything the record
+    /// already knows, going by when each history entry's news happened.
+    /// The top-level `receivedAt` does not count: it is when the parcel
+    /// was first filed. An update without an event time always is.
+    fn is_latest(&self, parcel: &Parcel) -> bool {
+        let newest_known = parcel.events.iter().filter_map(|e| e.received_at).max();
+        match (self.event_time, newest_known) {
+            (Some(event), Some(newest)) => event >= newest,
+            _ => true,
+        }
+    }
 }
 
 /// Apply a carrier update to a parcel's JSON, returning the new
@@ -724,6 +751,10 @@ impl StatusUpdate {
 /// top-level fields and append one `history` entry. The original
 /// `receivedAt` is left alone -- it records when the parcel was first
 /// filed, not when it last moved.
+///
+/// The latest news wins: an update reporting a carrier event older than
+/// what the record already knows (say, a mail from after the carrier's
+/// last scan) is only appended to the history.
 ///
 /// Timestamps are written with the offset they carry: the carrier's
 /// for its times, and `now`'s for when we polled.
@@ -733,28 +764,33 @@ pub fn apply_update(parcel: &Parcel, update: &StatusUpdate, now: DateTime<FixedO
         _ => Map::new(),
     };
 
-    if update.status != DeliveryStatus::Unknown {
-        obj.insert(
-            "deliveryStatus".into(),
-            Value::String(update.status.as_str().into()),
-        );
-    }
-    if let Some(date) = update.expected_arrival {
-        obj.insert(
-            "expectedArrivalUntil".into(),
-            Value::String(date.format("%Y-%m-%d").to_string()),
-        );
-    }
-    if let Some(delivered) = update.delivered_at {
-        obj.insert(
-            "actualDeliveryTime".into(),
-            Value::String(delivered.to_rfc3339()),
-        );
+    if update.is_latest(parcel) {
+        if update.status != DeliveryStatus::Unknown {
+            obj.insert(
+                "deliveryStatus".into(),
+                Value::String(update.status.as_str().into()),
+            );
+        }
+        if let Some(date) = update.expected_arrival {
+            obj.insert(
+                "expectedArrivalUntil".into(),
+                Value::String(date.format("%Y-%m-%d").to_string()),
+            );
+        }
+        if let Some(delivered) = update.delivered_at {
+            obj.insert(
+                "actualDeliveryTime".into(),
+                Value::String(delivered.to_rfc3339()),
+            );
+        }
     }
     obj.insert("lastPolledAt".into(), Value::String(now.to_rfc3339()));
 
     let mut entry = Map::new();
     entry.insert("seen_at".into(), Value::String(now.to_rfc3339()));
+    if let Some(event_time) = update.event_time {
+        entry.insert("receivedAt".into(), Value::String(event_time.to_rfc3339()));
+    }
     entry.insert("source".into(), Value::String(update.source.clone()));
     if update.status != DeliveryStatus::Unknown {
         entry.insert(
@@ -1515,6 +1551,150 @@ mod tests {
         assert_eq!(history[1]["description"], "With your courier");
         assert_eq!(history[1]["location"], "Cambridge");
         assert_eq!(history[1]["source"], "royal-mail");
+    }
+
+    #[test]
+    fn lagging_poll_does_not_undo_a_newer_mail_status() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery",
+            "receivedAt": "2026-08-04T10:00:00Z",
+            "history": [
+                {"receivedAt": "2026-08-03T18:00:00Z", "deliveryStatus": "OnItsWay"},
+                {"receivedAt": "2026-08-04T10:00:00Z", "deliveryStatus": "OutForDelivery"}
+            ]
+        }));
+        // The carrier only knows about this morning's depot scan.
+        let u = StatusUpdate {
+            event_time: DateTime::parse_from_rfc3339("2026-08-04T07:00:00Z").ok(),
+            ..update(DeliveryStatus::OnItsWay)
+        };
+        assert!(u.is_novel(&parcel));
+        let now = DateTime::parse_from_rfc3339("2026-08-04T10:30:00Z").unwrap();
+
+        let merged = apply_update(&parcel, &u, now);
+        assert_eq!(merged["deliveryStatus"], "OutForDelivery");
+    }
+
+    #[test]
+    fn lagging_poll_is_recorded_once() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery",
+            "history": [
+                {"receivedAt": "2026-08-04T10:00:00Z", "deliveryStatus": "OutForDelivery"}
+            ]
+        }));
+        let u = StatusUpdate {
+            event_time: DateTime::parse_from_rfc3339("2026-08-04T07:00:00Z").ok(),
+            ..update(DeliveryStatus::OnItsWay)
+        };
+        let now = DateTime::parse_from_rfc3339("2026-08-04T10:30:00Z").unwrap();
+
+        let polled = parcel_from(apply_update(&parcel, &u, now));
+        assert!(!u.is_novel(&polled));
+    }
+
+    /// A record whose newest news is a 10:00 out-for-delivery mail.
+    fn out_for_delivery_by_mail() -> Parcel {
+        parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery",
+            "receivedAt": "2026-08-03T18:00:00Z",
+            "history": [
+                {"receivedAt": "2026-08-03T18:00:00Z", "deliveryStatus": "OnItsWay"},
+                {"receivedAt": "2026-08-04T10:00:00Z", "deliveryStatus": "OutForDelivery"}
+            ]
+        }))
+    }
+
+    fn update_at(status: DeliveryStatus, event_time: &str) -> StatusUpdate {
+        StatusUpdate {
+            event_time: Some(DateTime::parse_from_rfc3339(event_time).unwrap()),
+            ..update(status)
+        }
+    }
+
+    #[test]
+    fn a_newer_carrier_event_overlays() {
+        let parcel = out_for_delivery_by_mail();
+        let mut u = update_at(DeliveryStatus::Delivered, "2026-08-04T11:00:00Z");
+        u.delivered_at = u.event_time;
+        let now = DateTime::parse_from_rfc3339("2026-08-04T11:30:00Z").unwrap();
+
+        let merged = apply_update(&parcel, &u, now);
+        assert_eq!(merged["deliveryStatus"], "Delivered");
+        assert_eq!(merged["actualDeliveryTime"], "2026-08-04T11:00:00+00:00");
+        assert_eq!(merged["history"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_carrier_event_as_old_as_the_newest_news_overlays() {
+        let parcel = out_for_delivery_by_mail();
+        let u = update_at(DeliveryStatus::Problem, "2026-08-04T10:00:00Z");
+        let now = DateTime::parse_from_rfc3339("2026-08-04T10:30:00Z").unwrap();
+
+        let merged = apply_update(&parcel, &u, now);
+        assert_eq!(merged["deliveryStatus"], "Problem");
+    }
+
+    #[test]
+    fn an_older_carrier_event_is_recorded_but_not_overlaid() {
+        let parcel = out_for_delivery_by_mail();
+        let mut u = update_at(DeliveryStatus::OnItsWay, "2026-08-04T07:00:00Z");
+        u.expected_arrival = Some(day(2026, 8, 5));
+        u.description = Some("At the depot".into());
+        let now = DateTime::parse_from_rfc3339("2026-08-04T10:30:00Z").unwrap();
+
+        let merged = apply_update(&parcel, &u, now);
+        let obj = merged.as_object().unwrap();
+        assert_eq!(obj["deliveryStatus"], "OutForDelivery");
+        assert_eq!(obj.get("expectedArrivalUntil"), None);
+        assert_eq!(obj["lastPolledAt"], "2026-08-04T10:30:00+00:00");
+        let history = obj["history"].as_array().unwrap();
+        assert_eq!(
+            history[2],
+            json!({
+                "seen_at": "2026-08-04T10:30:00+00:00",
+                "receivedAt": "2026-08-04T07:00:00+00:00",
+                "source": "royal-mail",
+                "deliveryStatus": "OnItsWay",
+                "description": "At the depot"
+            })
+        );
+    }
+
+    #[test]
+    fn an_update_without_an_event_time_still_overlays() {
+        let parcel = out_for_delivery_by_mail();
+        let u = update(DeliveryStatus::OnItsWay);
+        let now = DateTime::parse_from_rfc3339("2026-08-04T10:30:00Z").unwrap();
+
+        let merged = apply_update(&parcel, &u, now);
+        assert_eq!(merged["deliveryStatus"], "OnItsWay");
+        let history = merged["history"].as_array().unwrap();
+        assert_eq!(history[2].get("receivedAt"), None);
+    }
+
+    #[test]
+    fn a_carrier_event_time_is_read_back_from_the_history() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay",
+            "history": [{"seen_at": "2026-08-01T09:00:00Z", "deliveryStatus": "OnItsWay"}]
+        }));
+        let u = update_at(DeliveryStatus::OutForDelivery, "2026-08-04T09:15:00+02:00");
+        let now = DateTime::parse_from_rfc3339("2026-08-04T07:30:00Z").unwrap();
+
+        let reloaded = parcel_from(apply_update(&parcel, &u, now));
+        let last = reloaded.events.last().unwrap();
+        assert_eq!(last.received_at, u.event_time);
+        assert_eq!(last.source.as_deref(), Some("royal-mail"));
+
+        // And it counts as the newest news for the next update.
+        let lagging = update_at(DeliveryStatus::OnItsWay, "2026-08-04T07:00:00Z");
+        let merged = apply_update(&reloaded, &lagging, now);
+        assert_eq!(merged["deliveryStatus"], "OutForDelivery");
     }
 
     #[test]

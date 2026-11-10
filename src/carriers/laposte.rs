@@ -128,6 +128,7 @@ impl Shipment {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            event_time: current.date,
         })
     }
 }
@@ -237,6 +238,10 @@ mod tests {
         .unwrap();
         assert_eq!(update.status, DeliveryStatus::OnItsWay);
         assert_eq!(update.delivered_at, None);
+        assert_eq!(
+            update.event_time.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2020-07-04T01:25:12+02:00")
+        );
         assert_eq!(
             update.expected_arrival,
             Some(NaiveDate::from_ymd_opt(2023, 1, 27).unwrap())

@@ -217,6 +217,11 @@ impl From<Package> for StatusUpdate {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            // TODO: activity times are local with no offset, too
+            // unreliable to order against mails. The API's gmtDate /
+            // gmtTime fields would do, once confirmed against a real
+            // response.
+            event_time: None,
         }
     }
 }
@@ -331,6 +336,7 @@ mod tests {
             Some(NaiveDate::from_ymd_opt(2026, 9, 1).unwrap())
         );
         assert_eq!(update.delivered_at, None);
+        assert_eq!(update.event_time, None);
     }
 
     #[test]

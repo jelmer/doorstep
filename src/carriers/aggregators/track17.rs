@@ -321,6 +321,7 @@ fn parse_entry(item: &Value) -> Result<AggregatorOutcome> {
         expected_arrival,
         delivered_at,
         source: "17track".into(),
+        event_time: timestamp,
         ..Default::default()
     }))
 }
@@ -448,6 +449,10 @@ mod tests {
             "2026-11-05T10:12:00+00:00"
         );
         assert_eq!(update.source, "17track");
+        assert_eq!(
+            update.event_time.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2026-11-05T10:12:00+00:00")
+        );
     }
 
     #[test]

@@ -11,10 +11,14 @@ polling the carriers' own tracking APIs, merging what it learns back
 into the same files.
 
 Both programs are writers of the same directory. doorstep follows
-mailsift's merge semantics exactly: overlay the changed top-level
-fields, append a `history` entry, and leave `receivedAt` alone. A
-history entry carries a `source` so you can tell a status that came
-from an email from one that came from a poll.
+mailsift's merge semantics: overlay the changed top-level fields,
+append a `history` entry, and leave `receivedAt` alone. A history
+entry carries a `source` so you can tell a status that came from an
+email from one that came from a poll, and a `receivedAt` saying when
+the news happened: the mail's date, or the time of the carrier event a
+poll reported. The latest news wins: a poll whose carrier event is
+older than the newest entry in the history is recorded there but
+leaves the top-level fields alone.
 
 ## Running
 

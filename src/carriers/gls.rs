@@ -315,8 +315,9 @@ impl Entry {
             .and_then(|a| a.value.as_deref())
             .map(parse_eta)
             .unwrap_or((None, None));
+        let event_time = latest.and_then(event_timestamp);
         let delivered_at = if status == DeliveryStatus::Delivered {
-            latest.and_then(event_timestamp)
+            event_time
         } else {
             None
         };
@@ -334,6 +335,7 @@ impl Entry {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            event_time,
         }
     }
 }
@@ -613,6 +615,10 @@ mod tests {
         );
         assert_eq!(update.status, DeliveryStatus::OnItsWay);
         assert_eq!(update.delivered_at, None);
+        assert_eq!(
+            update.event_time.map(|t| t.to_rfc3339()).as_deref(),
+            Some("2026-10-04T22:11:00+02:00")
+        );
         assert_eq!(
             update.expected_arrival,
             chrono::NaiveDate::from_ymd_opt(2026, 10, 6)

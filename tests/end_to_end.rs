@@ -37,6 +37,7 @@ impl Carrier for Fixed {
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
+            event_time: None,
         }))
     }
 }
