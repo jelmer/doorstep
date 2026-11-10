@@ -117,10 +117,22 @@ rather than when the page is viewed, at most one a second, and every
 answer is cached in `cache_file` (`$XDG_STATE_HOME/doorstep/geocode.json`
 by default). A match is kept for good, so each distinct string is only
 looked up once; a location Nominatim doesn't recognise is asked about
-again after 30 days. A location
-that hasn't been looked up yet, or that Nominatim doesn't recognise, is
-listed under the map instead. The page loads Leaflet from unpkg.com and
-tiles from tile.openstreetmap.org in your browser.
+again after 30 days.
+
+Many parcels carry no location at all (common for Royal Mail, Evri and
+Amazon ones). With `delivery_areas = true`, a parcel that is out for
+delivery but has no location Nominatim recognises is shown, as a
+dashed circle marked approximate, in its delivery postcode's district:
+"EC1A" for "EC1A 1BB", falling back to `[user] postcode` when the record
+has none. Only the district is sent to Nominatim, but that is still
+roughly where you live, which is why this is off by default. It only
+works for UK postcodes. There is no fallback to a carrier's hub or
+depot: a parcel can be anywhere in that carrier's network, so a pin on
+a fixed hub would look precise and usually be wrong.
+
+Parcels that can't be placed are listed under the map instead. The page
+loads Leaflet from unpkg.com and tiles from tile.openstreetmap.org in
+your browser.
 
 ## Carrier coverage
 

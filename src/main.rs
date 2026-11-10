@@ -171,10 +171,11 @@ async fn main() -> Result<()> {
             .cache_file()
             .context("cannot determine geocode cache path; set map.cache_file")?;
         info!(nominatim = %config.map.nominatim_url, "map enabled; geocoding parcel locations");
-        Some(Arc::new(Geocoder::new(
-            &config.map.nominatim_url()?,
-            cache_file,
-        )?))
+        let mut geocoder = Geocoder::new(&config.map.nominatim_url()?, cache_file)?;
+        if config.map.delivery_areas {
+            geocoder = geocoder.with_delivery_areas(default_postcode.clone());
+        }
+        Some(Arc::new(geocoder))
     } else {
         None
     };

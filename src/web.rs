@@ -25,7 +25,7 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::carriers::{CARRIERS, CarrierInfo, PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
-use crate::geocode::{Geocoder, Lookup, Place};
+use crate::geocode::Geocoder;
 use crate::parcel::{DeliveryStatus, ExpectedArrival, Item, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
 use crate::receipts::Receipts;
@@ -1494,6 +1494,9 @@ struct MapMarker {
     lat: f64,
     lon: f64,
     location: String,
+    /// Placed in the delivery postcode's district rather than where
+    /// the parcel was scanned.
+    approximate: bool,
     parcels: Vec<MapParcel>,
 }
 
@@ -1536,24 +1539,24 @@ fn render_map(state: &AppState, geocoder: &Geocoder, parcels: &[Parcel]) -> Stri
     for parcel in parcels {
         let detail = state.url(&format!("/parcel/{}", parcel.tracking_number));
         let label = list_title(parcel).0;
-        let place = parcel.last_located_event().and_then(Place::for_event);
-        let why = match place.as_ref().map(|p| (p, geocoder.cached(p))) {
-            None => "No location reported",
-            Some((_, Lookup::Unresolved)) => "Not looked up yet",
-            Some((_, Lookup::NotFound)) => "Location not recognised",
-            Some((place, Lookup::Found(coords))) => {
+        let why = match geocoder.position(parcel) {
+            Err(why) => why,
+            Ok((place, coords)) => {
                 let entry = MapParcel { label, url: detail };
-                let location = place.location();
+                let approximate = place.is_approximate();
                 // The same name in two countries is two markers.
-                match markers
-                    .iter_mut()
-                    .find(|m| m.location == location && m.lat == coords.lat && m.lon == coords.lon)
-                {
+                match markers.iter_mut().find(|m| {
+                    m.location == place.label()
+                        && m.approximate == approximate
+                        && m.lat == coords.lat
+                        && m.lon == coords.lon
+                }) {
                     Some(marker) => marker.parcels.push(entry),
                     None => markers.push(MapMarker {
                         lat: coords.lat,
                         lon: coords.lon,
-                        location: location.to_string(),
+                        location: place.label().to_string(),
+                        approximate,
                         parcels: vec![entry],
                     }),
                 }
@@ -1565,7 +1568,12 @@ fn render_map(state: &AppState, geocoder: &Geocoder, parcels: &[Parcel]) -> Stri
             escape(&detail),
             escape(&label),
             escape(parcel.carrier_label()),
-            escape(place.as_ref().map_or("-", Place::location)),
+            escape(
+                parcel
+                    .last_located_event()
+                    .and_then(|e| e.location.as_deref())
+                    .unwrap_or("-")
+            ),
             why,
         ));
     }
@@ -1574,9 +1582,15 @@ fn render_map(state: &AppState, geocoder: &Geocoder, parcels: &[Parcel]) -> Stri
     let data = serde_json::to_string(&markers)
         .expect("map markers serialise")
         .replace('<', "\\u003c");
+    let approximate_note = if markers.iter().any(|m| m.approximate) {
+        " Dashed circles are parcels out for delivery placed by their delivery \
+         postcode district, not where they are."
+    } else {
+        ""
+    };
     let mut body = format!(
         "<p><a href=\"{}\">&larr; All parcels</a></p>\n<h1>Map</h1>\n\
-         <p class=\"meta\">Parcels in transit, where they were last scanned.</p>\n\
+         <p class=\"meta\">Parcels in transit, where they were last scanned.{approximate_note}</p>\n\
          <link rel=\"stylesheet\" href=\"{LEAFLET_CSS}\" integrity=\"{LEAFLET_CSS_SRI}\" \
          crossorigin=\"\">\n\
          <div id=\"map\"></div>\n\
@@ -1615,7 +1629,9 @@ const MAP_SCRIPT: &str = "<script>\n\
   markers.forEach(function (m) {\n\
     var popup = document.createElement('div');\n\
     var heading = document.createElement('strong');\n\
-    heading.textContent = m.location;\n\
+    heading.textContent = m.approximate\n\
+      ? 'Somewhere around ' + m.location + ' (approximate)'\n\
+      : m.location;\n\
     popup.appendChild(heading);\n\
     m.parcels.forEach(function (p) {\n\
       var link = document.createElement('a');\n\
@@ -1624,7 +1640,10 @@ const MAP_SCRIPT: &str = "<script>\n\
       popup.appendChild(document.createElement('br'));\n\
       popup.appendChild(link);\n\
     });\n\
-    L.marker([m.lat, m.lon]).addTo(map).bindPopup(popup);\n\
+    var marker = m.approximate\n\
+      ? L.circleMarker([m.lat, m.lon], {radius: 18, color: '#777', dashArray: '4 4', fillOpacity: 0.15})\n\
+      : L.marker([m.lat, m.lon]);\n\
+    marker.addTo(map).bindPopup(popup);\n\
     points.push([m.lat, m.lon]);\n\
   });\n\
   if (points.length) {\n\
@@ -3898,7 +3917,7 @@ mod tests {
         assert!(
             html.contains(
                 "<script type=\"application/json\" id=\"map-data\">\
-                 [{\"lat\":50.7,\"lon\":7.1,\"location\":\"Bonn\",\"parcels\":[\
+                 [{\"lat\":50.7,\"lon\":7.1,\"location\":\"Bonn\",\"approximate\":false,\"parcels\":[\
                  {\"label\":\"Book\",\"url\":\"/ds/parcel/A1\"},\
                  {\"label\":\"\\u003c/script>\",\"url\":\"/ds/parcel/A2\"}]}]</script>"
             ),
@@ -3918,6 +3937,12 @@ mod tests {
             "{html}"
         );
         assert!(!html.contains("Berlin"), "{html}");
+        assert!(
+            html.contains(
+                "<p class=\"meta\">Parcels in transit, where they were last scanned.</p>"
+            ),
+            "{html}"
+        );
     }
 
     #[test]
@@ -3955,10 +3980,65 @@ mod tests {
         assert!(
             html.contains(
                 "id=\"map-data\">[\
-                 {\"lat\":52.2,\"lon\":0.12,\"location\":\"Cambridge\",\"parcels\":[\
+                 {\"lat\":52.2,\"lon\":0.12,\"location\":\"Cambridge\",\"approximate\":false,\"parcels\":[\
                  {\"label\":\"A1\",\"url\":\"/ds/parcel/A1\"}]},\
-                 {\"lat\":42.37,\"lon\":-71.11,\"location\":\"Cambridge\",\"parcels\":[\
+                 {\"lat\":42.37,\"lon\":-71.11,\"location\":\"Cambridge\",\"approximate\":false,\"parcels\":[\
                  {\"label\":\"A2\",\"url\":\"/ds/parcel/A2\"}]}]</script>"
+            ),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn map_marks_delivery_area_placements_as_approximate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parcels = tmp.path().join("parcels");
+        std::fs::create_dir(&parcels).unwrap();
+        write_parcel(
+            &parcels,
+            "A1",
+            json!({
+                "trackingNumber": "A1",
+                "deliveryStatus": "OutForDelivery",
+                "description": "Book",
+                "deliveryPostalCode": "EC1A 1BB",
+                "receivedAt": "2026-08-29T09:00:00Z",
+                "history": [{"deliveryStatus": "OutForDelivery"}]
+            }),
+        );
+        let cache_path = tmp.path().join("geocode.json");
+        std::fs::write(
+            &cache_path,
+            r#"{"postcode|EC1A": {"lat": 51.54, "lon": -0.2}}"#,
+        )
+        .unwrap();
+        let geocoder = Geocoder::new(&url::Url::parse("http://127.0.0.1:9/").unwrap(), cache_path)
+            .unwrap()
+            .with_delivery_areas(None);
+        let state = AppState {
+            base_path: "/ds".into(),
+            geocoder: Some(Arc::new(geocoder)),
+            ..test_state(&parcels)
+        };
+
+        let rows: Vec<Parcel> = state.store.load_all().unwrap();
+        let (current, _) = partition(rows, 90, 365, Utc::now());
+        let html = render_map(&state, state.geocoder.as_deref().unwrap(), &current);
+
+        assert!(
+            html.contains(
+                "id=\"map-data\">[\
+                 {\"lat\":51.54,\"lon\":-0.2,\"location\":\"EC1A\",\"approximate\":true,\
+                 \"parcels\":[{\"label\":\"Book\",\"url\":\"/ds/parcel/A1\"}]}]</script>"
+            ),
+            "{html}"
+        );
+        assert!(!html.contains("Not on the map"), "{html}");
+        assert!(
+            html.contains(
+                "<p class=\"meta\">Parcels in transit, where they were last scanned. \
+                 Dashed circles are parcels out for delivery placed by their delivery \
+                 postcode district, not where they are.</p>"
             ),
             "{html}"
         );

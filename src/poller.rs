@@ -22,7 +22,7 @@ use chrono_tz::Tz;
 use tracing::{debug, info, warn};
 
 use crate::carriers::{AggregatorOutcome, AggregatorQuery, Registry, SharedRegistry};
-use crate::geocode::{Geocoder, Place};
+use crate::geocode::Geocoder;
 use crate::parcel::{Parcel, StatusUpdate, apply_update, local_now};
 use crate::store::Store;
 
@@ -389,12 +389,11 @@ impl Poller {
             }
         };
         let now = Utc::now();
-        let places: Vec<Place> = parcels
+        let in_flight: Vec<&Parcel> = parcels
             .iter()
             .filter(|p| p.is_in_flight(now, self.stale_after_days))
-            .filter_map(|p| Place::for_event(p.last_located_event()?))
             .collect();
-        geocoder.resolve_all(&places).await;
+        geocoder.resolve_parcels(&in_flight).await;
     }
 
     async fn poll_parcels(&self) -> anyhow::Result<()> {
@@ -786,14 +785,14 @@ mod tests {
             .await;
 
         assert_eq!(
-            geocoder.cached(&Place::new("Bonn", Some("DE"))),
+            geocoder.cached(&crate::geocode::Place::new("Bonn", Some("DE"))),
             crate::geocode::Lookup::Found(crate::geocode::Coordinates {
                 lat: 50.7,
                 lon: 7.1
             })
         );
         assert_eq!(
-            geocoder.cached(&Place::new("Berlin", None)),
+            geocoder.cached(&crate::geocode::Place::new("Berlin", None)),
             crate::geocode::Lookup::Unresolved
         );
     }
