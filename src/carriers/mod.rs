@@ -246,6 +246,19 @@ pub const CARRIERS: &[CarrierInfo] = &[
             reason: "no public tracking API, and the consumer site is behind bot protection",
         },
     },
+    // InPost UK, which has absorbed Yodel. Its tracking page posts to
+    // `inpost.co.uk/tracking/api` with a Cloudflare Turnstile token,
+    // and the manage-parcel page wants the delivery postcode. The
+    // unauthenticated ShipX tracking API only has Polish and Italian
+    // instances (`api-shipx-{pl,it}.easypack24.net`), not a UK one.
+    CarrierInfo {
+        id: "inpost",
+        label: "InPost",
+        method: PollMethod::NotPolled {
+            reason: "the tracking page needs a bot-protection token, and the public \
+                     ShipX API does not cover the UK",
+        },
+    },
     CarrierInfo {
         id: "parcelforce",
         label: "Parcelforce",

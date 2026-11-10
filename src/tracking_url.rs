@@ -34,6 +34,7 @@ pub const KNOWN_CARRIERS: &[(&str, &str)] = &[
     ("evri", "Evri"),
     ("fedex", "FedEx"),
     ("gls", "GLS"),
+    ("inpost", "InPost"),
     ("laposte", "La Poste"),
     ("parcelforce", "Parcelforce"),
     ("postnl", "PostNL"),
@@ -127,6 +128,7 @@ pub fn tracking_url_for(
         "evri" | "hermes" => format!("https://www.evri.com/track/parcel/{enc}"),
         "parcelforce" => format!("https://www.parcelforce.com/track-trace?trackNumber={enc}"),
         "yodel" => format!("https://www.yodel.co.uk/tracking/{enc}"),
+        "inpost" => format!("https://inpost.co.uk/tracking/result?parcel_code={enc}"),
         "dhl-paket" => dhl_paket_url(&enc),
         // Plain `dhl` is DHL Express unless the number is plainly a
         // German parcel, which the Express page would not find.
@@ -244,6 +246,7 @@ mod tests {
             ("evri", "T03IZA0005407734", None),
             ("parcelforce", "JD6120457", None),
             ("yodel", "JD0002231362139224", None),
+            ("inpost", "JJD0000000000000000007", None),
             ("dhl", "00340434292135100186", None),
             ("dhl-paket", "00340434292135100186", None),
             ("ups", "1ZW1677X6800407139", None),
@@ -277,6 +280,16 @@ mod tests {
         assert_eq!(
             tracking_url_for("ups", "1ZW1677X6800407139", None).unwrap(),
             "https://www.ups.com/track?tracknum=1ZW1677X6800407139"
+        );
+    }
+
+    #[test]
+    fn inpost_links_to_the_result_page() {
+        // The page the inpost.co.uk search form and the old Yodel
+        // tracking URLs both land on.
+        assert_eq!(
+            tracking_url_for("inpost", "JJD0000000000000000007", None).unwrap(),
+            "https://inpost.co.uk/tracking/result?parcel_code=JJD0000000000000000007"
         );
     }
 
