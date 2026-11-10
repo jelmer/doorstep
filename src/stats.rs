@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use chrono_tz::Tz;
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -40,6 +40,53 @@ pub struct DeliveryTime {
     pub max_days: u32,
 }
 
+/// Groups with fewer measurable parcels than this are left out of the
+/// per-carrier and per-merchant delivery-performance tables; a median
+/// of two parcels says little.
+pub const MIN_SAMPLE: usize = 5;
+
+/// How often a carrier delivered by the date it last promised.
+///
+/// Only delivered parcels with an expected arrival count. The promise
+/// is whatever the record holds now, which carrier polls overwrite, so
+/// this measures the final estimate rather than the first one. Days are
+/// compared, not instants: the delivery time is a UTC timestamp and the
+/// expected date a local one, so a delivery shortly before local
+/// midnight may land on the neighbouring day.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct OnTime {
+    pub label: String,
+    /// Delivered parcels with an expected arrival.
+    pub sample: usize,
+    /// Delivered on or before the last day of the expected window.
+    pub on_time: usize,
+    /// Of `on_time`, delivered before the window's first day.
+    pub early: usize,
+    /// Delivered after the last day of the expected window.
+    pub late: usize,
+    /// `on_time` as a rounded percentage of `sample`.
+    pub on_time_percent: u32,
+    /// Median days past the window's last day, over late parcels.
+    pub median_days_late: Option<u32>,
+}
+
+/// Days from dispatch to delivery for one carrier or merchant.
+///
+/// Dispatch is the mail date of the earliest history entry saying the
+/// parcel is on its way (shipped, dispatched, in transit). Order
+/// confirmations and label-created notices come before the parcel
+/// moves, and polled carrier entries only record when we polled, so
+/// neither counts. Days are whole UTC calendar days between the two.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DispatchToDelivery {
+    pub label: String,
+    pub sample: usize,
+    /// Lower median.
+    pub median_days: u32,
+    /// 90th percentile, nearest rank.
+    pub p90_days: u32,
+}
+
 #[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct Stats {
     pub total: usize,
@@ -60,6 +107,14 @@ pub struct Stats {
     /// Time-to-delivery stats, when any delivered parcel has both a
     /// first-seen timestamp and a delivery timestamp.
     pub delivery_time: Option<DeliveryTime>,
+    /// On-time delivery per carrier, largest sample first. Carriers
+    /// with fewer than `MIN_SAMPLE` measurable parcels are omitted.
+    pub on_time_by_carrier: Vec<OnTime>,
+    /// Dispatch-to-delivery time per carrier, largest sample first,
+    /// omitting groups below `MIN_SAMPLE`.
+    pub dispatch_to_delivery_by_carrier: Vec<DispatchToDelivery>,
+    /// The same per merchant, by the name as recorded.
+    pub dispatch_to_delivery_by_merchant: Vec<DispatchToDelivery>,
 }
 
 impl Stats {
@@ -108,8 +163,123 @@ impl Stats {
             by_merchant: order_by_count(by_merchant),
             deliveries_by_month: deliveries_by_month(parcels, now, tz),
             delivery_time: DeliveryTime::from_days(durations_days),
+            on_time_by_carrier: on_time_by_carrier(parcels),
+            dispatch_to_delivery_by_carrier: dispatch_to_delivery(parcels, |p| {
+                Some(p.carrier_label().to_string())
+            }),
+            dispatch_to_delivery_by_merchant: dispatch_to_delivery(parcels, |p| p.merchant.clone()),
         }
     }
+}
+
+/// When a delivered parcel arrived, as a UTC date. None for anything
+/// not delivered, which also rules out stale and returned parcels.
+fn delivery_date(parcel: &Parcel) -> Option<NaiveDate> {
+    if parcel.effective_status() != DeliveryStatus::Delivered {
+        return None;
+    }
+    parcel.delivery_time().map(|t| t.date_naive())
+}
+
+fn on_time_by_carrier(parcels: &[Parcel]) -> Vec<OnTime> {
+    // Per carrier: (days past the window's start, days past its end).
+    let mut groups: BTreeMap<String, Vec<(i64, i64)>> = BTreeMap::new();
+    for parcel in parcels {
+        let (Some(delivered), Some(end)) = (delivery_date(parcel), parcel.expected_arrival) else {
+            continue;
+        };
+        // A poll revises only the window's end, which can leave a stale
+        // start after it.
+        let start = parcel
+            .expected_arrival_from
+            .map_or(end, |f| f.date().min(end));
+        groups
+            .entry(parcel.carrier_label().to_string())
+            .or_default()
+            .push(((delivered - start).num_days(), (delivered - end).num_days()));
+    }
+    let mut out: Vec<OnTime> = groups
+        .into_iter()
+        .filter(|(_, v)| v.len() >= MIN_SAMPLE)
+        .map(|(label, v)| {
+            let sample = v.len();
+            let early = v.iter().filter(|(from_start, _)| *from_start < 0).count();
+            let mut days_late: Vec<i64> = v
+                .iter()
+                .map(|(_, from_end)| *from_end)
+                .filter(|d| *d > 0)
+                .collect();
+            days_late.sort();
+            let late = days_late.len();
+            let on_time = sample - late;
+            OnTime {
+                label,
+                sample,
+                on_time,
+                early,
+                late,
+                on_time_percent: ((on_time * 100 + sample / 2) / sample) as u32,
+                median_days_late: (!days_late.is_empty()).then(|| lower_median(&days_late) as u32),
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.sample.cmp(&a.sample).then_with(|| a.label.cmp(&b.label)));
+    out
+}
+
+/// The mail date of the earliest history entry saying the parcel is on
+/// its way.
+fn dispatched_on(parcel: &Parcel) -> Option<NaiveDate> {
+    parcel
+        .events
+        .iter()
+        .filter(|e| {
+            e.status.as_deref().map(DeliveryStatus::parse) == Some(DeliveryStatus::OnItsWay)
+        })
+        .filter_map(|e| e.received_at)
+        .min()
+        .map(|t| t.date_naive())
+}
+
+fn dispatch_to_delivery(
+    parcels: &[Parcel],
+    key: impl Fn(&Parcel) -> Option<String>,
+) -> Vec<DispatchToDelivery> {
+    let mut groups: BTreeMap<String, Vec<i64>> = BTreeMap::new();
+    for parcel in parcels {
+        let (Some(dispatched), Some(delivered), Some(label)) =
+            (dispatched_on(parcel), delivery_date(parcel), key(parcel))
+        else {
+            continue;
+        };
+        let days = (delivered - dispatched).num_days();
+        // A delivery before dispatch means a backfilled or mis-dated
+        // record, not a measurement.
+        if days >= 0 {
+            groups.entry(label).or_default().push(days);
+        }
+    }
+    let mut out: Vec<DispatchToDelivery> = groups
+        .into_iter()
+        .filter(|(_, v)| v.len() >= MIN_SAMPLE)
+        .map(|(label, mut days)| {
+            days.sort();
+            DispatchToDelivery {
+                label,
+                sample: days.len(),
+                median_days: lower_median(&days) as u32,
+                p90_days: days[(days.len() * 9).div_ceil(10) - 1] as u32,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| b.sample.cmp(&a.sample).then_with(|| a.label.cmp(&b.label)));
+    out
+}
+
+/// Lower median of a sorted, non-empty slice: honest with a small
+/// sample and avoids inventing a half-day nobody experienced.
+fn lower_median(sorted: &[i64]) -> i64 {
+    sorted[(sorted.len() - 1) / 2]
 }
 
 impl DeliveryTime {
@@ -423,6 +593,206 @@ mod tests {
         }))];
         let stats = Stats::compute(&parcels, now(), Tz::UTC, 365);
         assert!(stats.delivery_time.is_none());
+    }
+
+    #[test]
+    fn on_time_by_carrier_compares_delivery_date_with_the_window_end() {
+        let dpd = |extra: Value| {
+            let mut v = json!({
+                "trackingNumber": "X",
+                "deliveryStatus": "Delivered",
+                "provider": {"@id": "dpd", "name": "DPD"},
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            parcel(v)
+        };
+        let mut parcels = vec![
+            // Before the window opens: early, and on time.
+            dpd(json!({
+                "expectedArrivalFrom": "2026-08-10",
+                "expectedArrivalUntil": "2026-08-11",
+                "actualDeliveryTime": "2026-08-09T10:00:00Z",
+            })),
+            dpd(json!({
+                "expectedArrivalUntil": "2026-08-11",
+                "actualDeliveryTime": "2026-08-11T20:00:00Z",
+            })),
+            // Hours after a timed window, but on the same day.
+            dpd(json!({
+                "expectedArrivalFrom": "2026-08-11T12:42:00",
+                "expectedArrivalUntil": "2026-08-11T13:42:00",
+                "actualDeliveryTime": "2026-08-11T18:00:00Z",
+            })),
+            dpd(json!({
+                "expectedArrivalUntil": "2026-08-11",
+                "actualDeliveryTime": "2026-08-12T09:00:00Z",
+            })),
+            dpd(json!({
+                "expectedArrivalUntil": "2026-08-11",
+                "actualDeliveryTime": "2026-08-14T09:00:00Z",
+            })),
+            // Delivery time from the history, with a start left behind
+            // after the end was revised earlier.
+            dpd(json!({
+                "deliveryStatus": "OnItsWay",
+                "expectedArrivalFrom": "2026-08-13",
+                "expectedArrivalUntil": "2026-08-11",
+                "history": [
+                    {"receivedAt": "2026-08-16T09:00:00Z", "deliveryStatus": "Delivered"}
+                ],
+            })),
+            // Not measurable: no promise, or not delivered.
+            dpd(json!({"actualDeliveryTime": "2026-08-14T09:00:00Z"})),
+            dpd(json!({
+                "deliveryStatus": "OnItsWay",
+                "expectedArrivalUntil": "2026-08-11",
+            })),
+        ];
+        // Below MIN_SAMPLE, so left out.
+        for _ in 0..4 {
+            parcels.push(parcel(json!({
+                "trackingNumber": "R",
+                "deliveryStatus": "Delivered",
+                "provider": {"@id": "royal-mail", "name": "Royal Mail"},
+                "expectedArrivalUntil": "2026-08-11",
+                "actualDeliveryTime": "2026-08-11T09:00:00Z",
+            })));
+        }
+        let stats = Stats::compute(&parcels, now(), Tz::UTC, 365);
+        let rows: Vec<_> = stats
+            .on_time_by_carrier
+            .iter()
+            .map(|r| {
+                (
+                    r.label.as_str(),
+                    r.sample,
+                    r.on_time,
+                    r.early,
+                    r.late,
+                    r.on_time_percent,
+                    r.median_days_late,
+                )
+            })
+            .collect();
+        assert_eq!(rows, vec![("DPD", 6, 3, 1, 3, 50, Some(3))]);
+    }
+
+    #[test]
+    fn dispatch_to_delivery_counts_from_the_first_on_its_way_mail() {
+        let shipment = |carrier: &str, merchant: &str, dispatched: &str, delivered: Value| {
+            let mut v = json!({
+                "trackingNumber": "X",
+                "deliveryStatus": "Delivered",
+                "seller": merchant,
+                "provider": {"name": carrier},
+                "history": [
+                    // The order confirmation predates dispatch.
+                    {"receivedAt": "2026-07-01T09:00:00Z", "deliveryStatus": "OrderProcessing"},
+                    {"receivedAt": dispatched, "deliveryStatus": "OrderInTransit"},
+                    {"seen_at": "2026-07-01T09:00:00Z", "deliveryStatus": "OnItsWay", "source": "dpd"},
+                ],
+            });
+            v.as_object_mut()
+                .unwrap()
+                .extend(delivered.as_object().unwrap().clone());
+            parcel(v)
+        };
+        let at = |t: &str| json!({"actualDeliveryTime": t});
+        let parcels = vec![
+            // Dispatched late in the evening, delivered next morning.
+            shipment(
+                "Amazon",
+                "Amazon",
+                "2026-08-01T22:00:00Z",
+                at("2026-08-02T08:00:00Z"),
+            ),
+            shipment(
+                "Amazon",
+                "Amazon",
+                "2026-08-01T09:00:00Z",
+                at("2026-08-02T18:00:00Z"),
+            ),
+            shipment(
+                "Amazon",
+                "Amazon",
+                "2026-08-01T09:00:00Z",
+                at("2026-08-03T09:00:00Z"),
+            ),
+            shipment(
+                "Amazon",
+                "Amazon",
+                "2026-08-01T09:00:00Z",
+                at("2026-08-04T09:00:00Z"),
+            ),
+            shipment(
+                "Amazon",
+                "Amazon",
+                "2026-08-01T09:00:00Z",
+                json!({"history": [
+                    {"receivedAt": "2026-08-01T09:00:00Z", "deliveryStatus": "OrderInTransit"},
+                    {"receivedAt": "2026-08-08T09:00:00Z", "deliveryStatus": "OrderDelivered"}
+                ]}),
+            ),
+            // Below MIN_SAMPLE for both Royal Mail and Pimoroni.
+            shipment(
+                "Royal Mail",
+                "Pimoroni",
+                "2026-08-01T09:00:00Z",
+                at("2026-08-02T09:00:00Z"),
+            ),
+            shipment(
+                "Royal Mail",
+                "Pimoroni",
+                "2026-08-01T09:00:00Z",
+                at("2026-08-03T09:00:00Z"),
+            ),
+            // Delivered before it was dispatched: not a measurement.
+            shipment(
+                "Amazon",
+                "Amazon",
+                "2026-08-05T09:00:00Z",
+                at("2026-08-04T09:00:00Z"),
+            ),
+            // Not delivered.
+            shipment(
+                "Amazon",
+                "Amazon",
+                "2026-08-01T09:00:00Z",
+                json!({"deliveryStatus": "OnItsWay"}),
+            ),
+            // No on-its-way mail to date dispatch by.
+            parcel(json!({
+                "trackingNumber": "Y",
+                "deliveryStatus": "Delivered",
+                "seller": "Amazon",
+                "provider": {"name": "Amazon"},
+                "actualDeliveryTime": "2026-08-04T09:00:00Z",
+                "history": [{"receivedAt": "2026-08-01T09:00:00Z", "deliveryStatus": "OrderProcessing"}],
+            })),
+        ];
+        let stats = Stats::compute(&parcels, now(), Tz::UTC, 365);
+        let rows = |v: &[DispatchToDelivery]| {
+            v.iter()
+                .map(|r| (r.label.clone(), r.sample, r.median_days, r.p90_days))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            rows(&stats.dispatch_to_delivery_by_carrier),
+            vec![("Amazon".to_string(), 5, 2, 7)]
+        );
+        assert_eq!(
+            rows(&stats.dispatch_to_delivery_by_merchant),
+            vec![("Amazon".to_string(), 5, 2, 7)]
+        );
+    }
+
+    #[test]
+    fn lower_median_picks_the_lower_middle_of_an_even_sample() {
+        assert_eq!(lower_median(&[1, 2, 3, 4]), 2);
+        assert_eq!(lower_median(&[1, 2, 3]), 2);
+        assert_eq!(lower_median(&[5]), 5);
     }
 
     #[test]
