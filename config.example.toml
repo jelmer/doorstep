@@ -47,7 +47,8 @@ stale_after_days = 30
 # Zone the dashboard shows times in, as an IANA name. It also decides
 # which day is today when a parcel is judged overdue. Defaults to the
 # system zone (TZ, then /etc/localtime), or UTC when that cannot be
-# determined. The JSON API always uses UTC.
+# determined. The JSON API gives timestamps with the offset they were
+# recorded with.
 # timezone = "Europe/London"
 
 # URL prefix when served behind a reverse proxy under a sub-path.

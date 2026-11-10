@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use utoipa::ToSchema;
@@ -217,27 +217,34 @@ impl DeliveryStatus {
 
 /// One end of a promised delivery window. Carriers report this either
 /// as a bare date (USPS's "we expect it 2026-08-28") or with a time of
-/// day (DPD's "between 12:42 and 13:42"); keeping the two variants
-/// apart means the UI can show the time when there is one without
-/// guessing from a magic midnight.
+/// day (DPD's "between 12:42 and 13:42"); keeping the variants apart
+/// means the UI can show the time when there is one without guessing
+/// from a magic midnight.
+///
+/// The date and time are the carrier's own, read in whatever offset it
+/// gave, so a window at 00:30 on the 6th stays on the 6th.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(untagged)]
 pub enum ExpectedArrival {
     Date(NaiveDate),
-    DateTime(NaiveDateTime),
+    /// A time with no offset, as DPD gives its windows.
+    NaiveDateTime(NaiveDateTime),
+    DateTime(DateTime<FixedOffset>),
 }
 
 impl ExpectedArrival {
     pub fn date(self) -> NaiveDate {
         match self {
             Self::Date(d) => d,
-            Self::DateTime(dt) => dt.date(),
+            Self::NaiveDateTime(dt) => dt.date(),
+            Self::DateTime(dt) => dt.date_naive(),
         }
     }
 
     pub fn time(self) -> Option<chrono::NaiveTime> {
         match self {
             Self::Date(_) => None,
+            Self::NaiveDateTime(dt) => Some(dt.time()),
             Self::DateTime(dt) => Some(dt.time()),
         }
     }
@@ -265,7 +272,7 @@ pub struct Parcel {
     pub order_number: Option<String>,
     /// What is in the parcel, from `itemShipped`.
     pub items: Vec<Item>,
-    pub received_at: Option<DateTime<Utc>>,
+    pub received_at: Option<DateTime<FixedOffset>>,
     pub expected_arrival: Option<NaiveDate>,
     /// Start of the carrier's promised delivery window, when the
     /// record gives one. DPD's "we'll be with you between 12:42 and
@@ -273,8 +280,8 @@ pub struct Parcel {
     pub expected_arrival_from: Option<ExpectedArrival>,
     /// End of the delivery window, matching `expected_arrival_from`.
     pub expected_arrival_until: Option<ExpectedArrival>,
-    pub delivered_at: Option<DateTime<Utc>>,
-    pub last_polled: Option<DateTime<Utc>>,
+    pub delivered_at: Option<DateTime<FixedOffset>>,
+    pub last_polled: Option<DateTime<FixedOffset>>,
     pub events: Vec<TrackingEvent>,
     pub raw: Value,
 }
@@ -314,11 +321,11 @@ impl Item {
 #[derive(Debug, Clone, Serialize)]
 pub struct TrackingEvent {
     /// When the entry was recorded.
-    pub seen_at: Option<DateTime<Utc>>,
+    pub seen_at: Option<DateTime<FixedOffset>>,
     /// When the event actually happened, from the source mail's date.
     /// mailsift processes a mailbox in whatever order it finds it, so
     /// this -- not `seen_at` -- is what orders a parcel's history.
-    pub received_at: Option<DateTime<Utc>>,
+    pub received_at: Option<DateTime<FixedOffset>>,
     pub status: Option<String>,
     pub description: Option<String>,
     pub location: Option<String>,
@@ -329,10 +336,10 @@ pub struct TrackingEvent {
     /// parcel shop. Maps to `accessCode` on `DeliveryEvent`.
     pub pickup_code: Option<String>,
     /// When the parcel became collectable. Maps to `availableFrom`.
-    pub pickup_available_from: Option<DateTime<Utc>>,
+    pub pickup_available_from: Option<DateTime<FixedOffset>>,
     /// Deadline before the parcel is returned to sender. Maps to
     /// `availableThrough`.
-    pub pickup_available_through: Option<DateTime<Utc>>,
+    pub pickup_available_through: Option<DateTime<FixedOffset>>,
     /// Promised-delivery window as stamped on this event, when the
     /// source gives one. Carriers like DPD put the "with you between
     /// 12:42 and 13:42" window on the "Out for delivery" event.
@@ -449,7 +456,7 @@ impl Parcel {
     /// earliest delivery entry in the history for records without an
     /// `actualDeliveryTime`, which includes those `effective_status`
     /// corrects.
-    pub fn delivery_time(&self) -> Option<DateTime<Utc>> {
+    pub fn delivery_time(&self) -> Option<DateTime<FixedOffset>> {
         self.delivered_at.or_else(|| {
             self.events
                 .iter()
@@ -487,7 +494,7 @@ impl Parcel {
             return false;
         }
         match self.last_event_time() {
-            Some(last) => (now - last).num_days() > after_days,
+            Some(last) => now.signed_duration_since(last).num_days() > after_days,
             // Nothing to age it by; leave it alone rather than guess.
             None => false,
         }
@@ -515,7 +522,7 @@ impl Parcel {
 
     /// When the parcel last did something in the real world, as
     /// opposed to when we happened to read the mail about it.
-    fn last_event_time(&self) -> Option<DateTime<Utc>> {
+    fn last_event_time(&self) -> Option<DateTime<FixedOffset>> {
         self.delivered_at
             .into_iter()
             .chain(self.events.iter().filter_map(|e| e.received_at))
@@ -529,7 +536,7 @@ impl Parcel {
     /// Prefers real-world event times over `seen_at`, which only says
     /// when the mail was read -- an archive reprocessed today would
     /// otherwise look as though it all happened today.
-    pub fn last_activity(&self) -> Option<DateTime<Utc>> {
+    pub fn last_activity(&self) -> Option<DateTime<FixedOffset>> {
         self.last_event_time()
             .or_else(|| self.events.iter().filter_map(|e| e.seen_at).max())
     }
@@ -616,7 +623,7 @@ pub struct ManualParcel {
 impl ManualParcel {
     /// Assemble a mailsift-shaped `ParcelDelivery` record, carrying only
     /// the fields that were given.
-    pub fn to_document(&self, now: DateTime<Utc>) -> Value {
+    pub fn to_document(&self, now: DateTime<FixedOffset>) -> Value {
         let mut obj = Map::new();
         obj.insert("@type".into(), Value::String("ParcelDelivery".into()));
         obj.insert(
@@ -661,7 +668,7 @@ pub struct StatusUpdate {
     pub description: Option<String>,
     pub location: Option<String>,
     pub expected_arrival: Option<NaiveDate>,
-    pub delivered_at: Option<DateTime<Utc>>,
+    pub delivered_at: Option<DateTime<FixedOffset>>,
     /// Carrier id that produced this update, recorded on the history
     /// entry so the provenance of each entry stays visible.
     pub source: String,
@@ -670,9 +677,9 @@ pub struct StatusUpdate {
     /// per pending.schema.org's `DeliveryEvent.accessCode`.
     pub pickup_code: Option<String>,
     /// When the parcel became collectable at the pickup point.
-    pub pickup_available_from: Option<DateTime<Utc>>,
+    pub pickup_available_from: Option<DateTime<FixedOffset>>,
     /// Deadline before the parcel is returned to sender.
-    pub pickup_available_through: Option<DateTime<Utc>>,
+    pub pickup_available_through: Option<DateTime<FixedOffset>>,
 }
 
 impl StatusUpdate {
@@ -710,7 +717,10 @@ impl StatusUpdate {
 /// top-level fields and append one `history` entry. The original
 /// `receivedAt` is left alone -- it records when the parcel was first
 /// filed, not when it last moved.
-pub fn apply_update(parcel: &Parcel, update: &StatusUpdate, now: DateTime<Utc>) -> Value {
+///
+/// Timestamps are written with the offset they carry: the carrier's
+/// for its times, and `now`'s for when we polled.
+pub fn apply_update(parcel: &Parcel, update: &StatusUpdate, now: DateTime<FixedOffset>) -> Value {
     let mut obj = match parcel.raw.clone() {
         Value::Object(obj) => obj,
         _ => Map::new(),
@@ -861,10 +871,10 @@ pub(crate) fn str_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
     }
 }
 
-fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+/// An RFC 3339 timestamp, keeping its offset. Ones without an offset
+/// are not read: there is no telling which zone they meant.
+fn parse_timestamp(raw: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(raw).ok()
 }
 
 /// Parse a date-or-datetime field as an `ExpectedArrival`, preserving
@@ -876,14 +886,11 @@ fn parse_expected_arrival(raw: &str) -> Option<ExpectedArrival> {
     if let Ok(date) = NaiveDate::parse_from_str(raw, "%Y-%m-%d") {
         return Some(ExpectedArrival::Date(date));
     }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S") {
-        return Some(ExpectedArrival::DateTime(dt));
-    }
     if let Ok(dt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Some(ExpectedArrival::DateTime(dt));
+        return Some(ExpectedArrival::NaiveDateTime(dt));
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Some(ExpectedArrival::DateTime(dt.naive_utc()));
+        return Some(ExpectedArrival::DateTime(dt));
     }
     None
 }
@@ -1484,9 +1491,7 @@ mod tests {
         let mut u = update(DeliveryStatus::OutForDelivery);
         u.description = Some("With your courier".into());
         u.location = Some("Cambridge".into());
-        let now = DateTime::parse_from_rfc3339("2026-08-04T07:30:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-08-04T07:30:00Z").unwrap();
 
         let merged = apply_update(&parcel, &u, now);
         let obj = merged.as_object().unwrap();
@@ -1510,13 +1515,8 @@ mod tests {
         let parcel =
             parcel_from(json!({"trackingNumber": "X", "deliveryStatus": "OutForDelivery"}));
         let mut u = update(DeliveryStatus::Delivered);
-        u.delivered_at = Some(
-            DateTime::parse_from_rfc3339("2026-08-04T14:02:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
-        );
-        let now = Utc::now();
-        let merged = apply_update(&parcel, &u, now);
+        u.delivered_at = Some(DateTime::parse_from_rfc3339("2026-08-04T14:02:00Z").unwrap());
+        let merged = apply_update(&parcel, &u, Utc::now().fixed_offset());
         assert_eq!(merged["deliveryStatus"], "Delivered");
         assert_eq!(merged["actualDeliveryTime"], "2026-08-04T14:02:00+00:00");
 
@@ -1537,17 +1537,11 @@ mod tests {
         }));
         let mut u = update(DeliveryStatus::OutForDelivery);
         u.pickup_code = Some("A7Q29".into());
-        u.pickup_available_from = Some(
-            DateTime::parse_from_rfc3339("2026-08-04T09:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
-        );
-        u.pickup_available_through = Some(
-            DateTime::parse_from_rfc3339("2026-08-11T22:00:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
-        );
-        let merged = apply_update(&parcel, &u, Utc::now());
+        u.pickup_available_from =
+            Some(DateTime::parse_from_rfc3339("2026-08-04T09:00:00Z").unwrap());
+        u.pickup_available_through =
+            Some(DateTime::parse_from_rfc3339("2026-08-11T22:00:00Z").unwrap());
+        let merged = apply_update(&parcel, &u, Utc::now().fixed_offset());
 
         // Top level is untouched -- no pickup fields leak upwards.
         let top = merged.as_object().unwrap();
@@ -1663,5 +1657,170 @@ mod tests {
             parcel.last_activity().unwrap().to_rfc3339(),
             "2026-08-03T11:00:00+00:00"
         );
+    }
+
+    #[test]
+    fn apply_update_keeps_offsets_through_a_reload() {
+        let parcel =
+            parcel_from(json!({"trackingNumber": "X", "deliveryStatus": "OutForDelivery"}));
+        let mut u = update(DeliveryStatus::Delivered);
+        u.delivered_at = Some(DateTime::parse_from_rfc3339("2026-11-06T00:30:00+01:00").unwrap());
+        u.pickup_available_through =
+            Some(DateTime::parse_from_rfc3339("2026-11-13T18:00:00-05:00").unwrap());
+        let now = DateTime::parse_from_rfc3339("2026-11-06T09:15:00+01:00").unwrap();
+        let merged = apply_update(&parcel, &u, now);
+        assert_eq!(merged["actualDeliveryTime"], "2026-11-06T00:30:00+01:00");
+        assert_eq!(merged["lastPolledAt"], "2026-11-06T09:15:00+01:00");
+        let entry = merged["history"].as_array().unwrap().last().unwrap();
+        assert_eq!(entry["seen_at"], "2026-11-06T09:15:00+01:00");
+        assert_eq!(entry["availableThrough"], "2026-11-13T18:00:00-05:00");
+
+        let reloaded = Parcel::from_value(PathBuf::from("/p/X.json"), merged).unwrap();
+        let delivered = reloaded.delivered_at.unwrap();
+        assert_eq!(delivered.to_rfc3339(), "2026-11-06T00:30:00+01:00");
+        assert_eq!(delivered.date_naive(), day(2026, 11, 6));
+        assert_eq!(
+            reloaded.last_polled.unwrap().to_rfc3339(),
+            "2026-11-06T09:15:00+01:00"
+        );
+        let last = reloaded.events.last().unwrap();
+        assert_eq!(
+            last.seen_at.unwrap().to_rfc3339(),
+            "2026-11-06T09:15:00+01:00"
+        );
+        assert_eq!(
+            last.pickup_available_through.unwrap().to_rfc3339(),
+            "2026-11-13T18:00:00-05:00"
+        );
+    }
+
+    #[test]
+    fn loads_each_timestamp_form() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "receivedAt": "2026-11-05T09:00:00Z",
+            "actualDeliveryTime": "2026-11-06T00:30:00+01:00",
+            "lastPolledAt": "2026-11-06T08:00:00.123456+00:00",
+            "history": [
+                {"seen_at": "2026-11-05T10:00:00+00:00", "receivedAt": "2026-11-05T04:00:00-05:00"},
+                {"actualDeliveryTime": "2026-11-06T00:30:00", "receivedAt": "2026-11-06T00:30:00"}
+            ]
+        }));
+        let rfc3339 = |t: Option<DateTime<FixedOffset>>| t.map(|t| t.to_rfc3339());
+        assert_eq!(
+            rfc3339(parcel.received_at),
+            Some("2026-11-05T09:00:00+00:00".into())
+        );
+        assert_eq!(
+            rfc3339(parcel.delivered_at),
+            Some("2026-11-06T00:30:00+01:00".into())
+        );
+        assert_eq!(
+            rfc3339(parcel.last_polled),
+            Some("2026-11-06T08:00:00.123456+00:00".into())
+        );
+        assert_eq!(
+            rfc3339(parcel.events[0].seen_at),
+            Some("2026-11-05T10:00:00+00:00".into())
+        );
+        assert_eq!(
+            rfc3339(parcel.events[0].received_at),
+            Some("2026-11-05T04:00:00-05:00".into())
+        );
+        // Without an offset there is no telling which instant was meant.
+        assert_eq!(parcel.events[1].received_at, None);
+        let undated = parcel_from(json!({
+            "trackingNumber": "X",
+            "actualDeliveryTime": "2026-11-06T00:30:00"
+        }));
+        assert_eq!(undated.delivered_at, None);
+    }
+
+    #[test]
+    fn expected_arrival_keeps_the_carriers_date_and_offset() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "expectedArrivalFrom": "2026-11-06T00:30:00+01:00",
+            "expectedArrivalUntil": "2026-11-06T01:30:00+01:00"
+        }));
+        assert_eq!(parcel.expected_arrival, Some(day(2026, 11, 6)));
+        let from = parcel.expected_arrival_from.unwrap();
+        assert_eq!(
+            from,
+            ExpectedArrival::DateTime(
+                DateTime::parse_from_rfc3339("2026-11-06T00:30:00+01:00").unwrap()
+            )
+        );
+        assert_eq!(
+            from.time(),
+            Some(chrono::NaiveTime::from_hms_opt(0, 30, 0).unwrap())
+        );
+        assert_eq!(
+            serde_json::to_value(from).unwrap(),
+            json!("2026-11-06T00:30:00+01:00")
+        );
+    }
+
+    #[test]
+    fn expected_arrival_reads_each_form() {
+        let read = |raw: &str| {
+            parcel_from(json!({"trackingNumber": "X", "expectedArrivalUntil": raw}))
+                .expected_arrival_until
+        };
+        let naive = |raw| NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f").unwrap();
+        assert_eq!(
+            read("2026-11-05"),
+            Some(ExpectedArrival::Date(day(2026, 11, 5)))
+        );
+        assert_eq!(
+            read("2026-11-05T13:42:00"),
+            Some(ExpectedArrival::NaiveDateTime(naive("2026-11-05T13:42:00")))
+        );
+        assert_eq!(
+            read("2026-11-05T13:42:00.500"),
+            Some(ExpectedArrival::NaiveDateTime(naive(
+                "2026-11-05T13:42:00.500"
+            )))
+        );
+        assert_eq!(
+            read("2026-11-05T13:42:00Z"),
+            Some(ExpectedArrival::DateTime(
+                DateTime::parse_from_rfc3339("2026-11-05T13:42:00+00:00").unwrap()
+            ))
+        );
+        assert_eq!(read("soon"), None);
+    }
+
+    #[test]
+    fn the_same_delivery_time_in_another_offset_is_not_novel() {
+        // Records written before offsets were kept hold UTC.
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "Delivered",
+            "actualDeliveryTime": "2026-11-05T23:30:00+00:00"
+        }));
+        let mut u = update(DeliveryStatus::Delivered);
+        u.delivered_at = DateTime::parse_from_rfc3339("2026-11-06T00:30:00+01:00").ok();
+        assert!(!u.is_novel(&parcel));
+    }
+
+    #[test]
+    fn mixed_offsets_order_by_instant() {
+        // 23:30 at -05:00 on the 5th is after 01:00 at +01:00 on the 6th.
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OnItsWay",
+            "history": [
+                {"receivedAt": "2026-11-05T23:30:00-05:00"},
+                {"receivedAt": "2026-11-06T01:00:00+01:00"}
+            ]
+        }));
+        assert_eq!(
+            parcel.last_activity().unwrap().to_rfc3339(),
+            "2026-11-05T23:30:00-05:00"
+        );
+        // 04:30 UTC on the 6th: exactly 365 days on is not yet stale.
+        assert!(!parcel.is_stale(at("2027-11-06T04:30:00Z"), 365));
+        assert!(parcel.is_stale(at("2027-11-07T04:30:01Z"), 365));
     }
 }

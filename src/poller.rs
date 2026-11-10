@@ -264,7 +264,7 @@ fn apply_refresh(
         debug!(tracking = %parcel.tracking_number, "no change since last poll");
         return Ok(RefreshOutcome::Unchanged);
     }
-    let document = apply_update(parcel, &update, Utc::now());
+    let document = apply_update(parcel, &update, Utc::now().fixed_offset());
     store.write(&parcel.path, &document)?;
     info!(
         tracking = %parcel.tracking_number,
@@ -583,7 +583,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use anyhow::anyhow;
-    use chrono::{DateTime, NaiveDate, Utc};
+    use chrono::{DateTime, NaiveDate};
     use serde_json::{Value, json};
 
     use crate::carriers::Carrier;
@@ -1092,11 +1092,7 @@ mod tests {
                    "provider": {"@id": "dhl"}}),
         )]);
         let mut delivered = update(DeliveryStatus::Delivered, "dhl");
-        delivered.delivered_at = Some(
-            DateTime::parse_from_rfc3339("2026-08-28T14:02:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
-        );
+        delivered.delivered_at = DateTime::parse_from_rfc3339("2026-08-28T14:02:00Z").ok();
         delivered.expected_arrival = Some(NaiveDate::from_ymd_opt(2026, 8, 28).unwrap());
 
         fixture

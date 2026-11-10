@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
@@ -338,10 +338,8 @@ fn map_status(code: &str) -> DeliveryStatus {
     }
 }
 
-fn parse_iso(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+fn parse_iso(raw: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(raw).ok()
 }
 
 #[cfg(test)]
@@ -470,6 +468,28 @@ mod tests {
         assert_eq!(
             update.expected_arrival,
             chrono::NaiveDate::from_ymd_opt(2026, 11, 20)
+        );
+    }
+
+    #[test]
+    fn the_eta_date_is_the_one_in_its_own_offset() {
+        let value: Value = serde_json::from_str(
+            r#"{
+                "number": "T123",
+                "track_info": {
+                    "latest_status": {"status": "InTransit"},
+                    "latest_event": {"description": "At depot"},
+                    "time_metrics": {"estimated_delivery_date": {"to": "2026-11-06T00:30:00+01:00"}}
+                }
+            }"#,
+        )
+        .unwrap();
+        let AggregatorOutcome::Data(update) = parse_entry(&value).unwrap() else {
+            panic!("expected Data");
+        };
+        assert_eq!(
+            update.expected_arrival,
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 6)
         );
     }
 

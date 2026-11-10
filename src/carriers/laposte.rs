@@ -10,7 +10,7 @@
 //! to `Unknown` rather than being guessed at.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -115,8 +115,7 @@ impl Shipment {
         let status = map_code(&current.code);
         let delivered_at = (status == DeliveryStatus::Delivered)
             .then_some(self.delivery_date.or(current.date))
-            .flatten()
-            .map(|dt| dt.with_timezone(&Utc));
+            .flatten();
         Some(StatusUpdate {
             status,
             description: current.label,
@@ -214,7 +213,7 @@ mod tests {
         assert_eq!(update.source, "laposte");
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
-            "2023-03-09T08:38:00+00:00"
+            "2023-03-09T09:38:00+01:00"
         );
     }
 
@@ -253,7 +252,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
-            "2026-11-02T10:15:00+00:00"
+            "2026-11-02T11:15:00+01:00"
         );
     }
 

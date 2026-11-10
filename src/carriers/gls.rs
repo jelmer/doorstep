@@ -20,7 +20,7 @@
 //! answers "no hit"), so we strip the twelfth before asking.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDateTime};
 use chrono_tz::Tz;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -393,7 +393,7 @@ fn location_from(entry: &HistoryEntry) -> Option<String> {
 
 /// GLS's history timestamps are local Europe/Berlin times without any
 /// offset.
-fn event_timestamp(entry: &HistoryEntry) -> Option<DateTime<Utc>> {
+fn event_timestamp(entry: &HistoryEntry) -> Option<DateTime<FixedOffset>> {
     let date = entry.date.as_deref()?;
     let time = entry.time.as_deref().unwrap_or("00:00:00");
     let combined = format!("{date} {time}");
@@ -577,7 +577,7 @@ mod tests {
         );
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
-            "2026-10-06T09:24:00+00:00"
+            "2026-10-06T11:24:00+02:00"
         );
         assert_eq!(update.source, "gls");
     }
@@ -591,11 +591,11 @@ mod tests {
         };
         assert_eq!(
             at("2026-01-06", "11:24:00"),
-            Some("2026-01-06T10:24:00+00:00".into())
+            Some("2026-01-06T11:24:00+01:00".into())
         );
         assert_eq!(
             at("2026-07-06", "11:24"),
-            Some("2026-07-06T09:24:00+00:00".into())
+            Some("2026-07-06T11:24:00+02:00".into())
         );
     }
 

@@ -8,7 +8,7 @@
 //! UPS publish no rate limits.
 
 use anyhow::{Context, Result, bail};
-use chrono::{NaiveDate, TimeZone, Utc};
+use chrono::NaiveDate;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 
@@ -195,7 +195,7 @@ impl From<Package> for StatusUpdate {
                 .and_then(|a| a.time.as_deref())
                 .and_then(parse_time)
                 .unwrap_or_default();
-            Utc.from_utc_datetime(&date.and_time(time))
+            date.and_time(time).and_utc().fixed_offset()
         });
 
         StatusUpdate {

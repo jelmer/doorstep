@@ -68,7 +68,8 @@ an unknown name is refused at startup. Without it doorstep uses the
 and falls back to UTC with a warning if neither names a zone. The same
 zone decides which day is today when judging a parcel overdue. Expected
 delivery dates and windows are the carrier's own and are shown as
-given. The JSON API keeps its timestamps in UTC.
+given. Timestamps keep the offset their source gave them, both in the
+records doorstep writes and in the JSON API.
 
 Each carrier is configured in its own section and is only polled when
 its credentials are present. Parcels from a carrier with no section

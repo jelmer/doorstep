@@ -121,7 +121,10 @@ fn track(store: &Store, args: TrackArgs, now: DateTime<Utc>) -> Result<()> {
         status: args.status,
         postcode: args.postcode,
     };
-    if !store.create(&parcel.tracking_number, &parcel.to_document(now))? {
+    if !store.create(
+        &parcel.tracking_number,
+        &parcel.to_document(now.fixed_offset()),
+    )? {
         bail!(
             "a parcel with tracking number {} already exists",
             parcel.tracking_number

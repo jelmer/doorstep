@@ -17,7 +17,7 @@
 //! mailbox are domestic.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::Value;
@@ -351,10 +351,8 @@ fn derive_status(
     }
 }
 
-fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+fn parse_timestamp(raw: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(raw).ok()
 }
 
 fn parse_date(raw: &str) -> Option<NaiveDate> {
@@ -483,7 +481,7 @@ mod tests {
         assert_eq!(update.description.as_deref(), Some("Shipment delivered"));
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
-            "2024-10-29T10:43:02+00:00"
+            "2024-10-29T11:43:02+01:00"
         );
         assert_eq!(update.source, "postnl");
     }
@@ -507,7 +505,7 @@ mod tests {
         assert_eq!(update.status, DeliveryStatus::Delivered);
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
-            "2025-07-23T17:40:55+00:00"
+            "2025-07-23T19:40:55+02:00"
         );
     }
 
@@ -603,7 +601,15 @@ mod tests {
         assert_eq!(update.location.as_deref(), Some("Bruna Amsterdam CS"));
         assert_eq!(
             update.pickup_available_through.unwrap().to_rfc3339(),
-            "2026-08-11T20:00:00+00:00"
+            "2026-08-11T22:00:00+02:00"
+        );
+    }
+
+    #[test]
+    fn dates_are_taken_in_the_timestamps_own_offset() {
+        assert_eq!(
+            parse_date("2026-11-06T00:30:00+01:00"),
+            NaiveDate::from_ymd_opt(2026, 11, 6)
         );
     }
 
