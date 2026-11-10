@@ -231,7 +231,7 @@ impl Aggregator for Track17 {
 /// parcel_tracker integration.
 fn carrier_code(carrier_id: Option<&str>) -> Option<i64> {
     match carrier_id? {
-        "dhl" => Some(7041),
+        "dhl" | "dhl-paket" => Some(7041),
         "dpd" => Some(100005),
         "fedex" => Some(100003),
         "ups" => Some(100002),

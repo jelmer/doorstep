@@ -29,6 +29,7 @@ pub const KNOWN_CARRIERS: &[(&str, &str)] = &[
     ("amazon-us", "Amazon US"),
     ("bol", "bol.com"),
     ("dhl", "DHL"),
+    ("dhl-paket", "DHL Paket"),
     ("dpd", "DPD"),
     ("evri", "Evri"),
     ("fedex", "FedEx"),
@@ -125,6 +126,10 @@ pub fn tracking_url_for(
         "evri" | "hermes" => format!("https://www.evri.com/track/parcel/{enc}"),
         "parcelforce" => format!("https://www.parcelforce.com/track-trace?trackNumber={enc}"),
         "yodel" => format!("https://www.yodel.co.uk/tracking/{enc}"),
+        "dhl-paket" => dhl_paket_url(&enc),
+        // Plain `dhl` is DHL Express unless the number is plainly a
+        // German parcel, which the Express page would not find.
+        "dhl" if is_dhl_paket_nve(tracking) => dhl_paket_url(&enc),
         "dhl" => format!("https://www.dhl.com/en/express/tracking.html?AWB={enc}"),
         "ups" => format!("https://www.ups.com/track?tracknum={enc}"),
         "fedex" => format!("https://www.fedex.com/fedextrack/?trknbr={enc}"),
@@ -149,6 +154,19 @@ pub fn tracking_url_for(
 /// Mirrors the `Carrier::needs_postcode` split on the poller side.
 pub fn carrier_needs_postcode(carrier_id: &str) -> bool {
     matches!(carrier_id, "postnl")
+}
+
+fn dhl_paket_url(enc: &str) -> String {
+    format!("https://www.dhl.de/de/privatkunden/pakete-empfangen/verfolgen.html?piececode={enc}")
+}
+
+/// A DHL Paket NVE: an SSCC under Deutsche Post DHL's GS1 company
+/// prefix 340434, written as 20 digits with the leading `00`
+/// application identifier. DHL Express waybills are much shorter.
+fn is_dhl_paket_nve(tracking: &str) -> bool {
+    tracking.len() == 20
+        && tracking.starts_with("00340434")
+        && tracking.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// GLS parcel number as the public page expects it: 11 ASCII digits.
@@ -223,6 +241,7 @@ mod tests {
             ("parcelforce", "JD6120457", None),
             ("yodel", "JD0002231362139224", None),
             ("dhl", "00340434292135100186", None),
+            ("dhl-paket", "00340434292135100186", None),
             ("ups", "1ZW1677X6800407139", None),
             ("fedex", "888919724694", None),
             ("usps", "9400100000000000000000", None),
@@ -253,6 +272,33 @@ mod tests {
         assert_eq!(
             tracking_url_for("ups", "1ZW1677X6800407139", None).unwrap(),
             "https://www.ups.com/track?tracknum=1ZW1677X6800407139"
+        );
+    }
+
+    #[test]
+    fn dhl_paket_links_to_the_german_tracker() {
+        assert_eq!(
+            tracking_url_for("dhl-paket", "JJD000390007751234567", None).unwrap(),
+            "https://www.dhl.de/de/privatkunden/pakete-empfangen/verfolgen.html?piececode=JJD000390007751234567"
+        );
+    }
+
+    #[test]
+    fn plain_dhl_picks_the_tracker_by_number_format() {
+        // An Express waybill stays on the Express page, matching mailsift.
+        assert_eq!(
+            tracking_url_for("dhl", "1234567890", None).unwrap(),
+            "https://www.dhl.com/en/express/tracking.html?AWB=1234567890"
+        );
+        // A Paket NVE would not be found there.
+        assert_eq!(
+            tracking_url_for("dhl", "00340434292135100186", None).unwrap(),
+            "https://www.dhl.de/de/privatkunden/pakete-empfangen/verfolgen.html?piececode=00340434292135100186"
+        );
+        // 20 digits under another company prefix is not DHL's NVE.
+        assert_eq!(
+            tracking_url_for("dhl", "00123456789012345678", None).unwrap(),
+            "https://www.dhl.com/en/express/tracking.html?AWB=00123456789012345678"
         );
     }
 
