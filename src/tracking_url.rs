@@ -50,6 +50,15 @@ pub fn carrier_label(carrier_id: &str) -> Option<&'static str> {
         .map(|(_, label)| *label)
 }
 
+/// Look up a known carrier by id or label, ignoring case, returning its
+/// id.
+pub fn find_carrier(name: &str) -> Option<&'static str> {
+    KNOWN_CARRIERS
+        .iter()
+        .find(|(id, label)| id.eq_ignore_ascii_case(name) || label.eq_ignore_ascii_case(name))
+        .map(|(id, _)| *id)
+}
+
 /// Build a public tracking URL for a carrier, tracking number, and
 /// optional delivery postcode.
 ///
@@ -186,6 +195,21 @@ fn encode(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn find_carrier_matches_id_or_label_ignoring_case() {
+        assert_eq!(find_carrier("dpd"), Some("dpd"));
+        assert_eq!(find_carrier("DPD"), Some("dpd"));
+        assert_eq!(find_carrier("Royal-Mail"), Some("royal-mail"));
+        assert_eq!(find_carrier("royal mail"), Some("royal-mail"));
+        assert_eq!(find_carrier("BOL.COM"), Some("bol"));
+    }
+
+    #[test]
+    fn find_carrier_rejects_unknown_names() {
+        assert_eq!(find_carrier("pigeon"), None);
+        assert_eq!(find_carrier(""), None);
+    }
 
     #[test]
     fn known_carriers_get_a_url_containing_the_number() {
