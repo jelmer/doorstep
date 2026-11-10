@@ -80,6 +80,25 @@ model of the dashboard itself, which assumes you're serving on
 loopback or a unix socket behind a real reverse proxy. Don't expose
 either directly to the internet.
 
+## Map
+
+With a `[map]` section that sets `enabled = true`, `/map` shows the
+parcels in transit on an OpenStreetMap map, each at the place it was
+last scanned, and the index links to it.
+
+Carriers only report locations as free text ("Bonn", "Stafford DO"), so
+these have to be geocoded. That sends the location strings, though not
+your address or tracking numbers, to a
+[Nominatim](https://nominatim.org/) instance: the public one at
+nominatim.openstreetmap.org unless `nominatim_url` points elsewhere.
+Following its usage policy, lookups happen after each polling round
+rather than when the page is viewed, at most one a second, and every
+answer is cached in `cache_file` (`$XDG_STATE_HOME/doorstep/geocode.json`
+by default) so each distinct string is only looked up once. A location
+that hasn't been looked up yet, or that Nominatim doesn't recognise, is
+listed under the map instead. The page loads Leaflet from unpkg.com and
+tiles from tile.openstreetmap.org in your browser.
+
 ## Carrier coverage
 
 | Carrier | How | Access |
@@ -176,6 +195,7 @@ delivery is history, not uncertainty.
 | POST | `/add` | Handle the form submission and redirect to the new parcel |
 | GET | `/stats` | Aggregate figures over every record on disk |
 | GET | `/carriers` | Every known carrier, how it is polled and whether that is active |
+| GET | `/map` | Parcels in transit on a map, when `[map]` is enabled |
 | GET | `/settings` | HTML form for wiring up carriers |
 | POST | `/settings` | Persist carrier edits and hot-reload the registry |
 | GET | `/api/parcels` | The same overview as JSON |

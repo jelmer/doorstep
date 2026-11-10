@@ -24,6 +24,7 @@ use utoipa::{IntoParams, OpenApi, ToSchema};
 
 use crate::carriers::{CARRIERS, CarrierInfo, PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
+use crate::geocode::{Geocoder, Lookup};
 use crate::parcel::{DeliveryStatus, ExpectedArrival, Item, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
 use crate::receipts::Receipts;
@@ -63,6 +64,8 @@ pub struct AppState {
     /// stats page can show whether carriers and aggregators are
     /// actually being reached.
     pub call_stats: crate::call_stats::CallStats,
+    /// Location lookups for the map; `None` when `[map]` is disabled.
+    pub geocoder: Option<Arc<Geocoder>>,
 }
 
 impl AppState {
@@ -151,6 +154,7 @@ pub fn router(state: AppState) -> Router {
         .route("/", get(index))
         .route("/stats", get(stats_page))
         .route("/carriers", get(carriers_page))
+        .route("/map", get(map_page))
         .route("/add", get(add_form).post(add_submit))
         .route("/parcel/:tracking", get(parcel_detail))
         .route(
@@ -312,12 +316,21 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
     let filtered = apply_filter(parcels, &query, now, state.stale_after_days);
     let (current, previous) = partition(filtered, state.retain_days, state.stale_after_days, now);
 
+    let map_link = if state.geocoder.is_some() {
+        format!(
+            "<a class=\"action\" href=\"{}\">Map</a> ",
+            escape(&state.url("/map"))
+        )
+    } else {
+        String::new()
+    };
     let mut body = String::new();
     body.push_str(&format!(
         "<h1>Parcels</h1>\n<p class=\"meta\">\
          <span data-count=\"transit\">{}</span> in transit, \
          <span data-count=\"delivered\">{}</span> delivered \
          <a class=\"action\" href=\"{}\">Add a parcel</a> \
+         {map_link}\
          <a class=\"action\" href=\"{}\">Statistics</a> \
          <a class=\"action\" href=\"{}\">Carriers</a> \
          <a class=\"action\" href=\"{}\">Settings</a></p>\n",
@@ -1441,6 +1454,148 @@ async fn stats_page(State(state): State<AppState>) -> Response {
     ))
     .into_response()
 }
+
+/// One marker on the map: a place, and the parcels last seen there.
+#[derive(Serialize)]
+struct MapMarker {
+    lat: f64,
+    lon: f64,
+    location: String,
+    parcels: Vec<MapParcel>,
+}
+
+#[derive(Serialize)]
+struct MapParcel {
+    label: String,
+    url: String,
+}
+
+/// Parcels in flight on a map, at the place each was last scanned.
+///
+/// Only locations already in the geocoding cache are placed; the
+/// poller looks up new ones after each round, so the page never waits
+/// on Nominatim.
+async fn map_page(State(state): State<AppState>) -> Response {
+    let Some(geocoder) = &state.geocoder else {
+        let body = format!(
+            "<p><a href=\"{}\">&larr; All parcels</a></p>\n<h1>Map</h1>\n\
+             <p>The map is disabled. Set <code>enabled = true</code> in the \
+             <code>[map]</code> section of the config to turn it on.</p>\n",
+            escape(&state.url("/")),
+        );
+        return Html(page("Map", &body)).into_response();
+    };
+    if let Err(e) = geocoder.reload() {
+        return internal_error("reloading geocode cache", e);
+    }
+    let parcels = match state.load_parcels() {
+        Ok(parcels) => parcels,
+        Err(e) => return internal_error("loading parcels", e),
+    };
+    let now = Utc::now();
+    let (current, _) = partition(parcels, state.retain_days, state.stale_after_days, now);
+    Html(page("Map", &render_map(&state, geocoder, &current))).into_response()
+}
+
+fn render_map(state: &AppState, geocoder: &Geocoder, parcels: &[Parcel]) -> String {
+    let mut markers: Vec<MapMarker> = Vec::new();
+    let mut unplaced = String::new();
+    for parcel in parcels {
+        let detail = state.url(&format!("/parcel/{}", parcel.tracking_number));
+        let label = list_title(parcel).0;
+        let location = parcel.last_location();
+        let why = match location.map(|l| (l, geocoder.cached(l))) {
+            None => "No location reported",
+            Some((_, Lookup::Unresolved)) => "Not looked up yet",
+            Some((_, Lookup::NotFound)) => "Location not recognised",
+            Some((location, Lookup::Found(coords))) => {
+                let entry = MapParcel { label, url: detail };
+                match markers.iter_mut().find(|m| m.location == location) {
+                    Some(marker) => marker.parcels.push(entry),
+                    None => markers.push(MapMarker {
+                        lat: coords.lat,
+                        lon: coords.lon,
+                        location: location.to_string(),
+                        parcels: vec![entry],
+                    }),
+                }
+                continue;
+            }
+        };
+        unplaced.push_str(&format!(
+            "<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+            escape(&detail),
+            escape(&label),
+            escape(parcel.carrier_label()),
+            escape(location.unwrap_or("-")),
+            why,
+        ));
+    }
+
+    // `<` is escaped so a location string can't close the script tag.
+    let data = serde_json::to_string(&markers)
+        .expect("map markers serialise")
+        .replace('<', "\\u003c");
+    let mut body = format!(
+        "<p><a href=\"{}\">&larr; All parcels</a></p>\n<h1>Map</h1>\n\
+         <p class=\"meta\">Parcels in transit, where they were last scanned.</p>\n\
+         <link rel=\"stylesheet\" href=\"{LEAFLET_CSS}\" integrity=\"{LEAFLET_CSS_SRI}\" \
+         crossorigin=\"\">\n\
+         <div id=\"map\"></div>\n\
+         <script type=\"application/json\" id=\"map-data\">{data}</script>\n\
+         <script src=\"{LEAFLET_JS}\" integrity=\"{LEAFLET_JS_SRI}\" crossorigin=\"\"></script>\n\
+         {MAP_SCRIPT}",
+        escape(&state.url("/")),
+    );
+    if !unplaced.is_empty() {
+        body.push_str(
+            "<h2>Not on the map</h2>\n<table>\n<thead><tr><th>Parcel</th><th>Carrier</th>\
+             <th>Last seen</th><th>Why</th></tr></thead>\n<tbody>\n",
+        );
+        body.push_str(&unplaced);
+        body.push_str("</tbody>\n</table>\n");
+    }
+    body
+}
+
+const LEAFLET_CSS: &str = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.css";
+const LEAFLET_CSS_SRI: &str = "sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=";
+const LEAFLET_JS: &str = "https://unpkg.com/leaflet@1.9.4/dist/leaflet.js";
+const LEAFLET_JS_SRI: &str = "sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=";
+
+/// Draws the markers in `#map-data`. Popups are built from DOM nodes
+/// rather than HTML strings, so labels need no escaping here.
+const MAP_SCRIPT: &str = "<script>\n\
+(function () {\n\
+  var markers = JSON.parse(document.getElementById('map-data').textContent);\n\
+  var map = L.map('map');\n\
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {\n\
+    maxZoom: 19,\n\
+    attribution: '&copy; <a href=\"https://www.openstreetmap.org/copyright\">OpenStreetMap</a> contributors'\n\
+  }).addTo(map);\n\
+  var points = [];\n\
+  markers.forEach(function (m) {\n\
+    var popup = document.createElement('div');\n\
+    var heading = document.createElement('strong');\n\
+    heading.textContent = m.location;\n\
+    popup.appendChild(heading);\n\
+    m.parcels.forEach(function (p) {\n\
+      var link = document.createElement('a');\n\
+      link.href = p.url;\n\
+      link.textContent = p.label;\n\
+      popup.appendChild(document.createElement('br'));\n\
+      popup.appendChild(link);\n\
+    });\n\
+    L.marker([m.lat, m.lon]).addTo(map).bindPopup(popup);\n\
+    points.push([m.lat, m.lon]);\n\
+  });\n\
+  if (points.length) {\n\
+    map.fitBounds(points, {maxZoom: 10, padding: [30, 30]});\n\
+  } else {\n\
+    map.setView([30, 0], 2);\n\
+  }\n\
+})();\n\
+</script>\n";
 
 fn render_stats(
     state: &AppState,
@@ -2625,6 +2780,7 @@ table.chart th[scope=\"row\"] { font-family: ui-monospace, monospace; font-weigh
 table.chart td.bar { width: 100%; }
 table.chart td.bar span { display: block; height: 0.9rem; background: #1565c088;
                           border-radius: 0.2rem; min-width: 1px; }
+#map { height: 32rem; margin: 1rem 0; border-radius: 0.4rem; }
 table.chart td.count { text-align: right; width: 3rem; font-variant-numeric: tabular-nums; }
 ";
 
@@ -3019,6 +3175,7 @@ mod tests {
             poll_interval: std::time::Duration::from_secs(3600),
             config: None,
             call_stats: crate::call_stats::CallStats::new(),
+            geocoder: None,
         }
     }
 
@@ -3501,6 +3658,146 @@ mod tests {
         let status = response.status();
         let body = body_string(response).await;
         (status, body)
+    }
+
+    fn write_parcel(dir: &std::path::Path, tracking: &str, body: serde_json::Value) {
+        std::fs::write(
+            dir.join(format!("{tracking}.json")),
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// A state with the map on, whose geocode cache already holds
+    /// `cache`. The Nominatim URL is never contacted by the web layer.
+    fn map_state(dir: &std::path::Path, cache: serde_json::Value) -> AppState {
+        let cache_path = dir.join("geocode.json");
+        std::fs::write(&cache_path, cache.to_string()).unwrap();
+        let geocoder =
+            Geocoder::new(&url::Url::parse("http://127.0.0.1:9/").unwrap(), cache_path).unwrap();
+        AppState {
+            base_path: "/ds".into(),
+            geocoder: Some(Arc::new(geocoder)),
+            ..test_state(&dir.join("parcels"))
+        }
+    }
+
+    #[test]
+    fn map_places_parcels_at_their_cached_location() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parcels = tmp.path().join("parcels");
+        std::fs::create_dir(&parcels).unwrap();
+        let records = [
+            ("A1", "OnItsWay", "Book", Some("Bonn")),
+            ("A2", "OnItsWay", "</script>", Some("Bonn")),
+            ("B1", "OnItsWay", "Lamp", Some("Stafford DO")),
+            ("C1", "OnItsWay", "Mug", Some("Cologne")),
+            ("D1", "OnItsWay", "Pen", None),
+            ("E1", "Delivered", "Old", Some("Berlin")),
+        ];
+        for (tracking, status, description, location) in records {
+            write_parcel(
+                &parcels,
+                tracking,
+                json!({
+                    "trackingNumber": tracking,
+                    "deliveryStatus": status,
+                    "description": description,
+                    "receivedAt": "2026-08-29T09:00:00Z",
+                    "history": [{"deliveryStatus": status, "location": location}]
+                }),
+            );
+        }
+        let state = map_state(
+            tmp.path(),
+            json!({
+                "Bonn": {"lat": 50.7, "lon": 7.1},
+                "Berlin": {"lat": 52.5, "lon": 13.4},
+                "Stafford DO": null
+            }),
+        );
+
+        let mut rows: Vec<Parcel> = state.store.load_all().unwrap();
+        rows.sort_by(|a, b| a.tracking_number.as_str().cmp(b.tracking_number.as_str()));
+        let (current, _) = partition(rows, 90, 365, Utc::now());
+        let html = render_map(&state, state.geocoder.as_deref().unwrap(), &current);
+
+        assert!(
+            html.contains(
+                "<script type=\"application/json\" id=\"map-data\">\
+                 [{\"lat\":50.7,\"lon\":7.1,\"location\":\"Bonn\",\"parcels\":[\
+                 {\"label\":\"Book\",\"url\":\"/ds/parcel/A1\"},\
+                 {\"label\":\"\\u003c/script>\",\"url\":\"/ds/parcel/A2\"}]}]</script>"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<tbody>\n\
+                 <tr><td><a href=\"/ds/parcel/B1\">Lamp</a></td><td>Unknown carrier</td>\
+                 <td>Stafford DO</td><td>Location not recognised</td></tr>\n\
+                 <tr><td><a href=\"/ds/parcel/C1\">Mug</a></td><td>Unknown carrier</td>\
+                 <td>Cologne</td><td>Not looked up yet</td></tr>\n\
+                 <tr><td><a href=\"/ds/parcel/D1\">Pen</a></td><td>Unknown carrier</td>\
+                 <td>-</td><td>No location reported</td></tr>\n\
+                 </tbody>"
+            ),
+            "{html}"
+        );
+        assert!(!html.contains("Berlin"), "{html}");
+    }
+
+    #[tokio::test]
+    async fn map_page_rereads_the_cache_and_is_linked_from_the_index() {
+        let tmp = tempfile::tempdir().unwrap();
+        let parcels = tmp.path().join("parcels");
+        std::fs::create_dir(&parcels).unwrap();
+        write_parcel(
+            &parcels,
+            "A1",
+            json!({
+                "trackingNumber": "A1",
+                "deliveryStatus": "OnItsWay",
+                "receivedAt": "2026-08-29T09:00:00Z",
+                "history": [{"deliveryStatus": "OnItsWay", "location": "Bonn"}]
+            }),
+        );
+        let state = map_state(tmp.path(), json!({}));
+        std::fs::write(
+            tmp.path().join("geocode.json"),
+            r#"{"Bonn": {"lat": 50.7, "lon": 7.1}}"#,
+        )
+        .unwrap();
+
+        let app = router(state);
+        let response = app
+            .clone()
+            .oneshot(Request::builder().uri("/map").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert!(body.contains("\"location\":\"Bonn\""), "{body}");
+
+        let response = app
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let body = body_string(response).await;
+        assert!(
+            body.contains("<a class=\"action\" href=\"/ds/map\">Map</a>"),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn map_page_explains_how_to_turn_it_on_when_disabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (status, body) = get(tmp.path(), "/map").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("The map is disabled."), "{body}");
+        let (_, index) = get(tmp.path(), "/").await;
+        assert!(!index.contains("/map"), "{index}");
     }
 
     #[tokio::test]
@@ -4260,6 +4557,7 @@ mod tests {
             poll_interval: std::time::Duration::from_secs(3600),
             config: None,
             call_stats: crate::call_stats::CallStats::new(),
+            geocoder: None,
         }
     }
 
@@ -4466,6 +4764,7 @@ mod tests {
             poll_interval: std::time::Duration::from_secs(3600),
             config: None,
             call_stats: crate::call_stats::CallStats::new(),
+            geocoder: None,
         }
     }
 
@@ -5499,6 +5798,7 @@ mod tests {
             poll_interval: std::time::Duration::from_secs(3600),
             config: Some(Arc::new(std::sync::Mutex::new(config))),
             call_stats: crate::call_stats::CallStats::new(),
+            geocoder: None,
         };
         (state, config_path)
     }

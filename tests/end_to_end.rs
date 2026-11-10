@@ -94,6 +94,7 @@ fn state(dir: &std::path::Path) -> AppState {
         poll_interval: std::time::Duration::from_secs(3600),
         config: None,
         call_stats: doorstep::call_stats::CallStats::new(),
+        geocoder: None,
     }
 }
 

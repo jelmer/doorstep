@@ -9,6 +9,7 @@ use tracing_subscriber::EnvFilter;
 
 use doorstep::carriers;
 use doorstep::config::Config;
+use doorstep::geocode::Geocoder;
 use doorstep::parcel::{DeliveryStatus, ManualParcel, TrackingNumber};
 use doorstep::poller::Poller;
 use doorstep::store::Store;
@@ -164,6 +165,20 @@ async fn main() -> Result<()> {
         .map(|p| p.trim().to_string())
         .filter(|p| !p.is_empty());
 
+    let geocoder = if config.map.enabled {
+        let cache_file = config
+            .map
+            .cache_file()
+            .context("cannot determine geocode cache path; set map.cache_file")?;
+        info!(nominatim = %config.map.nominatim_url, "map enabled; geocoding parcel locations");
+        Some(Arc::new(Geocoder::new(
+            &config.map.nominatim_url()?,
+            cache_file,
+        )?))
+    } else {
+        None
+    };
+
     // Shared across the poller and the web layer so the stats page
     // sees the same tally the background round is updating.
     let call_stats = doorstep::call_stats::CallStats::new();
@@ -173,6 +188,7 @@ async fn main() -> Result<()> {
             .with_default_postcode(default_postcode)
             .with_stale_after_days(config.stale_after_days)
             .with_call_stats(call_stats)
+            .with_geocoder(geocoder)
             .poll_round()
             .await;
         return Ok(());
@@ -189,6 +205,7 @@ async fn main() -> Result<()> {
         poll_interval: config.poll_interval(),
         config: Some(Arc::new(std::sync::Mutex::new(config.clone()))),
         call_stats: call_stats.clone(),
+        geocoder: geocoder.clone(),
     };
 
     let listen = args.listen.unwrap_or_else(|| config.listen.clone());
@@ -200,7 +217,8 @@ async fn main() -> Result<()> {
     let poller = Poller::new(store, carriers, config.poll_interval())
         .with_default_postcode(default_postcode)
         .with_stale_after_days(config.stale_after_days)
-        .with_call_stats(call_stats);
+        .with_call_stats(call_stats)
+        .with_geocoder(geocoder);
     // Both tasks stop on ctrl-c; whichever returns first ends the
     // process, and the other is dropped with it.
     tokio::select! {
