@@ -74,7 +74,8 @@ stale_after_days = 30
 # client_secret_file = "/etc/doorstep/royalmail.secret"
 
 # DHL Unified Shipment Tracking. Self-signup, free tier is 250 calls a
-# day and one call per five seconds.
+# day and one call per five seconds. The key serves both `dhl` and
+# `dhl-paket` parcels.
 # [dhl]
 # api_key_file = "/etc/doorstep/dhl.key"
 

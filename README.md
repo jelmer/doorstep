@@ -85,6 +85,7 @@ either directly to the internet.
 | Carrier | How | Access |
 | --- | --- | --- |
 | DHL | Unified Shipment Tracking API | Self-signup, 250 calls/day |
+| DHL Paket | Unified Shipment Tracking API | Shares the DHL key |
 | FedEx | Track API | Self-signup; production needs an account number |
 | UPS | Tracking API | Self-signup; needs a linked account number |
 | USPS | Tracking API v3 | Business Customer Gateway account |
@@ -96,6 +97,12 @@ either directly to the internet.
 The `/carriers` page lists every carrier doorstep recognises,
 including the ones it cannot poll and why, along with whether each is
 active with the current settings.
+
+DHL's API covers every DHL division. Parcels filed as `dhl` are looked
+up across all of them and link to the DHL Express tracking page, unless
+the number is a DHL Paket NVE (20 digits starting `00340434`). Parcels
+filed as `dhl-paket` are looked up with the query restricted to DHL
+Paket Deutschland and link to the dhl.de tracking page.
 
 DPD is a special case worth understanding. DPD publish no tracking
 API, but the backend behind their consumer tracking site answers

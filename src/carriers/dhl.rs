@@ -4,6 +4,11 @@
 //! a `DHL-API-Key` header. Self-signup keys are rate limited to 250
 //! calls a day and one call per five seconds, which the poll interval
 //! has to respect.
+//!
+//! The same API answers for every DHL division. `dhl` asks it about
+//! all of them; `dhl-paket` pins the query to DHL Paket Deutschland
+//! with `service=parcel-de`, so a number that also exists in another
+//! division resolves to the German parcel.
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
@@ -20,23 +25,44 @@ pub struct Dhl {
     client: Client,
     api_key: String,
     api_url: String,
+    id: &'static str,
+    service: Option<&'static str>,
 }
 
 impl Dhl {
+    /// Any DHL division.
     pub fn new(config: &DhlConfig) -> Result<Self> {
+        Self::build(config, "dhl", None)
+    }
+
+    /// DHL Paket Deutschland only.
+    pub fn paket(config: &DhlConfig) -> Result<Self> {
+        Self::build(config, "dhl-paket", Some("parcel-de"))
+    }
+
+    fn build(config: &DhlConfig, id: &'static str, service: Option<&'static str>) -> Result<Self> {
         Ok(Self {
             client: build_client("DHL")?,
             api_key: read_secret(&config.api_key_file)?,
             api_url: API_URL.to_string(),
+            id,
+            service,
         })
     }
 
     #[cfg(test)]
-    fn with_url(api_url: String, api_key: String) -> Result<Self> {
+    fn with_url(
+        api_url: String,
+        api_key: String,
+        id: &'static str,
+        service: Option<&'static str>,
+    ) -> Result<Self> {
         Ok(Self {
             client: build_client("DHL")?,
             api_key,
             api_url,
+            id,
+            service,
         })
     }
 }
@@ -44,15 +70,19 @@ impl Dhl {
 #[async_trait::async_trait]
 impl Carrier for Dhl {
     fn id(&self) -> &str {
-        "dhl"
+        self.id
     }
 
     async fn track(&self, tracking_number: &str) -> Result<Option<StatusUpdate>> {
+        let mut query = vec![("trackingNumber", tracking_number)];
+        if let Some(service) = self.service {
+            query.push(("service", service));
+        }
         let response = self
             .client
             .get(&self.api_url)
             .header("DHL-API-Key", &self.api_key)
-            .query(&[("trackingNumber", tracking_number)])
+            .query(&query)
             .send()
             .await
             .with_context(|| format!("GET {}", self.api_url))?;
@@ -72,7 +102,11 @@ impl Carrier for Dhl {
 
         let parsed: TrackResponse = serde_json::from_str(&body)
             .with_context(|| format!("parsing DHL response: {}", truncate(&body, 200)))?;
-        Ok(parsed.shipments.into_iter().next().map(Into::into))
+        Ok(parsed
+            .shipments
+            .into_iter()
+            .next()
+            .map(|s| s.into_update(self.id)))
     }
 }
 
@@ -112,9 +146,9 @@ struct Address {
     address_locality: Option<String>,
 }
 
-impl From<Shipment> for StatusUpdate {
-    fn from(shipment: Shipment) -> Self {
-        let current = shipment.status.as_ref().or_else(|| shipment.events.first());
+impl Shipment {
+    fn into_update(self, source: &str) -> StatusUpdate {
+        let current = self.status.as_ref().or_else(|| self.events.first());
         let status = current
             .and_then(|e| e.status_code.as_deref())
             .map(map_status)
@@ -137,12 +171,12 @@ impl From<Shipment> for StatusUpdate {
                 .and_then(|e| e.location.as_ref())
                 .and_then(|l| l.address.as_ref())
                 .and_then(|a| a.address_locality.clone()),
-            expected_arrival: shipment
+            expected_arrival: self
                 .estimated_time_of_delivery
                 .as_deref()
                 .and_then(parse_date),
             delivered_at,
-            source: "dhl".to_string(),
+            source: source.to_string(),
             pickup_code: None,
             pickup_available_from: None,
             pickup_available_through: None,
@@ -150,7 +184,9 @@ impl From<Shipment> for StatusUpdate {
     }
 }
 
-/// DHL's `statusCode` vocabulary is a closed set of five values.
+/// DHL's `statusCode` vocabulary is a closed set of five values, the
+/// same for every division. The free-text `status` and `description`
+/// follow the request language and are only shown, never matched on.
 fn map_status(code: &str) -> DeliveryStatus {
     match code {
         "pre-transit" => DeliveryStatus::Scheduled,
@@ -186,7 +222,12 @@ mod tests {
 
     fn update_from(json: &str) -> StatusUpdate {
         let parsed: TrackResponse = serde_json::from_str(json).unwrap();
-        parsed.shipments.into_iter().next().unwrap().into()
+        parsed
+            .shipments
+            .into_iter()
+            .next()
+            .unwrap()
+            .into_update("dhl")
     }
 
     #[test]
@@ -245,6 +286,27 @@ mod tests {
     }
 
     #[test]
+    fn german_wording_does_not_affect_the_status() {
+        // Paket events often come back in German; only statusCode is
+        // mapped, so the text passes through as the description.
+        let update = update_from(
+            r#"{"shipments":[{"service":"parcel-de",
+                 "status":{"timestamp":"2026-08-28T14:12:00","statusCode":"failure",
+                   "status":"Zustellung nicht m\u00f6glich",
+                   "description":"Die Sendung konnte nicht zugestellt werden. Sie liegt in der Filiale zur Abholung bereit.",
+                   "location":{"address":{"addressLocality":"M\u00fcnchen"}}}}]}"#,
+        );
+        assert_eq!(update.status, DeliveryStatus::Problem);
+        assert_eq!(
+            update.description.as_deref(),
+            Some(
+                "Die Sendung konnte nicht zugestellt werden. Sie liegt in der Filiale zur Abholung bereit."
+            )
+        );
+        assert_eq!(update.location.as_deref(), Some("M\u{fc}nchen"));
+    }
+
+    #[test]
     fn empty_shipments_yields_nothing() {
         let parsed: TrackResponse = serde_json::from_str(r#"{"shipments":[]}"#).unwrap();
         assert!(parsed.shipments.into_iter().next().is_none());
@@ -269,15 +331,26 @@ mod tests {
 #[cfg(test)]
 mod http_tests {
     use super::*;
-    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::matchers::{header, method, path, query_param, query_param_is_missing};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     async fn client(server: &MockServer) -> Dhl {
         Dhl::with_url(
             format!("{}/track/shipments", server.uri()),
             "test-key".into(),
+            "dhl",
+            None,
         )
         .unwrap()
+    }
+
+    fn transit_response() -> ResponseTemplate {
+        ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "shipments": [{
+                "status": {"timestamp": "2026-08-28T09:00:00", "statusCode": "transit",
+                           "status": "In transit"}
+            }]
+        }))
     }
 
     #[tokio::test]
@@ -287,13 +360,8 @@ mod http_tests {
             .and(path("/track/shipments"))
             .and(header("DHL-API-Key", "test-key"))
             .and(query_param("trackingNumber", "00340434292135100186"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "shipments": [{
-                    "id": "00340434292135100186",
-                    "status": {"timestamp": "2026-08-28T09:00:00", "statusCode": "transit",
-                               "status": "In transit"}
-                }]
-            })))
+            .and(query_param_is_missing("service"))
+            .respond_with(transit_response())
             .expect(1)
             .mount(&server)
             .await;
@@ -305,6 +373,32 @@ mod http_tests {
             .unwrap()
             .unwrap();
         assert_eq!(update.status, DeliveryStatus::OnItsWay);
+        assert_eq!(update.source, "dhl");
+    }
+
+    #[tokio::test]
+    async fn paket_pins_the_service_to_parcel_de() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/track/shipments"))
+            .and(query_param("trackingNumber", "00340434292135100186"))
+            .and(query_param("service", "parcel-de"))
+            .respond_with(transit_response())
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let paket = Dhl::with_url(
+            format!("{}/track/shipments", server.uri()),
+            "test-key".into(),
+            "dhl-paket",
+            Some("parcel-de"),
+        )
+        .unwrap();
+        assert_eq!(paket.id(), "dhl-paket");
+        let update = paket.track("00340434292135100186").await.unwrap().unwrap();
+        assert_eq!(update.status, DeliveryStatus::OnItsWay);
+        assert_eq!(update.source, "dhl-paket");
     }
 
     #[tokio::test]

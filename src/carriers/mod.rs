@@ -47,6 +47,7 @@ pub fn build_registry(config: &crate::config::Config) -> Result<Registry> {
     }
     if let Some(cfg) = &config.dhl {
         registry.insert(Box::new(dhl::Dhl::new(cfg)?));
+        registry.insert(Box::new(dhl::Dhl::paket(cfg)?));
     }
     if let Some(cfg) = &config.ups {
         registry.insert(Box::new(ups::Ups::new(cfg)?));
@@ -158,6 +159,15 @@ pub const CARRIERS: &[CarrierInfo] = &[
     CarrierInfo {
         id: "dhl",
         label: "DHL",
+        method: PollMethod::DirectApi {
+            docs_url: "https://developer.dhl.com/api-catalog",
+            client_id: false,
+        },
+    },
+    // Same API and key as `dhl`, pinned to the German parcel service.
+    CarrierInfo {
+        id: "dhl-paket",
+        label: "DHL Paket",
         method: PollMethod::DirectApi {
             docs_url: "https://developer.dhl.com/api-catalog",
             client_id: false,
@@ -525,6 +535,15 @@ mod tests {
             assert_eq!(c.id, canonical_id(c.id), "{} is an alias, not an id", c.id);
             assert!(!c.label.is_empty());
         }
+    }
+
+    #[test]
+    fn dhl_key_registers_both_dhl_clients() {
+        let (_tmp, config) = config_with_all_carriers();
+        let registry = build_registry(&config).unwrap();
+        assert_eq!(registry.get("dhl").unwrap().id(), "dhl");
+        assert_eq!(registry.get("dhl-paket").unwrap().id(), "dhl-paket");
+        assert_eq!(registry.get("dhl-paket").unwrap().info().label, "DHL Paket");
     }
 
     #[test]
