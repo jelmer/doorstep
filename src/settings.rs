@@ -65,6 +65,7 @@ pub struct SettingsForm {
     pub ups: CarrierUpdate,
     pub fedex: CarrierUpdate,
     pub usps: CarrierUpdate,
+    pub postnord: CarrierUpdate,
     pub track17: CarrierUpdate,
 }
 
@@ -130,6 +131,14 @@ pub fn apply(config: &Config, form: &SettingsForm) -> Result<Config> {
         &secrets_dir,
         "usps",
         SecretField::ClientSecretFile,
+    )?;
+    apply_credentialed(
+        &mut doc,
+        "postnord",
+        &form.postnord,
+        &secrets_dir,
+        "postnord",
+        SecretField::ApiKeyFile,
     )?;
     apply_credentialed(
         &mut doc,
@@ -340,6 +349,7 @@ pub fn snapshot(config: &Config) -> Snapshot {
                 .as_ref()
                 .map(|c| (&c.client_id, &c.client_secret_file)),
         ),
+        postnord: snapshot_key_only(config.postnord.as_ref().map(|c| &c.api_key_file)),
         track17: snapshot_key_only(config.track17.as_ref().map(|c| &c.api_key_file)),
         secrets_dir: config.secrets_dir(),
     }
@@ -352,6 +362,7 @@ pub struct Snapshot {
     pub ups: CarrierState,
     pub fedex: CarrierState,
     pub usps: CarrierState,
+    pub postnord: CarrierState,
     pub track17: CarrierState,
     pub secrets_dir: Option<PathBuf>,
 }
@@ -428,6 +439,36 @@ mod tests {
         );
         let reloaded = fs::read_to_string(&config.source).unwrap();
         assert!(reloaded.contains("[track17]"), "got: {reloaded}");
+    }
+
+    #[test]
+    fn saving_a_postnord_api_key_writes_the_file_and_adds_the_section() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secrets = tmp.path().join("secrets");
+        let config = config_from(
+            tmp.path(),
+            &format!(
+                "parcels_dir = \"PARCELS_DIR\"\nsecrets_dir = \"{}\"\n",
+                secrets.display()
+            ),
+        );
+
+        let form = SettingsForm {
+            postnord: CarrierUpdate {
+                secret: "pn-key".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let updated = apply(&config, &form).unwrap();
+
+        let postnord = updated.postnord.as_ref().unwrap();
+        assert_eq!(postnord.api_key_file, secrets.join("postnord.secret"));
+        assert_eq!(
+            fs::read_to_string(&postnord.api_key_file).unwrap(),
+            "pn-key\n"
+        );
+        assert!(snapshot(&updated).postnord.secret_present);
     }
 
     #[test]

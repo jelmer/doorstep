@@ -79,6 +79,7 @@ either directly to the internet.
 | UPS | Tracking API | Self-signup; needs a linked account number |
 | USPS | Tracking API v3 | Business Customer Gateway account |
 | Royal Mail | Tracking API V2 | Contract, via an account manager |
+| PostNord | Track and Trace API | Self-signup |
 | DPD UK | Consumer-site endpoint | None needed |
 | PostNL | Consumer-site endpoint | None needed |
 

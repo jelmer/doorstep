@@ -35,6 +35,7 @@ pub const KNOWN_CARRIERS: &[(&str, &str)] = &[
     ("gls", "GLS"),
     ("parcelforce", "Parcelforce"),
     ("postnl", "PostNL"),
+    ("postnord", "PostNord"),
     ("royal-mail", "Royal Mail"),
     ("ups", "UPS"),
     ("usps", "USPS"),
@@ -111,6 +112,7 @@ pub fn tracking_url_for(
             }
             format!("https://jouw.postnl.nl/track-and-trace/{enc}-NL-{pc}")
         }
+        "postnord" => format!("https://tracking.postnord.com/en/tracking?id={enc}"),
         "evri" | "hermes" => format!("https://www.evri.com/track/parcel/{enc}"),
         "parcelforce" => format!("https://www.parcelforce.com/track-trace?trackNumber={enc}"),
         "yodel" => format!("https://www.yodel.co.uk/tracking/{enc}"),
@@ -192,6 +194,7 @@ mod tests {
             ("dpd", "15976979782045", None),
             ("gls", "12345678901", None),
             ("postnl", "3SOPKZ664212625", Some("3533TK")),
+            ("postnord", "RR078278874SE", None),
             ("evri", "T03IZA0005407734", None),
             ("parcelforce", "JD6120457", None),
             ("yodel", "JD0002231362139224", None),
@@ -251,6 +254,15 @@ mod tests {
         assert_eq!(
             tracking_url_for("postnl", "3SCCVZ035489981", Some("3533 tk")).unwrap(),
             "https://jouw.postnl.nl/track-and-trace/3SCCVZ035489981-NL-3533TK"
+        );
+    }
+
+    #[test]
+    fn postnord_links_to_the_tracking_page() {
+        // tracking.postnord.com/<lang>/?id= redirects here client-side.
+        assert_eq!(
+            tracking_url_for("postnord", "RR078278874SE", None).unwrap(),
+            "https://tracking.postnord.com/en/tracking?id=RR078278874SE"
         );
     }
 

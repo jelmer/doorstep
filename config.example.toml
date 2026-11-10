@@ -96,6 +96,11 @@ stale_after_days = 30
 # client_id = "..."
 # client_secret_file = "/etc/doorstep/usps.secret"
 
+# PostNord Track and Trace. Self-signup API key from the developer
+# portal.
+# [postnord]
+# api_key_file = "/etc/doorstep/postnord.key"
+
 # DPD UK, GLS and PostNL need no credentials: they use unauthenticated
 # consumer-site endpoints, and doorstep always polls them for parcels
 # whose provider matches. All three are undocumented and may break
