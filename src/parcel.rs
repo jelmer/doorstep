@@ -699,6 +699,16 @@ impl StatusUpdate {
     /// parcel. Polling every few minutes would otherwise append an
     /// identical history entry each time.
     pub fn is_novel(&self, parcel: &Parcel) -> bool {
+        // The same carrier event already recorded, typically one that
+        // lost to newer news and so left the top-level fields alone.
+        let already_recorded = self.event_time.is_some()
+            && parcel.events.iter().any(|e| {
+                e.received_at == self.event_time
+                    && e.status.as_deref().map(DeliveryStatus::parse) == Some(self.status)
+            });
+        if already_recorded {
+            return false;
+        }
         if self.status != DeliveryStatus::Unknown && self.status != parcel.status {
             return true;
         }
@@ -1564,6 +1574,25 @@ mod tests {
 
         let merged = apply_update(&parcel, &u, now);
         assert_eq!(merged["deliveryStatus"], "OutForDelivery");
+    }
+
+    #[test]
+    fn lagging_poll_is_recorded_once() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "deliveryStatus": "OutForDelivery",
+            "history": [
+                {"receivedAt": "2026-08-04T10:00:00Z", "deliveryStatus": "OutForDelivery"}
+            ]
+        }));
+        let u = StatusUpdate {
+            event_time: DateTime::parse_from_rfc3339("2026-08-04T07:00:00Z").ok(),
+            ..update(DeliveryStatus::OnItsWay)
+        };
+        let now = DateTime::parse_from_rfc3339("2026-08-04T10:30:00Z").unwrap();
+
+        let polled = parcel_from(apply_update(&parcel, &u, now));
+        assert!(!u.is_novel(&polled));
     }
 
     /// A record whose newest news is a 10:00 out-for-delivery mail.
