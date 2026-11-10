@@ -227,21 +227,26 @@ impl Aggregator for Track17 {
 /// relying on auto-detection, which can be wrong for short or shared
 /// number formats. An unknown id returns None and 17track picks.
 ///
-/// Codes are from 17track's carrier list; verified against the python
-/// parcel_tracker integration.
+/// Codes are the `key` field of 17track's published carrier list,
+/// <https://res.17track.net/asset/carrier/info/apicarrier.all.json>.
+///
+/// Plain `dhl` is left to auto-detection: it covers both DHL Express
+/// waybills and DHL Paket numbers, which 17track lists as separate
+/// carriers. PostNord is likewise split per country.
 fn carrier_code(carrier_id: Option<&str>) -> Option<i64> {
     match carrier_id? {
-        "dhl" | "dhl-paket" => Some(7041),
-        "dpd" => Some(100005),
+        "dhl-paket" => Some(7041),
+        "dpd" => Some(100010),
         "fedex" => Some(100003),
         "ups" => Some(100002),
         "usps" => Some(21051),
-        "royal-mail" => Some(3011),
-        "postnl" => Some(190271),
-        "evri" | "hermes" => Some(190024),
-        "yodel" => Some(190007),
-        "parcelforce" => Some(190014),
-        "gls" => Some(100001),
+        "royal-mail" => Some(11031),
+        "parcelforce" => Some(11033),
+        "postnl" => Some(14041),
+        "evri" | "hermes" => Some(100331),
+        "yodel" => Some(100017),
+        "gls" => Some(100005),
+        "laposte" | "colissimo" => Some(6051),
         _ => None,
     }
 }
@@ -357,6 +362,50 @@ mod tests {
         assert_eq!(map_status("Exception"), DeliveryStatus::Problem);
         assert_eq!(map_status("NotFound"), DeliveryStatus::Unknown);
         assert_eq!(map_status(""), DeliveryStatus::Unknown);
+    }
+
+    #[test]
+    fn carrier_codes() {
+        let codes: Vec<(&str, Option<i64>)> = [
+            "dhl",
+            "dhl-paket",
+            "dpd",
+            "fedex",
+            "ups",
+            "usps",
+            "royal-mail",
+            "parcelforce",
+            "postnl",
+            "postnord",
+            "evri",
+            "yodel",
+            "gls",
+            "laposte",
+            "colissimo",
+        ]
+        .into_iter()
+        .map(|id| (id, carrier_code(Some(id))))
+        .collect();
+        assert_eq!(
+            codes,
+            vec![
+                ("dhl", None),
+                ("dhl-paket", Some(7041)),
+                ("dpd", Some(100010)),
+                ("fedex", Some(100003)),
+                ("ups", Some(100002)),
+                ("usps", Some(21051)),
+                ("royal-mail", Some(11031)),
+                ("parcelforce", Some(11033)),
+                ("postnl", Some(14041)),
+                ("postnord", None),
+                ("evri", Some(100331)),
+                ("yodel", Some(100017)),
+                ("gls", Some(100005)),
+                ("laposte", Some(6051)),
+                ("colissimo", Some(6051)),
+            ]
+        );
     }
 
     #[test]
