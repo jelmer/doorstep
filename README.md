@@ -54,10 +54,21 @@ round.
     # parcel whose record only names the order.
     # receipts_dir = "/home/jelmer/Documents/receipts"
 
+    # Optional: the zone to show times in. Defaults to the system's.
+    # timezone = "Europe/London"
+
 With `receipts_dir` set, a parcel that has an `orderNumber` (or, for
 Amazon, an order number as its tracking number) but no `itemShipped`
 of its own is shown with the items and merchant from the matching
 receipt. The receipts are reread on each page load, like the parcels.
+
+Times on the HTML pages are shown in `timezone`, an IANA zone name;
+an unknown name is refused at startup. Without it doorstep uses the
+`TZ` environment variable, then whatever `/etc/localtime` points at,
+and falls back to UTC with a warning if neither names a zone. The same
+zone decides which day is today when judging a parcel overdue. Expected
+delivery dates and windows are the carrier's own and are shown as
+given. The JSON API keeps its timestamps in UTC.
 
 Each carrier is configured in its own section and is only polled when
 its credentials are present. Parcels from a carrier with no section

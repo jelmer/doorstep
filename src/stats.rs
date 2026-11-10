@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{DateTime, Datelike, Utc};
+use chrono_tz::Tz;
 use serde::Serialize;
 use utoipa::ToSchema;
 
@@ -52,8 +53,9 @@ pub struct Stats {
     /// Counts per merchant, most-frequent first. Only parcels with a
     /// merchant contribute.
     pub by_merchant: Vec<Bucket>,
-    /// Deliveries per month for the last 12 months up to `now`,
-    /// oldest first. Months with no deliveries are included as zeroes.
+    /// Deliveries per month in the display timezone for the last 12
+    /// months up to `now`, oldest first. Months with no deliveries are
+    /// included as zeroes.
     pub deliveries_by_month: Vec<MonthCount>,
     /// Time-to-delivery stats, when any delivered parcel has both a
     /// first-seen timestamp and a delivery timestamp.
@@ -61,7 +63,10 @@ pub struct Stats {
 }
 
 impl Stats {
-    pub fn compute(parcels: &[Parcel], now: DateTime<Utc>, stale_after_days: i64) -> Self {
+    /// `tz` decides which day is today, for overdue parcels, and which
+    /// month a delivery falls in.
+    pub fn compute(parcels: &[Parcel], now: DateTime<Utc>, tz: Tz, stale_after_days: i64) -> Self {
+        let today = now.with_timezone(&tz).date_naive();
         let mut by_status: HashMap<DeliveryStatus, usize> = HashMap::new();
         let mut by_carrier: BTreeMap<String, usize> = BTreeMap::new();
         let mut by_merchant: BTreeMap<String, usize> = BTreeMap::new();
@@ -82,7 +87,7 @@ impl Stats {
             if parcel.is_in_flight(now, stale_after_days) {
                 active += 1;
             }
-            if parcel.is_overdue(now) {
+            if parcel.is_overdue(today) {
                 overdue += 1;
             }
             if status == DeliveryStatus::Delivered {
@@ -101,7 +106,7 @@ impl Stats {
             by_status: order_by_status(&by_status),
             by_carrier: order_by_count(by_carrier),
             by_merchant: order_by_count(by_merchant),
-            deliveries_by_month: deliveries_by_month(parcels, now),
+            deliveries_by_month: deliveries_by_month(parcels, now, tz),
             delivery_time: DeliveryTime::from_days(durations_days),
         }
     }
@@ -168,12 +173,12 @@ fn order_by_count(map: BTreeMap<String, usize>) -> Vec<Bucket> {
     out
 }
 
-fn deliveries_by_month(parcels: &[Parcel], now: DateTime<Utc>) -> Vec<MonthCount> {
-    let months = last_twelve_months(now);
+fn deliveries_by_month(parcels: &[Parcel], now: DateTime<Utc>, tz: Tz) -> Vec<MonthCount> {
+    let months = last_twelve_months(now.with_timezone(&tz));
     let mut counts: BTreeMap<String, usize> = months.iter().map(|m| (m.clone(), 0)).collect();
     let earliest = months.first().cloned().unwrap_or_default();
     for parcel in parcels {
-        if let Some(when) = parcel.delivered_at {
+        if let Some(when) = parcel.delivered_at.map(|t| t.with_timezone(&tz)) {
             let key = format!("{:04}-{:02}", when.year(), when.month());
             if key.as_str() >= earliest.as_str()
                 && let Some(v) = counts.get_mut(&key)
@@ -193,7 +198,7 @@ fn deliveries_by_month(parcels: &[Parcel], now: DateTime<Utc>) -> Vec<MonthCount
 
 /// The last twelve calendar months up to and including `now`, oldest
 /// first, formatted `YYYY-MM`.
-fn last_twelve_months(now: DateTime<Utc>) -> Vec<String> {
+fn last_twelve_months(now: impl Datelike) -> Vec<String> {
     let mut year = now.year();
     let mut month = now.month() as i32;
     let mut out = Vec::with_capacity(12);
@@ -229,7 +234,7 @@ mod tests {
 
     #[test]
     fn empty_directory_produces_zeroed_stats() {
-        let stats = Stats::compute(&[], now(), 365);
+        let stats = Stats::compute(&[], now(), Tz::UTC, 365);
         assert_eq!(stats.total, 0);
         assert_eq!(stats.active, 0);
         assert_eq!(stats.overdue, 0);
@@ -276,7 +281,7 @@ mod tests {
                 "history": [{"seen_at": "2026-08-10T09:00:00Z", "deliveryStatus": "OnItsWay"}]
             })),
         ];
-        let stats = Stats::compute(&parcels, now(), 365);
+        let stats = Stats::compute(&parcels, now(), Tz::UTC, 365);
         assert_eq!(stats.total, 3);
         assert_eq!(stats.active, 1);
         assert_eq!(stats.delivered, 2);
@@ -314,7 +319,7 @@ mod tests {
                 "deliveryStatus": "OnItsWay"
             })),
         ];
-        let stats = Stats::compute(&parcels, now(), 365);
+        let stats = Stats::compute(&parcels, now(), Tz::UTC, 365);
         assert_eq!(stats.total, 3);
         assert_eq!(
             stats
@@ -335,7 +340,7 @@ mod tests {
                 "merchant": {"@type": "Organization", "name": "Pimoroni"}
             })),
         ];
-        let stats = Stats::compute(&parcels, now(), 365);
+        let stats = Stats::compute(&parcels, now(), Tz::UTC, 365);
         assert_eq!(
             stats
                 .by_merchant
@@ -354,7 +359,7 @@ mod tests {
             "actualDeliveryTime": "2026-07-04T09:00:00Z",
             "receivedAt": "2026-07-01T09:00:00Z",
         }))];
-        let stats = Stats::compute(&parcels, now(), 365);
+        let stats = Stats::compute(&parcels, now(), Tz::UTC, 365);
         let jul = stats
             .deliveries_by_month
             .iter()
@@ -379,7 +384,7 @@ mod tests {
             "actualDeliveryTime": "2020-01-01T09:00:00Z",
             "receivedAt": "2019-12-30T09:00:00Z",
         }))];
-        let stats = Stats::compute(&parcels, now(), 365);
+        let stats = Stats::compute(&parcels, now(), Tz::UTC, 365);
         assert_eq!(
             stats
                 .deliveries_by_month
@@ -401,7 +406,7 @@ mod tests {
                 {"receivedAt": "2026-08-05T09:00:00Z", "deliveryStatus": "OutForDelivery"}
             ]
         }))];
-        let stats = Stats::compute(&parcels, now(), 365);
+        let stats = Stats::compute(&parcels, now(), Tz::UTC, 365);
         let d = stats.delivery_time.unwrap();
         assert_eq!(d.sample, 1);
         assert_eq!(d.median_days, 9);
@@ -416,7 +421,7 @@ mod tests {
             "deliveryStatus": "Delivered",
             "history": [{"receivedAt": "2026-08-01T09:00:00Z", "deliveryStatus": "Delivered"}]
         }))];
-        let stats = Stats::compute(&parcels, now(), 365);
+        let stats = Stats::compute(&parcels, now(), Tz::UTC, 365);
         assert!(stats.delivery_time.is_none());
     }
 
@@ -436,7 +441,48 @@ mod tests {
                 "receivedAt": "2026-08-25T09:00:00Z",
             })),
         ];
-        let stats = Stats::compute(&parcels, now(), 365);
+        let stats = Stats::compute(&parcels, now(), Tz::UTC, 365);
         assert_eq!(stats.overdue, 1);
+    }
+
+    #[test]
+    fn overdue_uses_the_local_date() {
+        let parcels = vec![parcel(json!({
+            "trackingNumber": "A",
+            "deliveryStatus": "OnItsWay",
+            "expectedArrivalUntil": "2026-09-03",
+            "receivedAt": "2026-09-01T09:00:00Z",
+        }))];
+        // 23:30 UTC on the 3rd is already the 4th in Amsterdam.
+        let late = DateTime::parse_from_rfc3339("2026-09-03T23:30:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert_eq!(Stats::compute(&parcels, late, Tz::UTC, 365).overdue, 0);
+        assert_eq!(
+            Stats::compute(&parcels, late, Tz::Europe__Amsterdam, 365).overdue,
+            1
+        );
+    }
+
+    #[test]
+    fn deliveries_are_bucketed_by_local_month() {
+        let parcels = vec![parcel(json!({
+            "trackingNumber": "A",
+            "deliveryStatus": "Delivered",
+            "actualDeliveryTime": "2026-08-31T22:30:00Z",
+        }))];
+        let count = |tz| {
+            Stats::compute(&parcels, now(), tz, 365)
+                .deliveries_by_month
+                .into_iter()
+                .filter(|m| m.count > 0)
+                .map(|m| (m.month, m.count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(count(Tz::UTC), vec![("2026-08".to_string(), 1)]);
+        assert_eq!(
+            count(Tz::Europe__Amsterdam),
+            vec![("2026-09".to_string(), 1)]
+        );
     }
 }

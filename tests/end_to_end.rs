@@ -95,6 +95,7 @@ fn state(dir: &std::path::Path) -> AppState {
         config: None,
         call_stats: doorstep::call_stats::CallStats::new(),
         geocoder: None,
+        timezone: chrono_tz::Tz::UTC,
     }
 }
 

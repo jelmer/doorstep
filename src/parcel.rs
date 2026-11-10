@@ -502,12 +502,13 @@ impl Parcel {
     }
 
     /// Whether the carrier's own promise date has slipped: an expected
-    /// arrival strictly before today's UTC date on a parcel that has not
-    /// reached a terminal state. Parcels without an expected date are
-    /// never overdue -- silence is not the same as a missed promise.
-    pub fn is_overdue(&self, now: DateTime<Utc>) -> bool {
+    /// arrival strictly before `today`, the user's local date, on a
+    /// parcel that has not reached a terminal state. Parcels without an
+    /// expected date are never overdue -- silence is not the same as a
+    /// missed promise.
+    pub fn is_overdue(&self, today: NaiveDate) -> bool {
         match self.expected_arrival {
-            Some(date) if date < now.date_naive() => !self.effective_status().is_final(),
+            Some(date) if date < today => !self.effective_status().is_final(),
             _ => false,
         }
     }
@@ -996,6 +997,10 @@ mod tests {
         assert_eq!(DeliveryStatus::parse("wat"), DeliveryStatus::Unknown);
     }
 
+    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    }
+
     fn at(raw: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(raw)
             .unwrap()
@@ -1161,7 +1166,7 @@ mod tests {
             "deliveryStatus": "OnItsWay",
             "expectedArrivalUntil": "2026-08-20"
         }));
-        assert!(parcel.is_overdue(at("2026-08-29T12:00:00Z")));
+        assert!(parcel.is_overdue(day(2026, 8, 29)));
     }
 
     #[test]
@@ -1171,8 +1176,8 @@ mod tests {
             "deliveryStatus": "OnItsWay",
             "expectedArrivalUntil": "2026-08-29"
         }));
-        assert!(!parcel.is_overdue(at("2026-08-29T12:00:00Z")));
-        assert!(!parcel.is_overdue(at("2026-08-28T23:00:00Z")));
+        assert!(!parcel.is_overdue(day(2026, 8, 29)));
+        assert!(!parcel.is_overdue(day(2026, 8, 28)));
     }
 
     #[test]
@@ -1182,7 +1187,7 @@ mod tests {
             "deliveryStatus": "Delivered",
             "expectedArrivalUntil": "2026-08-20"
         }));
-        assert!(!parcel.is_overdue(at("2026-08-29T12:00:00Z")));
+        assert!(!parcel.is_overdue(day(2026, 8, 29)));
     }
 
     #[test]
@@ -1191,7 +1196,7 @@ mod tests {
             "trackingNumber": "X",
             "deliveryStatus": "OnItsWay"
         }));
-        assert!(!parcel.is_overdue(at("2026-08-29T12:00:00Z")));
+        assert!(!parcel.is_overdue(day(2026, 8, 29)));
     }
 
     #[test]

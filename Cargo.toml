@@ -11,9 +11,11 @@ arc-swap = "1"
 async-trait = "0.1"
 axum = { version = "0.7", default-features = false, features = ["http1", "tokio", "query", "json", "form"] }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+chrono-tz = "0.10.4"
 clap = { version = "4", features = ["derive"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["server", "http1", "tokio"] }
+iana-time-zone = "0.1.65"
 percent-encoding = "2.3.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use chrono_tz::Tz;
 use serde::Deserialize;
+use tracing::warn;
 
 fn default_poll_interval() -> u64 {
     3600
@@ -72,6 +74,50 @@ pub fn parse_octal_mode(raw: &str) -> Result<u32, String> {
         return Err(format!("invalid octal mode {raw:?}: out of range"));
     }
     Ok(mode)
+}
+
+fn de_timezone<'de, D>(de: D) -> Result<Option<Tz>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let Some(name) = Option::<String>::deserialize(de)? else {
+        return Ok(None);
+    };
+    name.parse().map(Some).map_err(|_| {
+        D::Error::custom(format!(
+            "unknown timezone {name:?}; expected an IANA name such as \"Europe/London\""
+        ))
+    })
+}
+
+/// The system's zone: `TZ` when set, otherwise what /etc/localtime
+/// points at. Falls back to UTC, with a warning, when neither names a
+/// zone in the IANA database.
+pub fn system_timezone() -> Tz {
+    let tz_env = std::env::var("TZ").ok().filter(|v| !v.is_empty());
+    system_timezone_from(tz_env.as_deref(), iana_time_zone::get_timezone)
+}
+
+fn system_timezone_from<E: std::fmt::Display>(
+    tz_env: Option<&str>,
+    localtime: impl FnOnce() -> Result<String, E>,
+) -> Tz {
+    let name = match tz_env {
+        // POSIX allows a leading colon before a zone name.
+        Some(value) => value.trim_start_matches(':').to_string(),
+        None => match localtime() {
+            Ok(name) => name,
+            Err(e) => {
+                warn!("cannot determine the system timezone ({e}); using UTC");
+                return Tz::UTC;
+            }
+        },
+    };
+    name.parse().unwrap_or_else(|_| {
+        warn!("system timezone {name:?} is not an IANA zone name; using UTC");
+        Tz::UTC
+    })
 }
 
 /// How long after delivery a parcel keeps being polled. Carriers post
@@ -139,6 +185,10 @@ pub struct Config {
     /// as `Unknown` rather than whatever its last email claimed.
     #[serde(default = "default_stale_after_days")]
     pub stale_after_days: i64,
+
+    /// Zone the dashboard shows times in. `None` means the system's.
+    #[serde(default, deserialize_with = "de_timezone")]
+    pub timezone: Option<Tz>,
 
     #[serde(default)]
     pub royal_mail: Option<RoyalMailConfig>,
@@ -320,6 +370,11 @@ impl Config {
             self.map.nominatim_url()?;
         }
         Ok(())
+    }
+
+    /// The zone to show times in: the configured one, or the system's.
+    pub fn timezone(&self) -> Tz {
+        self.timezone.unwrap_or_else(system_timezone)
     }
 
     pub fn poll_interval(&self) -> Duration {
@@ -589,6 +644,60 @@ mod tests {
         assert_eq!(
             config.unwrap_err().to_string(),
             "invalid map.nominatim_url \"not a url\""
+        );
+    }
+
+    #[test]
+    fn timezone_parses() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            timezone = "Europe/Amsterdam"
+        "#,
+        );
+        assert_eq!(config.unwrap().timezone, Some(Tz::Europe__Amsterdam));
+    }
+
+    #[test]
+    fn timezone_is_optional() {
+        let (_tmp, config) = config_from(r#"parcels_dir = "PARCELS_DIR""#);
+        assert_eq!(config.unwrap().timezone, None);
+    }
+
+    #[test]
+    fn an_unknown_timezone_is_rejected() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            timezone = "Europe/Atlantis"
+        "#,
+        );
+        let err = format!("{:#}", config.unwrap_err());
+        assert!(
+            err.contains(
+                "unknown timezone \"Europe/Atlantis\"; expected an IANA name such as \"Europe/London\""
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn system_timezone_prefers_tz_env() {
+        let localtime = || Ok::<_, String>("Europe/Berlin".into());
+        assert_eq!(
+            system_timezone_from(Some(":Europe/Oslo"), localtime),
+            Tz::Europe__Oslo
+        );
+        assert_eq!(system_timezone_from(None, localtime), Tz::Europe__Berlin);
+    }
+
+    #[test]
+    fn system_timezone_falls_back_to_utc() {
+        let unused = || Ok::<_, String>("Europe/Berlin".into());
+        assert_eq!(system_timezone_from(Some("CET-1CEST"), unused), Tz::UTC);
+        assert_eq!(
+            system_timezone_from(None, || Err("no /etc/localtime")),
+            Tz::UTC
         );
     }
 
