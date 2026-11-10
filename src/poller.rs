@@ -21,6 +21,7 @@ use chrono::Utc;
 use tracing::{debug, info, warn};
 
 use crate::carriers::{AggregatorOutcome, AggregatorQuery, Registry, SharedRegistry};
+use crate::geocode::Geocoder;
 use crate::parcel::{Parcel, StatusUpdate, apply_update};
 use crate::store::Store;
 
@@ -281,6 +282,7 @@ pub struct Poller {
     default_postcode: Option<String>,
     stale_after_days: i64,
     call_stats: crate::call_stats::CallStats,
+    geocoder: Option<Arc<Geocoder>>,
 }
 
 impl Poller {
@@ -292,7 +294,15 @@ impl Poller {
             default_postcode: None,
             stale_after_days: crate::config::DEFAULT_STALE_AFTER_DAYS,
             call_stats: crate::call_stats::CallStats::new(),
+            geocoder: None,
         }
+    }
+
+    /// Geocode the latest location of every parcel in flight after each
+    /// round, for the map.
+    pub fn with_geocoder(mut self, geocoder: Option<Arc<Geocoder>>) -> Self {
+        self.geocoder = geocoder;
+        self
     }
 
     /// Stop polling parcels that have had no news for this many days;
@@ -348,6 +358,32 @@ impl Poller {
             Ok(()) => self.call_stats.record_round(Utc::now(), started.elapsed()),
             Err(e) => warn!(error = %format!("{e:#}"), "poll round failed"),
         }
+        if let Some(geocoder) = &self.geocoder {
+            self.geocode_locations(geocoder).await;
+        }
+    }
+
+    /// Look up where parcels in flight were last seen, after the
+    /// carriers have had their say. Done here rather than when the map
+    /// is viewed, since at one request a second a backlog of new
+    /// locations would hold up the page.
+    async fn geocode_locations(&self, geocoder: &Geocoder) {
+        let parcels = match self.store.load_all() {
+            Ok(parcels) => parcels,
+            Err(e) => {
+                warn!(error = %e, "geocoding skipped: cannot read parcels dir");
+                return;
+            }
+        };
+        let now = Utc::now();
+        let locations: Vec<String> = parcels
+            .iter()
+            .filter(|p| p.is_in_flight(now, self.stale_after_days))
+            .filter_map(|p| p.last_location().map(str::to_string))
+            .collect();
+        geocoder
+            .resolve_all(locations.iter().map(String::as_str))
+            .await;
     }
 
     async fn poll_parcels(&self) -> anyhow::Result<()> {
@@ -684,6 +720,69 @@ mod tests {
         let mut registry = Registry::new();
         registry.insert(Box::new(carrier));
         registry
+    }
+
+    #[tokio::test]
+    async fn the_round_geocodes_where_parcels_in_flight_were_last_seen() {
+        use wiremock::matchers::{method, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(query_param("q", "Bonn"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(json!([{"lat": "50.7", "lon": "7.1"}])),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let fixture = Fixture::with(&[
+            (
+                "TQ1",
+                json!({
+                    "trackingNumber": "TQ1",
+                    "deliveryStatus": "OnItsWay",
+                    "receivedAt": "2026-08-01T09:00:00Z",
+                    "history": [{"deliveryStatus": "OnItsWay", "location": "Bonn"}]
+                }),
+            ),
+            (
+                "TQ2",
+                json!({
+                    "trackingNumber": "TQ2",
+                    "deliveryStatus": "Delivered",
+                    "receivedAt": "2026-08-01T09:00:00Z",
+                    "history": [{"deliveryStatus": "Delivered", "location": "Berlin"}]
+                }),
+            ),
+        ]);
+        let cache = tempfile::tempdir().unwrap();
+        let geocoder = Arc::new(
+            Geocoder::new(
+                &url::Url::parse(&server.uri()).unwrap(),
+                cache.path().join("geocode.json"),
+            )
+            .unwrap()
+            .with_spacing(Duration::ZERO),
+        );
+
+        fixture
+            .poller(Registry::new())
+            .with_geocoder(Some(Arc::clone(&geocoder)))
+            .poll_round()
+            .await;
+
+        assert_eq!(
+            geocoder.cached("Bonn"),
+            crate::geocode::Lookup::Found(crate::geocode::Coordinates {
+                lat: 50.7,
+                lon: 7.1
+            })
+        );
+        assert_eq!(
+            geocoder.cached("Berlin"),
+            crate::geocode::Lookup::Unresolved
+        );
     }
 
     #[tokio::test]

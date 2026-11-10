@@ -158,6 +158,9 @@ pub struct Config {
     #[serde(default)]
     pub user: UserConfig,
 
+    #[serde(default)]
+    pub map: MapConfig,
+
     /// The path the config was loaded from. Not deserialised; set by
     /// `load` so the settings panel can write updates back to the same
     /// file. Skipped when serialising so it doesn't round-trip.
@@ -173,6 +176,49 @@ pub struct Config {
 pub struct UserConfig {
     #[serde(default)]
     pub postcode: Option<String>,
+}
+
+fn default_nominatim_url() -> String {
+    "https://nominatim.openstreetmap.org/".to_string()
+}
+
+/// The `/map` page. Off by default: placing parcels on a map means
+/// sending their carriers' location strings to a geocoding service.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MapConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Base URL of the Nominatim instance to geocode with.
+    #[serde(default = "default_nominatim_url")]
+    pub nominatim_url: String,
+    /// Where geocoding results are cached. Defaults to
+    /// `$XDG_STATE_HOME/doorstep/geocode.json`.
+    #[serde(default)]
+    pub cache_file: Option<PathBuf>,
+}
+
+impl Default for MapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            nominatim_url: default_nominatim_url(),
+            cache_file: None,
+        }
+    }
+}
+
+impl MapConfig {
+    pub fn nominatim_url(&self) -> Result<url::Url> {
+        url::Url::parse(&self.nominatim_url)
+            .with_context(|| format!("invalid map.nominatim_url {:?}", self.nominatim_url))
+    }
+
+    pub fn cache_file(&self) -> Option<PathBuf> {
+        self.cache_file
+            .clone()
+            .or_else(|| Some(state_dir()?.join("geocode.json")))
+    }
 }
 
 /// Royal Mail's Tracking API. Business account required; credentials
@@ -261,6 +307,9 @@ impl Config {
         if self.stale_after_days <= 0 {
             bail!("stale_after_days must be greater than zero");
         }
+        if self.map.enabled {
+            self.map.nominatim_url()?;
+        }
         Ok(())
     }
 
@@ -287,10 +336,15 @@ impl Config {
 }
 
 fn default_secrets_dir() -> Option<PathBuf> {
+    Some(state_dir()?.join("secrets"))
+}
+
+/// `$XDG_STATE_HOME/doorstep`, falling back to `~/.local/state/doorstep`.
+fn state_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;
-    Some(base.join("doorstep").join("secrets"))
+    Some(base.join("doorstep"))
 }
 
 /// Read a secret from a file, trimming the trailing newline an editor
@@ -476,6 +530,50 @@ mod tests {
     fn user_section_is_optional() {
         let (_tmp, config) = config_from(r#"parcels_dir = "PARCELS_DIR""#);
         assert!(config.unwrap().user.postcode.is_none());
+    }
+
+    #[test]
+    fn map_is_off_by_default() {
+        let (_tmp, config) = config_from(r#"parcels_dir = "PARCELS_DIR""#);
+        let map = config.unwrap().map;
+        assert!(!map.enabled);
+        assert_eq!(map.nominatim_url, "https://nominatim.openstreetmap.org/");
+    }
+
+    #[test]
+    fn map_section_parses() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            [map]
+            enabled = true
+            nominatim_url = "https://geo.example.org/"
+            cache_file = "/var/lib/doorstep/geocode.json"
+            "#,
+        );
+        let map = config.unwrap().map;
+        assert!(map.enabled);
+        assert_eq!(map.nominatim_url, "https://geo.example.org/");
+        assert_eq!(
+            map.cache_file(),
+            Some(PathBuf::from("/var/lib/doorstep/geocode.json"))
+        );
+    }
+
+    #[test]
+    fn an_invalid_nominatim_url_is_rejected_when_the_map_is_on() {
+        let (_tmp, config) = config_from(
+            r#"
+            parcels_dir = "PARCELS_DIR"
+            [map]
+            enabled = true
+            nominatim_url = "not a url"
+            "#,
+        );
+        assert_eq!(
+            config.unwrap_err().to_string(),
+            "invalid map.nominatim_url \"not a url\""
+        );
     }
 
     #[test]

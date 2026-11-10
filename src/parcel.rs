@@ -576,6 +576,16 @@ impl Parcel {
             .unwrap_or(self.tracking_number.as_str())
     }
 
+    /// Where the parcel was last seen, from the most recent history
+    /// entry that names a place.
+    pub fn last_location(&self) -> Option<&str> {
+        self.events
+            .iter()
+            .rev()
+            .filter_map(|e| e.location.as_deref())
+            .find(|l| !l.trim().is_empty())
+    }
+
     /// The latest event's pickup info, when any. Wraps a lookup that
     /// the detail-page renderer would otherwise repeat verbatim.
     pub fn pickup(&self) -> Option<&TrackingEvent> {
@@ -1439,6 +1449,22 @@ mod tests {
         assert!(!u.is_novel(&parcel));
         u.expected_arrival = Some(NaiveDate::from_ymd_opt(2026, 8, 7).unwrap());
         assert!(u.is_novel(&parcel));
+    }
+
+    #[test]
+    fn last_location_is_the_newest_entry_naming_a_place() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "history": [
+                {"deliveryStatus": "OnItsWay", "location": "Bonn"},
+                {"deliveryStatus": "OnItsWay", "location": "Cologne"},
+                {"deliveryStatus": "OutForDelivery", "location": " "},
+                {"deliveryStatus": "OutForDelivery"}
+            ]
+        }));
+        assert_eq!(parcel.last_location(), Some("Cologne"));
+        let bare = parcel_from(json!({"trackingNumber": "X"}));
+        assert_eq!(bare.last_location(), None);
     }
 
     #[test]
