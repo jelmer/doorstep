@@ -3886,7 +3886,7 @@ mod tests {
             json!({
                 "Bonn": {"lat": 50.7, "lon": 7.1},
                 "Berlin": {"lat": 52.5, "lon": 13.4},
-                "Stafford DO": null
+                "Stafford DO": {"not_found_at": Utc::now().to_rfc3339()}
             }),
         );
 

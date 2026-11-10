@@ -4,8 +4,9 @@
 //! "Neuenstein, DE", "Stafford DO"), so the map asks a Nominatim
 //! instance what those names mean. Nominatim's usage policy allows at
 //! most one request per second and asks clients to cache, so every
-//! answer, including "no match", is kept in a JSON file and each
-//! distinct string is only ever looked up once.
+//! answer is kept in a JSON file. A match is kept for good; a miss is
+//! retried after [`NOT_FOUND_RETRY`], since OpenStreetMap may have
+//! gained the place in the meantime.
 //!
 //! Where the carrier said which country a scan was in, the lookup is
 //! restricted to it, so "Cambridge" lands in England or Massachusetts
@@ -22,6 +23,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tracing::{info, warn};
@@ -31,6 +33,9 @@ use crate::parcel::TrackingEvent;
 
 /// Nominatim's limit for the public instance.
 pub const REQUEST_SPACING: Duration = Duration::from_secs(1);
+
+/// How long a "no match" answer is trusted before asking again.
+pub const NOT_FOUND_RETRY: TimeDelta = TimeDelta::days(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Coordinates {
@@ -85,12 +90,20 @@ pub enum Lookup {
     Found(Coordinates),
 }
 
+/// A cache file entry. Files written before misses were timestamped
+/// record them as `null`; those are dropped on load and so retried.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Entry {
+    Found(Coordinates),
+    NotFound { not_found_at: DateTime<Utc> },
+}
+
 pub struct Geocoder {
     client: reqwest::Client,
     search_url: Url,
     cache_path: PathBuf,
-    /// `None` records a lookup that found nothing.
-    cache: Mutex<HashMap<String, Option<Coordinates>>>,
+    cache: Mutex<HashMap<String, Entry>>,
     spacing: Duration,
     last_request: tokio::sync::Mutex<Option<Instant>>,
 }
@@ -147,13 +160,17 @@ impl Geocoder {
     /// What the cache says about `place`, without asking anyone.
     pub fn cached(&self, place: &Place) -> Lookup {
         match self.cache.lock().unwrap().get(&place.key()) {
-            None => Lookup::Unresolved,
-            Some(None) => Lookup::NotFound,
-            Some(Some(coords)) => Lookup::Found(*coords),
+            Some(Entry::Found(coords)) => Lookup::Found(*coords),
+            Some(Entry::NotFound { not_found_at })
+                if Utc::now() - *not_found_at < NOT_FOUND_RETRY =>
+            {
+                Lookup::NotFound
+            }
+            _ => Lookup::Unresolved,
         }
     }
 
-    /// Look up every location the cache doesn't know yet, one at a
+    /// Look up every place the cache doesn't know (any more), one at a
     /// time. Stops at the first failure: if Nominatim is down or has
     /// started refusing us, hammering it with the rest won't help. The
     /// rest are tried again next time.
@@ -163,14 +180,17 @@ impl Geocoder {
             if self.cached(place) != Lookup::Unresolved {
                 continue;
             }
-            let result = match self.lookup(place).await {
-                Ok(result) => result,
+            let entry = match self.lookup(place).await {
+                Ok(Some(coords)) => Entry::Found(coords),
+                Ok(None) => Entry::NotFound {
+                    not_found_at: Utc::now(),
+                },
                 Err(e) => {
                     warn!(location = %place.location, country = ?place.country, error = %format!("{e:#}"), "geocoding failed");
                     break;
                 }
             };
-            self.cache.lock().unwrap().insert(place.key(), result);
+            self.cache.lock().unwrap().insert(place.key(), entry);
             resolved += 1;
             if let Err(e) = self.save() {
                 warn!(error = %format!("{e:#}"), "saving geocode cache failed");
@@ -227,10 +247,16 @@ impl Geocoder {
     }
 }
 
-fn read_cache(path: &Path) -> Result<HashMap<String, Option<Coordinates>>> {
+fn read_cache(path: &Path) -> Result<HashMap<String, Entry>> {
     match fs::read(path) {
-        Ok(body) => serde_json::from_slice(&body)
-            .with_context(|| format!("parsing geocode cache {}", path.display())),
+        Ok(body) => {
+            let entries: HashMap<String, Option<Entry>> = serde_json::from_slice(&body)
+                .with_context(|| format!("parsing geocode cache {}", path.display()))?;
+            Ok(entries
+                .into_iter()
+                .filter_map(|(key, entry)| Some((key, entry?)))
+                .collect())
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
         Err(e) => Err(e).with_context(|| format!("reading geocode cache {}", path.display())),
     }
@@ -354,9 +380,14 @@ mod tests {
         let geo = geocoder(&server, cache_path.clone());
         assert_eq!(geo.cached(&q("Bonn")), Lookup::Unresolved);
 
+        let recent = (Utc::now() - TimeDelta::days(1)).to_rfc3339();
         fs::write(
             &cache_path,
-            r#"{"Bonn": {"lat": 50.7, "lon": 7.1}, "Nowhere": null}"#,
+            serde_json::json!({
+                "Bonn": {"lat": 50.7, "lon": 7.1},
+                "Nowhere": {"not_found_at": recent}
+            })
+            .to_string(),
         )
         .unwrap();
         geo.reload().unwrap();
@@ -383,10 +414,56 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let geo = geocoder(&server, tmp.path().join("geocode.json"));
 
+        let before = Utc::now();
         geo.resolve_all(&[q("Stafford DO")]).await;
         geo.resolve_all(&[q("Stafford DO")]).await;
 
         assert_eq!(geo.cached(&q("Stafford DO")), Lookup::NotFound);
+        let on_disk: HashMap<String, Entry> =
+            serde_json::from_slice(&fs::read(tmp.path().join("geocode.json")).unwrap()).unwrap();
+        let Entry::NotFound { not_found_at } = on_disk["Stafford DO"] else {
+            panic!("expected a miss, got {:?}", on_disk["Stafford DO"]);
+        };
+        assert!(before <= not_found_at && not_found_at <= Utc::now());
+    }
+
+    #[tokio::test]
+    async fn an_old_miss_is_asked_about_again() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/nominatim/search"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!([{"lat": "52.8", "lon": "-2.1"}])),
+            )
+            .expect(2)
+            .mount(&server)
+            .await;
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_path = tmp.path().join("geocode.json");
+        let expired = (Utc::now() - NOT_FOUND_RETRY - TimeDelta::hours(1)).to_rfc3339();
+        // A bare `null` is a miss from before misses were timestamped.
+        fs::write(
+            &cache_path,
+            serde_json::json!({
+                "Stafford DO": {"not_found_at": expired},
+                "Stone DO": null
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let geo = geocoder(&server, cache_path);
+        assert_eq!(geo.cached(&q("Stafford DO")), Lookup::Unresolved);
+        assert_eq!(geo.cached(&q("Stone DO")), Lookup::Unresolved);
+
+        geo.resolve_all(&[q("Stafford DO"), q("Stone DO")]).await;
+
+        let found = Lookup::Found(Coordinates {
+            lat: 52.8,
+            lon: -2.1,
+        });
+        assert_eq!(geo.cached(&q("Stafford DO")), found);
+        assert_eq!(geo.cached(&q("Stone DO")), found);
     }
 
     #[tokio::test]

@@ -74,9 +74,8 @@ stale_after_days = 30
 # turning this on sends those strings (depot and town names, plus the
 # country code when the carrier gives one; not your address) to a
 # Nominatim geocoder. After each polling round, new
-# location strings are looked up at most once a second and the answers,
-# including "not found", are cached in cache_file so each is only ever
-# asked about once. The page itself loads Leaflet from unpkg.com and map
+# location strings are looked up at most once a second and the answers
+# are cached in cache_file: matches for good, "not found" for 30 days. The page itself loads Leaflet from unpkg.com and map
 # tiles from tile.openstreetmap.org in the browser.
 # [map]
 # enabled = true

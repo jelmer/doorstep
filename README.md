@@ -115,7 +115,9 @@ and the search is limited to that country.
 Following its usage policy, lookups happen after each polling round
 rather than when the page is viewed, at most one a second, and every
 answer is cached in `cache_file` (`$XDG_STATE_HOME/doorstep/geocode.json`
-by default) so each distinct string is only looked up once. A location
+by default). A match is kept for good, so each distinct string is only
+looked up once; a location Nominatim doesn't recognise is asked about
+again after 30 days. A location
 that hasn't been looked up yet, or that Nominatim doesn't recognise, is
 listed under the map instead. The page loads Leaflet from unpkg.com and
 tiles from tile.openstreetmap.org in your browser.
