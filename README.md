@@ -164,6 +164,12 @@ refuse unauthenticated requests. Parcels from those keep their
 mail-derived status. Yodel has additionally migrated to InPost, so
 even the consumer URL now redirects.
 
+InPost UK, which Yodel is now part of, is no better. Its tracking page
+fetches status from an endpoint that wants a Cloudflare Turnstile token,
+and the manage-parcel page wants the delivery postcode too. InPost's
+ShipX tracking API does answer unauthenticated, but only has Polish and
+Italian instances; there is no UK one.
+
 Amazon and bol.com are a different shape of dead end: both key a
 parcel on an order number, and both resolve one only for a signed-in
 session. Amazon's own tracker does answer unauthenticated, but only
