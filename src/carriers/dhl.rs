@@ -11,7 +11,7 @@
 //! division resolves to the German parcel.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 
@@ -201,13 +201,13 @@ fn map_status(code: &str) -> DeliveryStatus {
 /// event. We have no offset to apply, so treat them as UTC: for a
 /// dashboard showing when a parcel last moved, being off by an hour or
 /// two beats discarding the timestamp.
-fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+fn parse_timestamp(raw: &str) -> Option<DateTime<FixedOffset>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.with_timezone(&Utc));
+        return Some(dt);
     }
     NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S")
         .ok()
-        .and_then(|naive| Utc.from_local_datetime(&naive).single())
+        .map(|naive| naive.and_utc().fixed_offset())
 }
 
 fn parse_date(raw: &str) -> Option<NaiveDate> {
@@ -322,7 +322,7 @@ mod tests {
             parse_timestamp("2019-08-30T08:59:00+02:00")
                 .unwrap()
                 .to_rfc3339(),
-            "2019-08-30T06:59:00+00:00"
+            "2019-08-30T08:59:00+02:00"
         );
         assert_eq!(parse_timestamp("not a date"), None);
     }

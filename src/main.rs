@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset};
 use clap::{CommandFactory, Parser, Subcommand};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
@@ -10,7 +10,7 @@ use tracing_subscriber::EnvFilter;
 use doorstep::carriers;
 use doorstep::config::Config;
 use doorstep::geocode::Geocoder;
-use doorstep::parcel::{DeliveryStatus, ManualParcel, TrackingNumber};
+use doorstep::parcel::{DeliveryStatus, ManualParcel, TrackingNumber, local_now};
 use doorstep::poller::Poller;
 use doorstep::store::Store;
 use doorstep::web::{self, AppState};
@@ -113,7 +113,7 @@ fn parse_status(raw: &str) -> Result<DeliveryStatus, String> {
 }
 
 /// Add a parcel record, refusing to replace one that is already there.
-fn track(store: &Store, args: TrackArgs, now: DateTime<Utc>) -> Result<()> {
+fn track(store: &Store, args: TrackArgs, now: DateTime<FixedOffset>) -> Result<()> {
     let parcel = ManualParcel {
         tracking_number: args.tracking_number,
         carrier_id: args.carrier.map(str::to_string),
@@ -145,7 +145,7 @@ async fn main() -> Result<()> {
 
     let store = Arc::new(Store::new(config.parcels_dir.clone()));
     if let Some(Command::Track(track_args)) = args.command {
-        return track(&store, track_args, Utc::now());
+        return track(&store, track_args, local_now(config.timezone()));
     }
 
     let carriers = carriers::shared(carriers::build_registry(&config)?);
@@ -189,6 +189,7 @@ async fn main() -> Result<()> {
             .with_stale_after_days(config.stale_after_days)
             .with_call_stats(call_stats)
             .with_geocoder(geocoder)
+            .with_timezone(config.timezone())
             .poll_round()
             .await;
         return Ok(());
@@ -219,7 +220,8 @@ async fn main() -> Result<()> {
         .with_default_postcode(default_postcode)
         .with_stale_after_days(config.stale_after_days)
         .with_call_stats(call_stats)
-        .with_geocoder(geocoder);
+        .with_geocoder(geocoder)
+        .with_timezone(config.timezone());
     // Both tasks stop on ctrl-c; whichever returns first ends the
     // process, and the other is dropped with it.
     tokio::select! {
@@ -314,9 +316,7 @@ mod tests {
             "CB1 2AB",
             "0123456789",
         ]);
-        let now = DateTime::parse_from_rfc3339("2026-11-10T09:00:00Z")
-            .unwrap()
-            .with_timezone(&Utc);
+        let now = DateTime::parse_from_rfc3339("2026-11-10T09:00:00+01:00").unwrap();
         track(&store, args, now).unwrap();
 
         let on_disk: serde_json::Value =
@@ -328,12 +328,12 @@ mod tests {
                 "@type": "ParcelDelivery",
                 "trackingNumber": "0123456789",
                 "description": "Book",
-                "receivedAt": "2026-11-10T09:00:00+00:00",
+                "receivedAt": "2026-11-10T09:00:00+01:00",
                 "provider": {"@id": "dpd", "name": "DPD"},
                 "deliveryPostalCode": "CB1 2AB",
                 "deliveryStatus": "Scheduled",
                 "history": [{
-                    "seen_at": "2026-11-10T09:00:00+00:00",
+                    "seen_at": "2026-11-10T09:00:00+01:00",
                     "source": "manual",
                     "deliveryStatus": "Scheduled",
                 }],
@@ -348,7 +348,7 @@ mod tests {
         track(
             &store,
             track_args(&["doorstep", "track", "TN1"]),
-            Utc::now(),
+            chrono::Utc::now().fixed_offset(),
         )
         .unwrap();
         let parcel = store
@@ -369,7 +369,7 @@ mod tests {
         let err = track(
             &store,
             track_args(&["doorstep", "track", "TN1"]),
-            Utc::now(),
+            chrono::Utc::now().fixed_offset(),
         )
         .unwrap_err();
         assert_eq!(

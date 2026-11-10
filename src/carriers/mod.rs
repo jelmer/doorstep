@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use arc_swap::ArcSwap;
-use chrono::{DateTime, Duration, LocalResult, NaiveDateTime, Offset, TimeZone, Utc};
+use chrono::{DateTime, Duration, FixedOffset, LocalResult, NaiveDateTime, Offset, TimeZone};
 use chrono_tz::Tz;
 
 use crate::parcel::StatusUpdate;
@@ -462,19 +462,20 @@ pub fn truncate(s: &str, max: usize) -> String {
     format!("{cut}...")
 }
 
-/// Read a carrier's offset-less local time as a time in `tz`.
+/// Read a carrier's offset-less local time as a time in `tz`, with the
+/// offset `tz` had then.
 ///
 /// A time repeated when the clocks go back is taken as the earlier of
 /// the two. One skipped when they go forward is read with the offset
 /// from before the jump, which moves it forward by the gap, as
 /// java.time does.
-pub(crate) fn from_local_time(naive: NaiveDateTime, tz: Tz) -> DateTime<Utc> {
+pub(crate) fn from_local_time(naive: NaiveDateTime, tz: Tz) -> DateTime<FixedOffset> {
     match tz.from_local_datetime(&naive) {
-        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.with_timezone(&Utc),
+        LocalResult::Single(dt) | LocalResult::Ambiguous(dt, _) => dt.fixed_offset(),
         LocalResult::None => {
             let before = tz.offset_from_utc_datetime(&(naive - Duration::days(1)));
             let offset = Duration::seconds(before.fix().local_minus_utc().into());
-            Utc.from_utc_datetime(&(naive - offset))
+            tz.from_utc_datetime(&(naive - offset)).fixed_offset()
         }
     }
 }
@@ -491,16 +492,16 @@ mod tests {
     #[test]
     fn local_time_follows_summer_time() {
         let tz = Tz::Europe__Stockholm;
-        assert_eq!(local("2026-01-15 10:00", tz), "2026-01-15T09:00:00+00:00");
-        assert_eq!(local("2026-07-15 10:00", tz), "2026-07-15T08:00:00+00:00");
+        assert_eq!(local("2026-01-15 10:00", tz), "2026-01-15T10:00:00+01:00");
+        assert_eq!(local("2026-07-15 10:00", tz), "2026-07-15T10:00:00+02:00");
     }
 
     #[test]
     fn local_time_in_the_repeated_hour_is_the_earlier() {
         // Clocks go back from 03:00 CEST to 02:00 CET on 25 October 2026.
         let tz = Tz::Europe__Stockholm;
-        assert_eq!(local("2026-10-25 02:30", tz), "2026-10-25T00:30:00+00:00");
-        assert_eq!(local("2026-10-25 03:00", tz), "2026-10-25T02:00:00+00:00");
+        assert_eq!(local("2026-10-25 02:30", tz), "2026-10-25T02:30:00+02:00");
+        assert_eq!(local("2026-10-25 03:00", tz), "2026-10-25T03:00:00+01:00");
     }
 
     #[test]
@@ -509,8 +510,8 @@ mod tests {
         // so 01:30 never happens; it is read as 02:30 BST.
         let tz = Tz::Europe__London;
         assert_eq!(local("2026-03-29 00:59", tz), "2026-03-29T00:59:00+00:00");
-        assert_eq!(local("2026-03-29 01:30", tz), "2026-03-29T01:30:00+00:00");
-        assert_eq!(local("2026-03-29 02:00", tz), "2026-03-29T01:00:00+00:00");
+        assert_eq!(local("2026-03-29 01:30", tz), "2026-03-29T02:30:00+01:00");
+        assert_eq!(local("2026-03-29 02:00", tz), "2026-03-29T02:00:00+01:00");
     }
 
     /// A config with every credentialed carrier filled in, so

@@ -26,7 +26,7 @@
 //! a confidently wrong one.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDateTime};
 use chrono_tz::Tz;
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
@@ -282,9 +282,9 @@ fn map_event_text(text: &str) -> DeliveryStatus {
 }
 
 /// DPD's `eventDate` is an unzoned UK local timestamp.
-fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+fn parse_timestamp(raw: &str) -> Option<DateTime<FixedOffset>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.with_timezone(&Utc));
+        return Some(dt);
     }
     for format in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M"] {
         if let Ok(naive) = NaiveDateTime::parse_from_str(raw, format) {
@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(update.location.as_deref(), Some("DPD"));
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
-            "2026-10-01T11:34:00+00:00"
+            "2026-10-01T12:34:00+01:00"
         );
         assert_eq!(update.source, "dpd");
     }
@@ -432,12 +432,12 @@ mod tests {
     #[test]
     fn timestamp_formats() {
         let ts = |raw| parse_timestamp(raw).map(|t| t.to_rfc3339());
-        let summer = Some("2026-08-28T13:22:00+00:00".to_string());
+        let summer = Some("2026-08-28T14:22:00+01:00".to_string());
         assert_eq!(ts("2026-08-28T14:22:00"), summer);
         assert_eq!(ts("2026-08-28 14:22:00"), summer);
         assert_eq!(
             ts("2026-08-28T14:22"),
-            Some("2026-08-28T13:22:00+00:00".into())
+            Some("2026-08-28T14:22:00+01:00".into())
         );
         assert_eq!(
             ts("2026-12-28 14:22:00"),

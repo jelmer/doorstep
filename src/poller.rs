@@ -18,11 +18,12 @@ use std::time::Duration;
 
 use anyhow::Context;
 use chrono::Utc;
+use chrono_tz::Tz;
 use tracing::{debug, info, warn};
 
 use crate::carriers::{AggregatorOutcome, AggregatorQuery, Registry, SharedRegistry};
 use crate::geocode::Geocoder;
-use crate::parcel::{Parcel, StatusUpdate, apply_update};
+use crate::parcel::{Parcel, StatusUpdate, apply_update, local_now};
 use crate::store::Store;
 
 /// Pause between individual carrier requests within a round, so a
@@ -66,12 +67,15 @@ pub enum RefreshOutcome {
 /// `default_postcode` is used for carriers that need a postcode when the
 /// record doesn't carry one. Most parcels go to the user's own address,
 /// and a wrong guess just gets "no record" back from the carrier.
+///
+/// The poll is recorded with `tz`'s offset.
 pub async fn refresh_parcel(
     store: &Store,
     carriers: &Registry,
     parcel: &Parcel,
     default_postcode: Option<&str>,
     call_stats: &crate::call_stats::CallStats,
+    tz: Tz,
 ) -> anyhow::Result<RefreshOutcome> {
     let NativeFetch { outcome, update } =
         fetch_native(carriers, parcel, default_postcode, call_stats).await?;
@@ -91,7 +95,7 @@ pub async fn refresh_parcel(
         NativeOutcome::PostcodeRequired => return Ok(RefreshOutcome::PostcodeRequired),
     }
     let enriched = run_aggregators_for_parcel(carriers, parcel, update.clone(), call_stats).await;
-    apply_refresh(store, parcel, enriched.or(update))
+    apply_refresh(store, parcel, enriched.or(update), tz)
 }
 
 enum NativeOutcome {
@@ -252,6 +256,7 @@ fn apply_refresh(
     store: &Store,
     parcel: &Parcel,
     update: Option<StatusUpdate>,
+    tz: Tz,
 ) -> anyhow::Result<RefreshOutcome> {
     let Some(update) = update else {
         debug!(
@@ -264,7 +269,7 @@ fn apply_refresh(
         debug!(tracking = %parcel.tracking_number, "no change since last poll");
         return Ok(RefreshOutcome::Unchanged);
     }
-    let document = apply_update(parcel, &update, Utc::now());
+    let document = apply_update(parcel, &update, local_now(tz));
     store.write(&parcel.path, &document)?;
     info!(
         tracking = %parcel.tracking_number,
@@ -283,6 +288,7 @@ pub struct Poller {
     stale_after_days: i64,
     call_stats: crate::call_stats::CallStats,
     geocoder: Option<Arc<Geocoder>>,
+    timezone: Tz,
 }
 
 impl Poller {
@@ -295,7 +301,14 @@ impl Poller {
             stale_after_days: crate::config::DEFAULT_STALE_AFTER_DAYS,
             call_stats: crate::call_stats::CallStats::new(),
             geocoder: None,
+            timezone: Tz::UTC,
         }
+    }
+
+    /// Record polls with this zone's offset.
+    pub fn with_timezone(mut self, tz: Tz) -> Self {
+        self.timezone = tz;
+        self
     }
 
     /// Geocode the latest location of every parcel in flight after each
@@ -453,7 +466,7 @@ impl Poller {
         let mut updated = 0usize;
         let polled = pending.len();
         for (_, (parcel, update)) in pending {
-            match apply_refresh(&self.store, &parcel, update) {
+            match apply_refresh(&self.store, &parcel, update, self.timezone) {
                 Ok(RefreshOutcome::Updated) => updated += 1,
                 Ok(_) => {}
                 Err(e) => warn!(
@@ -583,7 +596,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use anyhow::anyhow;
-    use chrono::{DateTime, NaiveDate, Utc};
+    use chrono::{DateTime, NaiveDate};
     use serde_json::{Value, json};
 
     use crate::carriers::Carrier;
@@ -825,6 +838,7 @@ mod tests {
 
         fixture
             .poller(registry_with(Arc::clone(&carrier)))
+            .with_timezone(Tz::Asia__Kolkata)
             .poll_round()
             .await;
 
@@ -833,10 +847,18 @@ mod tests {
         assert_eq!(record["deliveryStatus"], "OutForDelivery");
         // The original filing date survives the poll.
         assert_eq!(record["receivedAt"], "2026-08-01T09:00:00Z");
-        assert!(record["lastPolledAt"].is_string());
+        let offset = |v: &Value| {
+            DateTime::parse_from_rfc3339(v.as_str().unwrap())
+                .unwrap()
+                .offset()
+                .local_minus_utc()
+        };
+        // The poll is recorded in the configured zone, at +05:30.
+        assert_eq!(offset(&record["lastPolledAt"]), 19800);
 
         let history = record["history"].as_array().unwrap();
         assert_eq!(history.len(), 2);
+        assert_eq!(offset(&history[1]["seen_at"]), 19800);
         assert_eq!(history[1]["deliveryStatus"], "OutForDelivery");
         assert_eq!(history[1]["source"], "dhl");
         assert_eq!(history[1]["location"], "Cambridge");
@@ -1092,11 +1114,7 @@ mod tests {
                    "provider": {"@id": "dhl"}}),
         )]);
         let mut delivered = update(DeliveryStatus::Delivered, "dhl");
-        delivered.delivered_at = Some(
-            DateTime::parse_from_rfc3339("2026-08-28T14:02:00Z")
-                .unwrap()
-                .with_timezone(&Utc),
-        );
+        delivered.delivered_at = DateTime::parse_from_rfc3339("2026-08-28T14:02:00Z").ok();
         delivered.expected_arrival = Some(NaiveDate::from_ymd_opt(2026, 8, 28).unwrap());
 
         fixture

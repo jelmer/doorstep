@@ -12,7 +12,7 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -308,15 +308,15 @@ fn map_status(code: &str) -> DeliveryStatus {
     }
 }
 
-fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+fn parse_timestamp(raw: &str) -> Option<DateTime<FixedOffset>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.with_timezone(&Utc));
+        return Some(dt);
     }
     // Some entries carry a bare date.
     NaiveDate::parse_from_str(raw, "%Y-%m-%d")
         .ok()
         .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .map(|naive| DateTime::from_naive_utc_and_offset(naive, Utc))
+        .map(|naive| naive.and_utc().fixed_offset())
 }
 
 #[cfg(test)]

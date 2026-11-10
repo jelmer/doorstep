@@ -8,7 +8,7 @@
 //! it before they reach the log.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 use reqwest::Client;
 use serde::Deserialize;
@@ -277,9 +277,9 @@ const LOCAL_ZONE: Tz = Tz::Europe__Stockholm;
 
 const NAIVE_FORMAT: &str = "%Y-%m-%dT%H:%M:%S%.f";
 
-fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
+fn parse_timestamp(raw: &str) -> Option<DateTime<FixedOffset>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
-        return Some(dt.with_timezone(&Utc));
+        return Some(dt);
     }
     NaiveDateTime::parse_from_str(raw, NAIVE_FORMAT)
         .ok()
@@ -298,7 +298,6 @@ fn parse_date(raw: &str) -> Option<NaiveDate> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeZone;
 
     /// Trimmed from a real response for a letter from the Netherlands
     /// delivered in Denmark.
@@ -393,7 +392,7 @@ mod tests {
                 // From the delivery scan, not the later notification.
                 location: Some("Herning".to_string()),
                 expected_arrival: None,
-                delivered_at: Some(Utc.with_ymd_and_hms(2023, 3, 8, 9, 38, 33).unwrap()),
+                delivered_at: DateTime::parse_from_rfc3339("2023-03-08T10:38:33+01:00").ok(),
                 source: "postnord".to_string(),
                 pickup_code: None,
                 pickup_available_from: None,
@@ -487,20 +486,18 @@ mod tests {
 
     #[test]
     fn timestamps_parse_with_and_without_offset() {
+        let ts = |raw| parse_timestamp(raw).map(|t| t.to_rfc3339());
         assert_eq!(
-            parse_timestamp("2023-03-08T10:38:33"),
-            Some(Utc.with_ymd_and_hms(2023, 3, 8, 9, 38, 33).unwrap())
+            ts("2023-03-08T10:38:33"),
+            Some("2023-03-08T10:38:33+01:00".into())
         );
         assert_eq!(
-            parse_timestamp("2023-07-08T10:38:33.500"),
-            Some(
-                Utc.with_ymd_and_hms(2023, 7, 8, 8, 38, 33).unwrap()
-                    + chrono::Duration::milliseconds(500)
-            )
+            ts("2023-07-08T10:38:33.500"),
+            Some("2023-07-08T10:38:33.500+02:00".into())
         );
         assert_eq!(
-            parse_timestamp("2023-03-08T10:38:33+01:00"),
-            Some(Utc.with_ymd_and_hms(2023, 3, 8, 9, 38, 33).unwrap())
+            ts("2023-03-08T10:38:33+03:00"),
+            Some("2023-03-08T10:38:33+03:00".into())
         );
         assert_eq!(parse_timestamp("yesterday"), None);
         assert_eq!(

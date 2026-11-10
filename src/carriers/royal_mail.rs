@@ -11,7 +11,7 @@
 //! interval matters more here than for any other carrier.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, NaiveDate, Utc};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 
@@ -207,10 +207,8 @@ fn map_category(category: &str) -> DeliveryStatus {
     }
 }
 
-fn parse_timestamp(raw: &str) -> Option<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|dt| dt.with_timezone(&Utc))
+fn parse_timestamp(raw: &str) -> Option<DateTime<FixedOffset>> {
+    DateTime::parse_from_rfc3339(raw).ok()
 }
 
 fn parse_date(raw: &str) -> Option<NaiveDate> {
@@ -265,7 +263,7 @@ mod tests {
         assert_eq!(update.status, DeliveryStatus::Delivered);
         assert_eq!(
             update.delivered_at.unwrap().to_rfc3339(),
-            "2026-08-28T13:02:00+00:00"
+            "2026-08-28T14:02:00+01:00"
         );
     }
 
