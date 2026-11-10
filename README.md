@@ -82,6 +82,10 @@ either directly to the internet.
 | DPD UK | Consumer-site endpoint | None needed |
 | PostNL | Consumer-site endpoint | None needed |
 
+The `/carriers` page lists every carrier doorstep recognises,
+including the ones it cannot poll and why, along with whether each is
+active with the current settings.
+
 DPD is a special case worth understanding. DPD publish no tracking
 API, but the backend behind their consumer tracking site answers
 unauthenticated. doorstep uses it, and the field names were
@@ -160,10 +164,12 @@ delivery is history, not uncertainty.
 | GET | `/add` | HTML form for entering a parcel by hand |
 | POST | `/add` | Handle the form submission and redirect to the new parcel |
 | GET | `/stats` | Aggregate figures over every record on disk |
+| GET | `/carriers` | Every known carrier, how it is polled and whether that is active |
 | GET | `/settings` | HTML form for wiring up carriers |
 | POST | `/settings` | Persist carrier edits and hot-reload the registry |
 | GET | `/api/parcels` | The same overview as JSON |
 | GET | `/api/stats` | The same statistics as JSON |
+| GET | `/api/carriers` | The same carrier list as JSON |
 | GET | `/api/parcel/<tracking>` | The raw on-disk record |
 | PUT | `/api/parcel/<tracking>` | Create or replace the record; body is the parcel JSON |
 | DELETE | `/api/parcel/<tracking>` | Remove the record |
@@ -185,6 +191,11 @@ record names no carrier. `can_refresh`, `can_mark_delivered` and
 `needs_postcode` say which of the actions on the detail page apply.
 `stale` is set when `status` is `Unknown` only because the parcel went
 quiet, with the record's own status in `recorded_status`.
+
+`/api/carriers` returns one entry per known carrier with its `id`,
+`label`, `method` (`direct_api`, `consumer_endpoint` or `not_polled`),
+`credentials_url` for carriers with an API, a `polling` object as
+above, and the number of `parcels` on disk for it.
 
 Both `/` and `/api/parcels` accept `?q=<text>` for a case-insensitive
 substring match against the tracking number, description, carrier and

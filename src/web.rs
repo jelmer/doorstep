@@ -4,6 +4,7 @@
 //! views of the same data so the server doubles as a data source for
 //! other tools.
 
+use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -21,7 +22,7 @@ use serde_json::{Map, Value, json};
 use tracing::error;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
-use crate::carriers::{PollMethod, Registry, SharedRegistry, info_for};
+use crate::carriers::{CARRIERS, CarrierInfo, PollMethod, Registry, SharedRegistry, info_for};
 use crate::config::Config;
 use crate::parcel::{DeliveryStatus, ExpectedArrival, Item, Parcel};
 use crate::poller::{RefreshOutcome, refresh_parcel};
@@ -111,6 +112,7 @@ impl AppState {
     paths(
         api_parcels,
         api_stats,
+        api_carriers,
         api_parcel,
         api_put_parcel,
         api_delete_parcel,
@@ -121,6 +123,8 @@ impl AppState {
     ),
     components(schemas(
         ApiError,
+        CarrierMethod,
+        CarrierSummary,
         crate::parcel::DeliveryStatus,
         crate::parcel::ExpectedArrival,
         crate::parcel::Item,
@@ -137,6 +141,7 @@ impl AppState {
     )),
     tags(
         (name = "parcels", description = "Parcels and their status"),
+        (name = "carriers", description = "Known carriers and how they are polled"),
     ),
 )]
 pub struct ApiDoc;
@@ -145,6 +150,7 @@ pub fn router(state: AppState) -> Router {
     let router = Router::new()
         .route("/", get(index))
         .route("/stats", get(stats_page))
+        .route("/carriers", get(carriers_page))
         .route("/add", get(add_form).post(add_submit))
         .route("/parcel/:tracking", get(parcel_detail))
         .route(
@@ -162,6 +168,7 @@ pub fn router(state: AppState) -> Router {
         .route("/settings", get(settings_form).post(settings_submit))
         .route("/api/parcels", get(api_parcels))
         .route("/api/stats", get(api_stats))
+        .route("/api/carriers", get(api_carriers))
         .route(
             "/api/parcel/:tracking",
             get(api_parcel)
@@ -311,11 +318,13 @@ async fn index(State(state): State<AppState>, Query(query): Query<IndexQuery>) -
          <span data-count=\"delivered\">{}</span> delivered \
          <a class=\"action\" href=\"{}\">Add a parcel</a> \
          <a class=\"action\" href=\"{}\">Statistics</a> \
+         <a class=\"action\" href=\"{}\">Carriers</a> \
          <a class=\"action\" href=\"{}\">Settings</a></p>\n",
         current.len(),
         previous.len(),
         escape(&state.url("/add")),
         escape(&state.url("/stats")),
+        escape(&state.url("/carriers")),
         escape(&state.url("/settings")),
     ));
 
@@ -774,15 +783,33 @@ fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Stri
     let Some(polling) = polling_status(state, carriers, parcel) else {
         return String::new();
     };
+    let mut out = format!(
+        "<p class=\"polling\">{}</p>\n",
+        polling_note(state, &polling)
+    );
+    if can_refresh(carriers, parcel) {
+        out.push_str(&format!(
+            "<form method=\"post\" action=\"{}\" class=\"refresh\">\
+             <button type=\"submit\">Refresh from carrier</button>\
+             </form>\n",
+            escape(&state.url(&format!("/parcel/{}/refresh", parcel.tracking_number)))
+        ));
+    }
+    out
+}
+
+/// One sentence of HTML saying how a carrier is polled, shared by the
+/// detail page and the carriers page.
+fn polling_note(state: &AppState, polling: &Polling) -> String {
     let every_interval =
         |secs: u64| escape(&every(std::time::Duration::from_secs(secs)).to_lowercase());
-    let note = match &polling {
+    match polling {
         Polling::Api {
             carrier,
             interval_secs,
             aggregator,
         } => format!(
-            "<p class=\"polling\">Polled {} direct from the {} API{}.</p>\n",
+            "Polled {} direct from the {} API{}.",
             every_interval(*interval_secs),
             escape(carrier),
             aggregator_suffix(aggregator.as_deref()),
@@ -792,7 +819,7 @@ fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Stri
             interval_secs,
             aggregator,
         } => format!(
-            "<p class=\"polling\">Polled {} via {}'s consumer-site endpoint{}.</p>\n",
+            "Polled {} via {}'s consumer-site endpoint{}.",
             every_interval(*interval_secs),
             escape(carrier),
             aggregator_suffix(aggregator.as_deref()),
@@ -804,10 +831,10 @@ fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Stri
             reason: _,
             credentials_url: Some(docs_url),
         } => format!(
-            "<p class=\"polling\">Polled {} via {} as a fallback. \
+            "Polled {} via {} as a fallback. \
              <a href=\"{s}\">Add {} credentials</a> for a direct feed, \
              or see <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">\
-             where to get them</a>.</p>\n",
+             where to get them</a>.",
             every_interval(*interval_secs),
             escape(aggregator),
             escape(carrier),
@@ -821,7 +848,7 @@ fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Stri
             reason,
             credentials_url: None,
         } => format!(
-            "<p class=\"polling\">Polled {} via {}: no native {} API ({}).</p>\n",
+            "Polled {} via {}: no native {} API ({}).",
             every_interval(*interval_secs),
             escape(aggregator),
             escape(carrier),
@@ -831,39 +858,26 @@ fn polling_panel(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Stri
             carrier,
             credentials_url,
         } => format!(
-            "<p class=\"polling\">Status from email only. Not polled: no {} credentials \
+            "Status from email only. Not polled: no {} credentials \
              configured. <a href=\"{}\">Add them in settings</a> or see \
              <a href=\"{u}\" rel=\"noopener noreferrer\" target=\"_blank\">where to get \
-             them</a>.</p>\n",
+             them</a>.",
             escape(carrier),
             escape(&state.url("/settings")),
             u = escape(credentials_url),
         ),
         Polling::ClientFailed { carrier } => format!(
-            "<p class=\"polling\">Status from email only. Not polled: the {} client failed \
-             to start.</p>\n",
+            "Status from email only. Not polled: the {} client failed to start.",
             escape(carrier),
         ),
-        Polling::NotPolled { reason, .. } => format!(
-            "<p class=\"polling\">Status from email only. Not polled: {}.</p>\n",
-            escape(reason),
-        ),
+        Polling::NotPolled { reason, .. } => {
+            format!("Status from email only. Not polled: {}.", escape(reason))
+        }
         Polling::UnknownCarrier { carrier_id } => format!(
-            "<p class=\"polling\">Status from email only: {} is not a carrier doorstep \
-             knows about.</p>\n",
+            "Status from email only: {} is not a carrier doorstep knows about.",
             escape(carrier_id),
         ),
-    };
-    let mut out = note;
-    if can_refresh(carriers, parcel) {
-        out.push_str(&format!(
-            "<form method=\"post\" action=\"{}\" class=\"refresh\">\
-             <button type=\"submit\">Refresh from carrier</button>\
-             </form>\n",
-            escape(&state.url(&format!("/parcel/{}/refresh", parcel.tracking_number)))
-        ));
     }
-    out
 }
 
 /// How a parcel's status is kept current. The detail page renders it
@@ -918,19 +932,24 @@ pub enum Polling {
 /// How `parcel` is polled; None when its record names no carrier.
 fn polling_status(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Option<Polling> {
     let carrier_id = parcel.carrier_id.as_deref()?;
-    let Some(info) = info_for(carrier_id) else {
-        return Some(Polling::UnknownCarrier {
+    Some(match info_for(carrier_id) {
+        Some(info) => carrier_polling(state, carriers, info),
+        None => Polling::UnknownCarrier {
             carrier_id: carrier_id.to_string(),
-        });
-    };
-    let registered = carriers.get(carrier_id).is_some();
+        },
+    })
+}
+
+/// How parcels for a known carrier are polled with the current registry.
+fn carrier_polling(state: &AppState, carriers: &Registry, info: &CarrierInfo) -> Polling {
+    let registered = carriers.get(info.id).is_some();
     let aggregator = carriers
-        .aggregators_for(carrier_id)
+        .aggregators_for(info.id)
         .first()
         .map(|a| a.id().to_string());
     let carrier = info.label.to_string();
     let interval_secs = state.poll_interval.as_secs();
-    Some(match (info.method, aggregator) {
+    match (info.method, aggregator) {
         (PollMethod::DirectApi { .. }, aggregator) if registered => Polling::Api {
             carrier,
             interval_secs,
@@ -964,7 +983,7 @@ fn polling_status(state: &AppState, carriers: &Registry, parcel: &Parcel) -> Opt
             carrier,
             reason: reason.to_string(),
         },
-    })
+    }
 }
 
 /// Whether polling the carrier now could tell us anything. Terminal
@@ -1614,6 +1633,133 @@ fn months_chart(months: &[crate::stats::MonthCount]) -> String {
     }
     out.push_str("</tbody>\n</table>\n");
     out
+}
+
+/// How a carrier is reached, regardless of whether it is configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CarrierMethod {
+    DirectApi,
+    ConsumerEndpoint,
+    NotPolled,
+}
+
+impl CarrierMethod {
+    fn label(self) -> &'static str {
+        match self {
+            CarrierMethod::DirectApi => "Carrier API",
+            CarrierMethod::ConsumerEndpoint => "Consumer-site endpoint",
+            CarrierMethod::NotPolled => "Not polled",
+        }
+    }
+}
+
+/// A carrier doorstep recognises, as listed by `GET /api/carriers`.
+#[derive(Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct CarrierSummary {
+    /// Matches `provider.@id` in parcel records.
+    id: String,
+    label: String,
+    method: CarrierMethod,
+    /// Where the carrier issues API credentials, for carriers with an API.
+    credentials_url: Option<String>,
+    /// How the carrier's parcels are polled with the current settings.
+    polling: Polling,
+    /// Parcels on disk for this carrier.
+    parcels: usize,
+}
+
+/// Every entry in `CARRIERS`, in table order, with its live polling
+/// state and how many of `parcels` it carries.
+fn carrier_summaries(
+    state: &AppState,
+    carriers: &Registry,
+    parcels: &[Parcel],
+) -> Vec<CarrierSummary> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for info in parcels
+        .iter()
+        .filter_map(|p| info_for(p.carrier_id.as_deref()?))
+    {
+        *counts.entry(info.id).or_default() += 1;
+    }
+    CARRIERS
+        .iter()
+        .map(|info| {
+            let (method, credentials_url) = match info.method {
+                PollMethod::DirectApi { docs_url, .. } => {
+                    (CarrierMethod::DirectApi, Some(docs_url.to_string()))
+                }
+                PollMethod::ConsumerEndpoint => (CarrierMethod::ConsumerEndpoint, None),
+                PollMethod::NotPolled { .. } => (CarrierMethod::NotPolled, None),
+            };
+            CarrierSummary {
+                id: info.id.to_string(),
+                label: info.label.to_string(),
+                method,
+                credentials_url,
+                polling: carrier_polling(state, carriers, info),
+                parcels: counts.get(info.id).copied().unwrap_or(0),
+            }
+        })
+        .collect()
+}
+
+fn load_carrier_summaries(state: &AppState) -> Result<Vec<CarrierSummary>> {
+    let parcels = state.store.load_all()?;
+    Ok(carrier_summaries(state, &state.carriers.load(), &parcels))
+}
+
+/// Every carrier doorstep recognises and how it is polled right now.
+#[utoipa::path(
+    get,
+    path = "/api/carriers",
+    responses(
+        (status = 200, description = "Known carriers, in a fixed order", body = Vec<CarrierSummary>),
+        (status = 500, description = "Reading parcels failed", body = ApiError),
+    ),
+    tag = "carriers",
+)]
+async fn api_carriers(State(state): State<AppState>) -> Response {
+    match load_carrier_summaries(&state) {
+        Ok(summaries) => Json(summaries).into_response(),
+        Err(e) => internal_error("loading parcels", e),
+    }
+}
+
+async fn carriers_page(State(state): State<AppState>) -> Response {
+    match load_carrier_summaries(&state) {
+        Ok(summaries) => {
+            Html(page("Carriers", &render_carriers(&state, &summaries))).into_response()
+        }
+        Err(e) => internal_error("loading parcels", e),
+    }
+}
+
+fn render_carriers(state: &AppState, summaries: &[CarrierSummary]) -> String {
+    let mut body = format!(
+        "<p><a href=\"{}\">&larr; All parcels</a></p>\n<h1>Carriers</h1>\n\
+         <p class=\"meta\">Every carrier doorstep recognises, and how its \
+         parcels are kept up to date. Carrier API credentials are set in \
+         <a href=\"{}\">settings</a>.</p>\n\
+         <table>\n<thead><tr><th>Carrier</th><th>Id</th><th>Method</th>\
+         <th>Status</th><th>Parcels</th></tr></thead>\n<tbody>\n",
+        escape(&state.url("/")),
+        escape(&state.url("/settings")),
+    );
+    for s in summaries {
+        body.push_str(&format!(
+            "<tr><td>{}</td><td class=\"mono\">{}</td><td>{}</td>\
+             <td class=\"polling\">{}</td><td>{}</td></tr>\n",
+            escape(&s.label),
+            escape(&s.id),
+            escape(s.method.label()),
+            polling_note(state, &s.polling),
+            s.parcels,
+        ));
+    }
+    body.push_str("</tbody>\n</table>\n");
+    body
 }
 
 /// The full on-disk record, so callers can see fields doorstep's own
@@ -4051,6 +4197,141 @@ mod tests {
             body.contains("not a carrier doorstep knows about"),
             "{body}"
         );
+    }
+
+    fn carriers_dir() -> tempfile::TempDir {
+        let tmp = populated_dir();
+        // `hermes` is Evri's old id and should be counted as Evri.
+        for (tracking, carrier) in [("EV1", "hermes"), ("EV2", "evri"), ("MP1", "moon-post")] {
+            std::fs::write(
+                tmp.path().join(format!("{tracking}.json")),
+                serde_json::to_vec(&json!({
+                    "trackingNumber": tracking,
+                    "deliveryStatus": "OnItsWay",
+                    "provider": {"@id": carrier},
+                    "receivedAt": "2026-08-29T09:00:00Z"
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        tmp
+    }
+
+    #[test]
+    fn carrier_summaries_follow_the_table_with_live_state_and_counts() {
+        let tmp = carriers_dir();
+        let state = state_with_carrier(tmp.path(), "royal-mail", None);
+        let parcels = state.store.load_all().unwrap();
+        let summaries = carrier_summaries(&state, &state.carriers.load(), &parcels);
+        assert_eq!(
+            summaries.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            CARRIERS.iter().map(|c| c.id).collect::<Vec<_>>(),
+        );
+        let find = |id: &str| summaries.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(
+            find("royal-mail"),
+            &CarrierSummary {
+                id: "royal-mail".into(),
+                label: "Royal Mail".into(),
+                method: CarrierMethod::DirectApi,
+                credentials_url: Some("https://developer.royalmail.net/".into()),
+                polling: Polling::Api {
+                    carrier: "Royal Mail".into(),
+                    interval_secs: 3600,
+                    aggregator: None,
+                },
+                parcels: 1,
+            }
+        );
+        assert_eq!(
+            find("dhl").polling,
+            Polling::NoCredentials {
+                carrier: "DHL".into(),
+                credentials_url: "https://developer.dhl.com/api-catalog".into(),
+            }
+        );
+        assert_eq!(find("dhl").parcels, 0);
+        let evri = find("evri");
+        assert_eq!(evri.method, CarrierMethod::NotPolled);
+        assert_eq!(evri.credentials_url, None);
+        assert_eq!(evri.parcels, 2);
+        // The stub registry has no DPD client, even though the real one
+        // always registers it.
+        assert_eq!(
+            find("dpd").polling,
+            Polling::ClientFailed {
+                carrier: "DPD".into()
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn carriers_page_lists_every_carrier() {
+        let tmp = carriers_dir();
+        let mut state = state_with_aggregator(tmp.path(), "17track");
+        state.base_path = "/doorstep".into();
+        let response = router(state)
+            .oneshot(
+                Request::builder()
+                    .uri("/carriers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_string(response).await;
+        assert_eq!(body.matches("<tr><td>").count(), CARRIERS.len(), "{body}");
+        assert!(
+            body.contains(
+                "<tr><td>Evri</td><td class=\"mono\">evri</td><td>Not polled</td>\
+                 <td class=\"polling\">Polled every hour via 17track: no native Evri API \
+                 (no public tracking API, and the consumer site is behind bot protection).\
+                 </td><td>2</td></tr>"
+            ),
+            "{body}"
+        );
+        assert!(
+            body.contains(
+                "<tr><td>DHL</td><td class=\"mono\">dhl</td><td>Carrier API</td>\
+                 <td class=\"polling\">Polled every hour via 17track as a fallback. \
+                 <a href=\"/doorstep/settings\">Add DHL credentials</a>"
+            ),
+            "{body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn api_carriers_returns_every_carrier() {
+        let tmp = carriers_dir();
+        let (status, body) = get(tmp.path(), "/api/carriers").await;
+        assert_eq!(status, StatusCode::OK);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let carriers = body.as_array().unwrap();
+        assert_eq!(carriers.len(), CARRIERS.len());
+        assert_eq!(
+            carriers[0],
+            json!({
+                "id": "royal-mail",
+                "label": "Royal Mail",
+                "method": "direct_api",
+                "credentials_url": "https://developer.royalmail.net/",
+                "polling": {
+                    "state": "no_credentials",
+                    "carrier": "Royal Mail",
+                    "credentials_url": "https://developer.royalmail.net/",
+                },
+                "parcels": 1,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn index_links_to_the_carriers_page() {
+        let tmp = populated_dir();
+        let (_, body) = get(tmp.path(), "/").await;
+        assert!(body.contains("href=\"/carriers\">Carriers</a>"), "{body}");
     }
 
     /// A carrier that returns a canned answer, for the refresh tests.
