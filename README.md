@@ -24,6 +24,16 @@ By default this serves the dashboard and polls in the same process.
 `--no-poll` serves without polling; `--poll-once` runs a single polling
 round and exits, which is what you want from a systemd timer or cron.
 
+To add a parcel by hand, without going through the web UI:
+
+    doorstep track --carrier dpd 01234567890123
+
+`--carrier` takes a carrier id or name (`dpd`, `"Royal Mail"`), in any
+case. `--description`, `--status` (defaults to `OnItsWay`) and
+`--postcode` are optional. An existing record for the same tracking
+number is never replaced. The parcel is picked up by the next poll
+round.
+
 ## Configuration
 
     parcels_dir = "/home/jelmer/Documents/parcels"

@@ -1,13 +1,15 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
-use clap::Parser;
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use clap::{CommandFactory, Parser, Subcommand};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use doorstep::carriers;
 use doorstep::config::Config;
+use doorstep::parcel::{DeliveryStatus, ManualParcel, TrackingNumber};
 use doorstep::poller::Poller;
 use doorstep::store::Store;
 use doorstep::web::{self, AppState};
@@ -20,7 +22,7 @@ use doorstep::web::{self, AppState};
 )]
 struct Args {
     /// Config file. Defaults to $XDG_CONFIG_HOME/doorstep/config.toml.
-    #[arg(long)]
+    #[arg(long, global = true)]
     config: Option<PathBuf>,
 
     /// Where to listen, overriding the config: `host:port` for TCP,
@@ -41,6 +43,90 @@ struct Args {
     /// Run a single poll round, then exit without serving.
     #[arg(long, conflicts_with = "no_poll")]
     poll_once: bool,
+
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+impl Args {
+    /// Reject serve options passed alongside a subcommand. clap's
+    /// `args_conflicts_with_subcommands` would do this, but it also
+    /// rejects `--config` before the subcommand.
+    fn validate(self) -> Result<Self, clap::Error> {
+        let serve_options =
+            self.listen.is_some() || self.socket_mode.is_some() || self.no_poll || self.poll_once;
+        if self.command.is_some() && serve_options {
+            return Err(Self::command().error(
+                clap::error::ErrorKind::ArgumentConflict,
+                "--listen, --socket-mode, --no-poll and --poll-once only apply when serving",
+            ));
+        }
+        Ok(self)
+    }
+}
+
+/// Without a subcommand, doorstep serves the dashboard.
+#[derive(Subcommand)]
+enum Command {
+    /// Add a parcel by hand.
+    Track(TrackArgs),
+}
+
+#[derive(clap::Args)]
+struct TrackArgs {
+    /// Carrier id or name, e.g. `dpd` or "Royal Mail".
+    #[arg(long, value_parser = parse_carrier)]
+    carrier: Option<&'static str>,
+
+    /// What is in the parcel, shown on the dashboard.
+    #[arg(long)]
+    description: Option<String>,
+
+    /// Initial delivery status, e.g. `Scheduled` or `OnItsWay`.
+    #[arg(long, value_parser = parse_status, default_value = "OnItsWay")]
+    status: DeliveryStatus,
+
+    /// Delivery postcode, for carriers that need one to look a parcel up.
+    #[arg(long)]
+    postcode: Option<String>,
+
+    /// The carrier's tracking number for the parcel.
+    tracking_number: TrackingNumber,
+}
+
+fn parse_carrier(name: &str) -> Result<&'static str, String> {
+    doorstep::tracking_url::find_carrier(name).ok_or_else(|| {
+        let known: Vec<&str> = doorstep::tracking_url::KNOWN_CARRIERS
+            .iter()
+            .map(|(id, _)| *id)
+            .collect();
+        format!("unknown carrier; expected one of {}", known.join(", "))
+    })
+}
+
+fn parse_status(raw: &str) -> Result<DeliveryStatus, String> {
+    match DeliveryStatus::parse(raw) {
+        DeliveryStatus::Unknown => Err("unknown delivery status".to_string()),
+        status => Ok(status),
+    }
+}
+
+/// Add a parcel record, refusing to replace one that is already there.
+fn track(store: &Store, args: TrackArgs, now: DateTime<Utc>) -> Result<()> {
+    let parcel = ManualParcel {
+        tracking_number: args.tracking_number,
+        carrier_id: args.carrier.map(str::to_string),
+        description: args.description,
+        status: args.status,
+        postcode: args.postcode,
+    };
+    if !store.create(&parcel.tracking_number, &parcel.to_document(now))? {
+        bail!(
+            "a parcel with tracking number {} already exists",
+            parcel.tracking_number
+        );
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -49,7 +135,7 @@ async fn main() -> Result<()> {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .init();
 
-    let args = Args::parse();
+    let args = Args::parse().validate().unwrap_or_else(|e| e.exit());
     let config_path = match args.config {
         Some(path) => path,
         None => Config::default_path().context("cannot determine config path; pass --config")?,
@@ -57,6 +143,10 @@ async fn main() -> Result<()> {
     let config = Config::load(&config_path)?;
 
     let store = Arc::new(Store::new(config.parcels_dir.clone()));
+    if let Some(Command::Track(track_args)) = args.command {
+        return track(&store, track_args, Utc::now());
+    }
+
     let carriers = carriers::shared(carriers::build_registry(&config)?);
     {
         let snapshot = carriers.load();
@@ -116,5 +206,160 @@ async fn main() -> Result<()> {
     tokio::select! {
         result = web::serve(&listen, state, socket_mode) => result,
         () = poller.run() => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(argv)?.validate()
+    }
+
+    fn track_args(argv: &[&str]) -> TrackArgs {
+        match parse(argv).unwrap().command {
+            Some(Command::Track(args)) => args,
+            None => panic!("no subcommand parsed"),
+        }
+    }
+
+    #[test]
+    fn no_subcommand_serves() {
+        let args = parse(&["doorstep", "--no-poll"]).unwrap();
+        assert!(args.command.is_none());
+        assert!(args.no_poll);
+    }
+
+    #[test]
+    fn config_is_accepted_on_either_side_of_track() {
+        for argv in [
+            &["doorstep", "--config", "c.toml", "track", "TN1"][..],
+            &["doorstep", "track", "--config", "c.toml", "TN1"][..],
+        ] {
+            let args = parse(argv).unwrap();
+            assert_eq!(args.config, Some(PathBuf::from("c.toml")));
+        }
+    }
+
+    #[test]
+    fn track_rejects_serve_options() {
+        let err = parse(&["doorstep", "--no-poll", "track", "TN1"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
+
+    #[test]
+    fn track_resolves_the_carrier_by_label_ignoring_case() {
+        let args = track_args(&["doorstep", "track", "--carrier", "ROYAL MAIL", "TN1"]);
+        assert_eq!(args.carrier, Some("royal-mail"));
+    }
+
+    #[test]
+    fn track_rejects_an_unknown_carrier() {
+        let err = parse(&["doorstep", "track", "--carrier", "pigeon", "TN1"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn track_rejects_an_unknown_status() {
+        let err = parse(&["doorstep", "track", "--status", "lost-in-space", "TN1"])
+            .err()
+            .unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn track_rejects_an_invalid_tracking_number() {
+        let err = parse(&["doorstep", "track", "bad.name"]).err().unwrap();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    fn track_writes_a_new_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().to_path_buf());
+        let args = track_args(&[
+            "doorstep",
+            "track",
+            "--carrier",
+            "DPD",
+            "--description",
+            "Book",
+            "--status",
+            "Scheduled",
+            "--postcode",
+            "CB1 2AB",
+            "0123456789",
+        ]);
+        let now = DateTime::parse_from_rfc3339("2026-11-10T09:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        track(&store, args, now).unwrap();
+
+        let on_disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(tmp.path().join("0123456789.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            on_disk,
+            serde_json::json!({
+                "@type": "ParcelDelivery",
+                "trackingNumber": "0123456789",
+                "description": "Book",
+                "receivedAt": "2026-11-10T09:00:00+00:00",
+                "provider": {"@id": "dpd", "name": "DPD"},
+                "deliveryPostalCode": "CB1 2AB",
+                "deliveryStatus": "Scheduled",
+                "history": [{
+                    "seen_at": "2026-11-10T09:00:00+00:00",
+                    "source": "manual",
+                    "deliveryStatus": "Scheduled",
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn track_defaults_to_on_its_way_with_only_a_tracking_number() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::new(tmp.path().to_path_buf());
+        track(
+            &store,
+            track_args(&["doorstep", "track", "TN1"]),
+            Utc::now(),
+        )
+        .unwrap();
+        let parcel = store
+            .load(&TrackingNumber::try_new("TN1").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(parcel.status, DeliveryStatus::OnItsWay);
+        assert_eq!(parcel.carrier_id, None);
+        assert_eq!(parcel.description, None);
+        assert_eq!(parcel.postcode, None);
+    }
+
+    #[test]
+    fn track_refuses_to_replace_an_existing_record() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("TN1.json"), r#"{"trackingNumber": "TN1"}"#).unwrap();
+        let store = Store::new(tmp.path().to_path_buf());
+        let err = track(
+            &store,
+            track_args(&["doorstep", "track", "TN1"]),
+            Utc::now(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "a parcel with tracking number TN1 already exists"
+        );
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("TN1.json")).unwrap(),
+            r#"{"trackingNumber": "TN1"}"#
+        );
     }
 }

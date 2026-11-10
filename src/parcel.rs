@@ -563,6 +563,57 @@ impl Parcel {
     }
 }
 
+/// A parcel entered by hand, through the add form or `doorstep track`.
+#[derive(Debug, Clone)]
+pub struct ManualParcel {
+    pub tracking_number: TrackingNumber,
+    /// Carrier id, as used in `provider.@id`.
+    pub carrier_id: Option<String>,
+    pub description: Option<String>,
+    pub status: DeliveryStatus,
+    pub postcode: Option<String>,
+}
+
+impl ManualParcel {
+    /// Assemble a mailsift-shaped `ParcelDelivery` record, carrying only
+    /// the fields that were given.
+    pub fn to_document(&self, now: DateTime<Utc>) -> Value {
+        let mut obj = Map::new();
+        obj.insert("@type".into(), Value::String("ParcelDelivery".into()));
+        obj.insert(
+            "trackingNumber".into(),
+            Value::String(self.tracking_number.to_string()),
+        );
+        if let Some(description) = &self.description {
+            obj.insert("description".into(), Value::String(description.clone()));
+        }
+        obj.insert("receivedAt".into(), Value::String(now.to_rfc3339()));
+
+        if let Some(carrier_id) = &self.carrier_id {
+            let mut provider = Map::new();
+            provider.insert("@id".into(), Value::String(carrier_id.clone()));
+            if let Some(name) = crate::tracking_url::carrier_label(carrier_id) {
+                provider.insert("name".into(), Value::String(name.to_string()));
+            }
+            obj.insert("provider".into(), Value::Object(provider));
+        }
+
+        if let Some(postcode) = &self.postcode {
+            obj.insert("deliveryPostalCode".into(), Value::String(postcode.clone()));
+        }
+
+        let status = Value::String(self.status.as_str().to_string());
+        obj.insert("deliveryStatus".into(), status.clone());
+        let mut entry = Map::new();
+        entry.insert("seen_at".into(), Value::String(now.to_rfc3339()));
+        entry.insert("source".into(), Value::String("manual".into()));
+        entry.insert("deliveryStatus".into(), status);
+        obj.insert("history".into(), Value::Array(vec![Value::Object(entry)]));
+
+        Value::Object(obj)
+    }
+}
+
 /// A status update from a carrier poll, ready to be merged into a
 /// record.
 #[derive(Debug, Clone, Default)]

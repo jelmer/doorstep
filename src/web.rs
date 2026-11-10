@@ -17,7 +17,7 @@ use axum::routing::get;
 use axum::{Form, Json, Router};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use tracing::error;
 use utoipa::{IntoParams, OpenApi, ToSchema};
 
@@ -1105,7 +1105,20 @@ async fn add_submit(State(state): State<AppState>, Form(form): Form<AddParcelFor
                     .into_response();
             }
         };
-    let document = build_parcel_document(tracking.as_str(), &form, Utc::now());
+    let non_blank = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
+    let status = form.delivery_status.trim();
+    let parcel = crate::parcel::ManualParcel {
+        tracking_number: tracking.clone(),
+        carrier_id: non_blank(&form.carrier),
+        description: non_blank(&form.description),
+        status: if status.is_empty() {
+            DeliveryStatus::OnItsWay
+        } else {
+            DeliveryStatus::parse(status)
+        },
+        postcode: non_blank(&form.postcode),
+    };
+    let document = parcel.to_document(Utc::now());
     match state.store.create(&tracking, &document) {
         Ok(true) => {
             let location = state.url(&format!("/parcel/{tracking}"));
@@ -1125,59 +1138,6 @@ async fn add_submit(State(state): State<AppState>, Form(form): Form<AddParcelFor
             .into_response(),
         Err(e) => api_internal_error("saving parcel", tracking.as_str(), e),
     }
-}
-
-/// Assemble a mailsift-shaped ParcelDelivery JSON object from the form.
-/// Empty fields are skipped so the resulting record only carries what
-/// was actually entered.
-fn build_parcel_document(tracking: &str, form: &AddParcelForm, now: DateTime<Utc>) -> Value {
-    let mut obj = Map::new();
-    obj.insert("@type".into(), Value::String("ParcelDelivery".into()));
-    obj.insert("trackingNumber".into(), Value::String(tracking.to_string()));
-    let description = form.description.trim();
-    if !description.is_empty() {
-        obj.insert("description".into(), Value::String(description.to_string()));
-    }
-    obj.insert("receivedAt".into(), Value::String(now.to_rfc3339()));
-
-    let carrier_id = form.carrier.trim();
-    if !carrier_id.is_empty() {
-        let mut provider = Map::new();
-        provider.insert("@id".into(), Value::String(carrier_id.to_string()));
-        if let Some(name) = crate::tracking_url::carrier_label(carrier_id) {
-            provider.insert("name".into(), Value::String(name.to_string()));
-        }
-        obj.insert("provider".into(), Value::Object(provider));
-    }
-
-    let postcode = form.postcode.trim();
-    if !postcode.is_empty() {
-        obj.insert(
-            "deliveryPostalCode".into(),
-            Value::String(postcode.to_string()),
-        );
-    }
-
-    let status = form.delivery_status.trim();
-    let parsed = if status.is_empty() {
-        DeliveryStatus::OnItsWay
-    } else {
-        DeliveryStatus::parse(status)
-    };
-    obj.insert(
-        "deliveryStatus".into(),
-        Value::String(parsed.as_str().to_string()),
-    );
-    let mut entry = Map::new();
-    entry.insert("seen_at".into(), Value::String(now.to_rfc3339()));
-    entry.insert("source".into(), Value::String("manual".into()));
-    entry.insert(
-        "deliveryStatus".into(),
-        Value::String(parsed.as_str().to_string()),
-    );
-    obj.insert("history".into(), Value::Array(vec![Value::Object(entry)]));
-
-    Value::Object(obj)
 }
 
 /// Render the add-parcel form. `values` prefills fields after a failed
