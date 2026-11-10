@@ -151,6 +151,8 @@ pub struct Config {
     #[serde(default)]
     pub usps: Option<UspsConfig>,
     #[serde(default)]
+    pub postnord: Option<PostNordConfig>,
+    #[serde(default)]
     pub track17: Option<Track17Config>,
 
     #[serde(default)]
@@ -211,6 +213,13 @@ pub struct FedexConfig {
 pub struct UspsConfig {
     pub client_id: String,
     pub client_secret_file: PathBuf,
+}
+
+/// PostNord Track and Trace API. Self-signup key.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostNordConfig {
+    pub api_key_file: PathBuf,
 }
 
 /// 17track Tracking API v2.2. One access token, paid by number quota;
@@ -420,6 +429,9 @@ mod tests {
             client_id = "us-id"
             client_secret_file = "/etc/doorstep/us.secret"
 
+            [postnord]
+            api_key_file = "/etc/doorstep/postnord.key"
+
             [track17]
             api_key_file = "/etc/doorstep/t17.key"
             "#,
@@ -438,6 +450,10 @@ mod tests {
         assert_eq!(config.ups.unwrap().client_id, "ups-id".to_string());
         assert_eq!(config.fedex.unwrap().client_id, "fx-id".to_string());
         assert_eq!(config.usps.unwrap().client_id, "us-id".to_string());
+        assert_eq!(
+            config.postnord.unwrap().api_key_file,
+            PathBuf::from("/etc/doorstep/postnord.key")
+        );
         assert_eq!(
             config.track17.unwrap().api_key_file,
             PathBuf::from("/etc/doorstep/t17.key")

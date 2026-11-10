@@ -57,6 +57,9 @@ pub fn build_registry(config: &crate::config::Config) -> Result<Registry> {
     if let Some(cfg) = &config.usps {
         registry.insert(Box::new(usps::Usps::new(cfg)?));
     }
+    if let Some(cfg) = &config.postnord {
+        registry.insert(Box::new(postnord::PostNord::new(cfg)?));
+    }
     // DPD, GLS and PostNL need no credentials -- their consumer-site
     // endpoints answer unauthenticated. Register them unconditionally;
     // parcels for a carrier that isn't in the record are ignored, so
@@ -88,6 +91,7 @@ pub mod fedex;
 pub mod gls;
 pub mod oauth;
 pub mod postnl;
+pub mod postnord;
 pub mod royal_mail;
 pub mod ups;
 pub mod usps;
@@ -181,6 +185,14 @@ pub const CARRIERS: &[CarrierInfo] = &[
         method: PollMethod::DirectApi {
             docs_url: "https://developer.usps.com/",
             client_id: true,
+        },
+    },
+    CarrierInfo {
+        id: "postnord",
+        label: "PostNord",
+        method: PollMethod::DirectApi {
+            docs_url: "https://developer.postnord.com/",
+            client_id: false,
         },
     },
     CarrierInfo {
@@ -444,6 +456,9 @@ mod tests {
             [usps]
             client_id = "us"
             client_secret_file = "{s}"
+
+            [postnord]
+            api_key_file = "{s}"
 
             [track17]
             api_key_file = "{s}"

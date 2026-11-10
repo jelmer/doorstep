@@ -565,7 +565,7 @@ impl Parcel {
 
 /// A status update from a carrier poll, ready to be merged into a
 /// record.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StatusUpdate {
     pub status: DeliveryStatus,
     pub description: Option<String>,
