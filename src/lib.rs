@@ -13,6 +13,7 @@ pub mod carriers;
 pub mod config;
 pub mod geocode;
 pub mod metrics;
+pub mod notify;
 pub mod parcel;
 pub mod poller;
 pub mod receipts;
