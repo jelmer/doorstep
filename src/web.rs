@@ -3869,13 +3869,18 @@ mod tests {
         let app = router(state);
         let get = |uri: &str| Request::builder().uri(uri).body(Body::empty()).unwrap();
         let body = body_string(app.clone().oneshot(get("/parcel/TZ2")).await.unwrap()).await;
-        for expected in [
-            // The carrier's window is shown as the carrier gave it.
-            ">Friday 6 November 2026, 00:30-01:30 <",
-            "<dt>Collect by</dt><dd>2026-11-13 23:00</dd>",
-        ] {
-            assert!(body.contains(expected), "{expected} not in {body}");
-        }
+        // The carrier's window is shown as the carrier gave it.
+        assert!(
+            body.contains(">Friday 6 November 2026, 00:30-01:30 <"),
+            "expected arrival window not in {body}"
+        );
+        // The pickup deadline is shown in the viewer's zone (+00:00 in London
+        // in November), converted from the source's -05:00.
+        assert!(
+            body.contains("<dt>Collect by</dt><dd")
+                && body.contains(">2026-11-13 23:00"),
+            "collect-by not in {body}"
+        );
 
         let summary = body_string(app.oneshot(get("/api/parcel/TZ2/summary")).await.unwrap()).await;
         let summary: Value = serde_json::from_str(&summary).unwrap();
@@ -5724,6 +5729,8 @@ mod tests {
     /// carriers, plus one delivered.
     fn mixed_dir() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
+        let recent = (Utc::now() - Duration::days(3)).to_rfc3339();
+        let delivered = (Utc::now() - Duration::days(4)).to_rfc3339();
         std::fs::write(
             tmp.path().join("TQ123GB.json"),
             serde_json::to_vec(&json!({
@@ -5731,7 +5738,7 @@ mod tests {
                 "deliveryStatus": "OutForDelivery",
                 "description": "Paperback",
                 "provider": {"@id": "royal-mail", "name": "Royal Mail"},
-                "receivedAt": "2026-08-29T09:00:00Z"
+                "receivedAt": recent
             }))
             .unwrap(),
         )
@@ -5743,7 +5750,7 @@ mod tests {
                 "deliveryStatus": "OnItsWay",
                 "description": "Kitchen knife",
                 "provider": {"@id": "dhl", "name": "DHL"},
-                "receivedAt": "2026-08-28T09:00:00Z"
+                "receivedAt": recent
             }))
             .unwrap(),
         )
@@ -5755,8 +5762,8 @@ mod tests {
                 "deliveryStatus": "Delivered",
                 "description": "USB cable",
                 "provider": {"@id": "amazon-uk", "name": "Amazon"},
-                "actualDeliveryTime": "2026-08-27T15:00:00Z",
-                "receivedAt": "2026-08-27T15:00:00Z"
+                "actualDeliveryTime": delivered,
+                "receivedAt": delivered
             }))
             .unwrap(),
         )
