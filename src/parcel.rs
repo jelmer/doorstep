@@ -424,7 +424,7 @@ impl Parcel {
             carrier_id,
             carrier_name,
             status,
-            tracking_url: str_field(obj, "trackingUrl").or_else(|| str_field(obj, "url")),
+            tracking_url: safe_url(obj, "trackingUrl").or_else(|| safe_url(obj, "url")),
             postcode: str_field(obj, "deliveryPostalCode").or_else(|| {
                 obj.get("deliveryAddress")
                     .and_then(Value::as_object)
@@ -968,6 +968,16 @@ pub(crate) fn str_field(obj: &Map<String, Value>, key: &str) -> Option<String> {
     }
 }
 
+/// A `trackingUrl` field, accepted only when it parses as an absolute
+/// `http(s)://` URL. Carrier emails are user-supplied data, so a
+/// `javascript:` or `data:` scheme would otherwise reach the web UI's
+/// `<a href>` and run on click.
+fn safe_url(obj: &Map<String, Value>, key: &str) -> Option<String> {
+    let raw = str_field(obj, key)?;
+    let parsed = url::Url::parse(&raw).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then_some(raw)
+}
+
 /// An RFC 3339 timestamp, keeping its offset. Ones without an offset
 /// are not read: there is no telling which zone they meant.
 fn parse_timestamp(raw: &str) -> Option<DateTime<FixedOffset>> {
@@ -1503,6 +1513,45 @@ mod tests {
             "trackingUrl": "https://example.org/custom"
         }));
         assert_eq!(parcel.tracking_url().unwrap(), "https://example.org/custom");
+    }
+
+    #[test]
+    fn javascript_tracking_url_is_rejected() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "TQ123GB",
+            "provider": {"@id": "royal-mail"},
+            "trackingUrl": "javascript:alert(1)"
+        }));
+        // Falls through to the synthesised royal-mail URL, not the hostile one.
+        let url = parcel.tracking_url().unwrap();
+        assert!(url.contains("royalmail.com"), "got: {url}");
+    }
+
+    #[test]
+    fn data_tracking_url_is_rejected() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "trackingUrl": "data:text/html,<script>alert(1)</script>"
+        }));
+        assert_eq!(parcel.tracking_url(), None);
+    }
+
+    #[test]
+    fn relative_tracking_url_is_rejected() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "trackingUrl": "/local/path"
+        }));
+        assert_eq!(parcel.tracking_url(), None);
+    }
+
+    #[test]
+    fn url_field_also_checked() {
+        let parcel = parcel_from(json!({
+            "trackingNumber": "X",
+            "url": "javascript:alert(1)"
+        }));
+        assert_eq!(parcel.tracking_url(), None);
     }
 
     #[test]
