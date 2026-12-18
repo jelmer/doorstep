@@ -88,6 +88,7 @@ fn state(dir: &std::path::Path) -> AppState {
     AppState {
         store: Arc::new(Store::new(dir.to_path_buf())),
         carriers: doorstep::carriers::shared(Registry::new()),
+        notifier: None,
         base_path: String::new(),
         retain_days: 3650,
         stale_after_days: 365,
@@ -184,6 +185,7 @@ async fn polling_moves_a_parcel_from_current_to_previous() {
     Poller::new(
         Arc::clone(&store),
         doorstep::carriers::shared(registry),
+        None,
         std::time::Duration::from_secs(3600),
     )
     // The fixtures carry fixed dates; don't let them age out.
@@ -222,6 +224,7 @@ async fn a_second_poll_after_delivery_changes_nothing() {
     let poller = Poller::new(
         Arc::clone(&store),
         doorstep::carriers::shared(registry),
+        None,
         std::time::Duration::from_secs(3600),
     )
     // The fixtures carry fixed dates; don't let them age out.
@@ -255,6 +258,7 @@ async fn detail_page_shows_history_with_provenance() {
     Poller::new(
         store,
         doorstep::carriers::shared(registry),
+        None,
         std::time::Duration::from_secs(3600),
     )
     // The fixtures carry fixed dates; don't let them age out.

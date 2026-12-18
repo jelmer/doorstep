@@ -23,6 +23,7 @@ use tracing::{debug, info, warn};
 
 use crate::carriers::{AggregatorOutcome, AggregatorQuery, Registry, SharedRegistry};
 use crate::geocode::Geocoder;
+use crate::notify::Notifier;
 use crate::parcel::{Parcel, StatusUpdate, apply_update, local_now};
 use crate::store::Store;
 
@@ -72,6 +73,7 @@ pub enum RefreshOutcome {
 pub async fn refresh_parcel(
     store: &Store,
     carriers: &Registry,
+    notifier: Option<&Notifier>,
     parcel: &Parcel,
     default_postcode: Option<&str>,
     call_stats: &crate::call_stats::CallStats,
@@ -95,7 +97,7 @@ pub async fn refresh_parcel(
         NativeOutcome::PostcodeRequired => return Ok(RefreshOutcome::PostcodeRequired),
     }
     let enriched = run_aggregators_for_parcel(carriers, parcel, update.clone(), call_stats).await;
-    apply_refresh(store, parcel, enriched.or(update), tz)
+    apply_refresh(store, notifier, parcel, enriched.or(update), tz).await
 }
 
 enum NativeOutcome {
@@ -252,8 +254,9 @@ async fn run_aggregators_for_parcel(
 /// Apply an update to a parcel and write the result. Factored out so
 /// the manual-refresh and batched-poll paths share the same write
 /// semantics.
-fn apply_refresh(
+async fn apply_refresh(
     store: &Store,
+    notifier: Option<&Notifier>,
     parcel: &Parcel,
     update: Option<StatusUpdate>,
     tz: Tz,
@@ -277,12 +280,16 @@ fn apply_refresh(
         source = %update.source,
         "parcel status updated"
     );
+    if let Some(notifier) = notifier {
+        notifier.notify(parcel, &update).await;
+    }
     Ok(RefreshOutcome::Updated)
 }
 
 pub struct Poller {
     store: Arc<Store>,
     carriers: SharedRegistry,
+    notifier: Option<Arc<Notifier>>,
     interval: Duration,
     default_postcode: Option<String>,
     stale_after_days: i64,
@@ -292,10 +299,16 @@ pub struct Poller {
 }
 
 impl Poller {
-    pub fn new(store: Arc<Store>, carriers: SharedRegistry, interval: Duration) -> Self {
+    pub fn new(
+        store: Arc<Store>,
+        carriers: SharedRegistry,
+        notifier: Option<Arc<Notifier>>,
+        interval: Duration,
+    ) -> Self {
         Self {
             store,
             carriers,
+            notifier,
             interval,
             default_postcode: None,
             stale_after_days: crate::config::DEFAULT_STALE_AFTER_DAYS,
@@ -466,7 +479,15 @@ impl Poller {
         let mut updated = 0usize;
         let polled = pending.len();
         for (_, (parcel, update)) in pending {
-            match apply_refresh(&self.store, &parcel, update, self.timezone) {
+            match apply_refresh(
+                &self.store,
+                self.notifier.as_deref(),
+                &parcel,
+                update,
+                self.timezone,
+            )
+            .await
+            {
                 Ok(RefreshOutcome::Updated) => updated += 1,
                 Ok(_) => {}
                 Err(e) => warn!(
@@ -723,6 +744,7 @@ mod tests {
             Poller::new(
                 Arc::clone(&self.store),
                 crate::carriers::shared(carriers),
+                None,
                 Duration::from_secs(3600),
             )
             .with_stale_after_days(100_000)
@@ -1159,6 +1181,7 @@ mod tests {
         let poller = Poller::new(
             store,
             crate::carriers::shared(Registry::new()),
+            None,
             Duration::from_secs(60),
         )
         .with_call_stats(call_stats.clone());
@@ -1187,6 +1210,86 @@ mod tests {
             .poll_round()
             .await;
         assert_eq!(carrier.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_status_change_fires_a_notification() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let notifier = Arc::new(
+            crate::notify::Notifier::from_config(Some(&crate::config::NtfyConfig {
+                topic_url: server.uri(),
+                token_file: None,
+                priority: None,
+            }))
+            .unwrap()
+            .unwrap(),
+        );
+
+        let fixture = Fixture::with(&[(
+            "TQ1",
+            json!({"trackingNumber": "TQ1", "deliveryStatus": "OnItsWay",
+                   "provider": {"@id": "dhl"}}),
+        )]);
+        let carrier = StubCarrier::returning("dhl", Some(update(DeliveryStatus::Delivered, "dhl")));
+
+        Poller::new(
+            Arc::clone(&fixture.store),
+            crate::carriers::shared(registry_with(carrier)),
+            Some(notifier),
+            Duration::from_secs(3600),
+        )
+        .poll_round()
+        .await;
+        // Wiremock's `.expect(1)` is checked on drop.
+    }
+
+    #[tokio::test]
+    async fn unchanged_status_does_not_fire_a_notification() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let notifier = Arc::new(
+            crate::notify::Notifier::from_config(Some(&crate::config::NtfyConfig {
+                topic_url: server.uri(),
+                token_file: None,
+                priority: None,
+            }))
+            .unwrap()
+            .unwrap(),
+        );
+
+        let fixture = Fixture::with(&[(
+            "TQ1",
+            json!({"trackingNumber": "TQ1", "deliveryStatus": "OnItsWay",
+                   "provider": {"@id": "dhl"},
+                   "history": [{"seen_at": "2026-08-01T09:00:00Z",
+                                "deliveryStatus": "OnItsWay",
+                                "description": "OnItsWay per carrier"}]}),
+        )]);
+        let carrier = StubCarrier::returning("dhl", Some(update(DeliveryStatus::OnItsWay, "dhl")));
+
+        Poller::new(
+            Arc::clone(&fixture.store),
+            crate::carriers::shared(registry_with(carrier)),
+            Some(notifier),
+            Duration::from_secs(3600),
+        )
+        .poll_round()
+        .await;
     }
 
     #[tokio::test]

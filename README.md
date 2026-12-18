@@ -53,6 +53,23 @@ The dashboard and settings page are unauthenticated: serve them on
 loopback or a unix socket behind a reverse proxy, not directly on the
 internet.
 
+## Notifications
+
+An optional `[ntfy]` section publishes a push notification through
+[ntfy](https://ntfy.sh) each time a poll detects a status change. The
+message title is the parcel's description (or its tracking number),
+subtitled with the new status, and the notification opens the parcel's
+carrier tracking page on tap. Notifications also fire when the manual
+Refresh button turns up a change, so the two paths behave identically.
+
+    [ntfy]
+    topic_url = "https://ntfy.sh/doorstep-a7f3c9e1b2"
+    # token_file = "/etc/doorstep/ntfy.token"  # only for protected topics
+    # priority = 3                             # 1 (min) .. 5 (max)
+
+A broken or slow ntfy server is logged and skipped rather than
+allowed to stall a poll round.
+
 ## Carrier coverage
 
 | Carrier | How | Access |

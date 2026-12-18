@@ -10,6 +10,7 @@ use tracing_subscriber::EnvFilter;
 use doorstep::carriers;
 use doorstep::config::Config;
 use doorstep::geocode::Geocoder;
+use doorstep::notify::Notifier;
 use doorstep::parcel::{DeliveryStatus, ManualParcel, TrackingNumber, local_now};
 use doorstep::poller::Poller;
 use doorstep::store::Store;
@@ -157,6 +158,10 @@ async fn main() -> Result<()> {
             info!(carriers = ?snapshot.ids(), "carrier clients ready");
         }
     }
+    let notifier = Notifier::from_config(config.ntfy.as_ref())?.map(Arc::new);
+    if notifier.is_some() {
+        info!("ntfy notifications enabled");
+    }
 
     let default_postcode = config
         .user
@@ -185,7 +190,7 @@ async fn main() -> Result<()> {
     let call_stats = doorstep::call_stats::CallStats::new();
 
     if args.poll_once {
-        Poller::new(store, carriers, config.poll_interval())
+        Poller::new(store, carriers, notifier.clone(), config.poll_interval())
             .with_default_postcode(default_postcode)
             .with_stale_after_days(config.stale_after_days)
             .with_call_stats(call_stats)
@@ -199,6 +204,7 @@ async fn main() -> Result<()> {
     let state = AppState {
         store: Arc::clone(&store),
         carriers: Arc::clone(&carriers),
+        notifier: notifier.clone(),
         base_path: web::normalise_base_path(&config.base_path),
         retain_days: config.retain_days,
         stale_after_days: config.stale_after_days,
@@ -217,7 +223,7 @@ async fn main() -> Result<()> {
         return web::serve(&listen, state, socket_mode).await;
     }
 
-    let poller = Poller::new(store, carriers, config.poll_interval())
+    let poller = Poller::new(store, carriers, notifier, config.poll_interval())
         .with_default_postcode(default_postcode)
         .with_stale_after_days(config.stale_after_days)
         .with_call_stats(call_stats)
