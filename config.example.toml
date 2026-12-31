@@ -149,3 +149,13 @@ stale_after_days = 30
 # number costs one quota at registration; lookups are free.
 # [track17]
 # api_key_file = "/etc/doorstep/track17.key"
+
+# Push notifications through ntfy (https://ntfy.sh). When set, doorstep
+# publishes a message to the topic each time a poll detects a status
+# change. Use a hard-to-guess topic name on the public server or point
+# at a self-hosted instance. `token_file` is only needed for protected
+# topics.
+# [ntfy]
+# topic_url = "https://ntfy.sh/doorstep-a7f3c9e1b2"
+# token_file = "/etc/doorstep/ntfy.token"
+# priority = 3
