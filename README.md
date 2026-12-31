@@ -26,6 +26,24 @@ To add a parcel by hand:
 
     doorstep track --carrier dpd 01234567890123
 
+## Container
+
+Images are published to `ghcr.io/jelmer/doorstep`. `latest` and `release`
+both point at the most recent release; there are also tags for each
+release (e.g. `v0.2.0`) and for the full id of each pushed commit.
+
+    podman run --rm -p 127.0.0.1:8080:8080 \
+        -v ./config:/etc/doorstep \
+        -v ./parcels:/parcels \
+        -v doorstep-state:/var/lib/doorstep \
+        ghcr.io/jelmer/doorstep
+
+It reads `/etc/doorstep/config.toml`, where `parcels_dir` should be the
+path inside the container (`/parcels` here). The container runs as uid
+1000, which needs write access to the parcels and, for `/settings` to
+work, to the config directory. Times are in UTC unless `timezone` or
+`TZ` is set.
+
 ## Configuration
 
     parcels_dir = "/home/jelmer/Documents/parcels"
